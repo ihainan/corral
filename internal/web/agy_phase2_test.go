@@ -575,7 +575,7 @@ func TestAgyPhase2TierBNewCommandTriggersRelocNow(t *testing.T) {
 
 	var sentNew atomic.Bool
 	env := newFakeGatedEnv(t, nil)
-	env.srv.corrald = nil
+	env.srv.setCorraldManager(nil)
 	env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
 		return func(ch ssh.Channel) {
 			defer ch.Close()
@@ -594,7 +594,7 @@ func TestAgyPhase2TierBNewCommandTriggersRelocNow(t *testing.T) {
 		}
 	})
 	sess := env.sess
-	sess.Persistence = store.PersistTmux
+	sess.SetPersistence(store.PersistTmux)
 	sess.TmuxSession = "s1"
 	sess.SetTmuxIdentity("$0", "99", "/tmp/tmux")
 	env.srv.cfg = &config.Config{ScreenMatchV2: true}
@@ -677,7 +677,7 @@ func TestAgyPhase2TmuxConvoScreenAndAreplyV2(t *testing.T) {
 
 	var sawAreplyV2 atomic.Bool
 	env := newFakeGatedEnv(t, nil)
-	env.srv.corrald = nil
+	env.srv.setCorraldManager(nil)
 	env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
 		return func(ch ssh.Channel) {
 			defer ch.Close()
@@ -700,7 +700,7 @@ func TestAgyPhase2TmuxConvoScreenAndAreplyV2(t *testing.T) {
 		}
 	})
 	sess := env.sess
-	sess.Persistence = store.PersistTmux
+	sess.SetPersistence(store.PersistTmux)
 	sess.TmuxSession = "s1"
 	sess.SetTmuxIdentity("$0", "99", "/tmp/tmux")
 	env.srv.cfg = &config.Config{ScreenMatchV2: true}
@@ -1363,7 +1363,7 @@ func TestAgyPhase2Round3HerdrConvoReplyTextUsesRecentScreen(t *testing.T) {
 	var sawEnterCmd atomic.Bool
 
 	env := newFakeGatedEnv(t, nil)
-	env.srv.corrald = nil
+	env.srv.setCorraldManager(nil)
 	env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
 		return func(ch ssh.Channel) {
 			defer ch.Close()
@@ -1395,7 +1395,7 @@ func TestAgyPhase2Round3HerdrConvoReplyTextUsesRecentScreen(t *testing.T) {
 		}
 	})
 	sess := env.sess
-	sess.Persistence = store.PersistHerdr
+	sess.SetPersistence(store.PersistHerdr)
 	env.srv.cfg = &config.Config{ScreenMatchV2: true}
 	env.srv.screenMatchV2Enabled = true
 	env.srv.pending = map[int64]map[*liveSocket]struct{}{}
@@ -1570,7 +1570,7 @@ func TestAgyTurn1PopulateHerdrScreenRefreshesBinding(t *testing.T) {
 
 	var locateCalls atomic.Int32
 	env := newFakeGatedEnv(t, nil)
-	env.srv.corrald = nil
+	env.srv.setCorraldManager(nil)
 	env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
 		return func(ch ssh.Channel) {
 			defer ch.Close()
@@ -1593,7 +1593,7 @@ func TestAgyTurn1PopulateHerdrScreenRefreshesBinding(t *testing.T) {
 	})
 
 	sess := env.sess
-	sess.Persistence = store.PersistHerdr
+	sess.SetPersistence(store.PersistHerdr)
 	env.srv.cfg = &config.Config{ScreenMatchV2: true}
 	env.srv.screenMatchV2Enabled = true
 	env.srv.pending = map[int64]map[*liveSocket]struct{}{}
@@ -1655,7 +1655,7 @@ func TestAgyTurn1ConvoScreenRebindingAvoidsMissingCallID(t *testing.T) {
 
 		var locateCalls atomic.Int32
 		env := newFakeGatedEnv(t, nil)
-		env.srv.corrald = nil
+		env.srv.setCorraldManager(nil)
 		env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
 			return func(ch ssh.Channel) {
 				defer ch.Close()
@@ -1677,7 +1677,7 @@ func TestAgyTurn1ConvoScreenRebindingAvoidsMissingCallID(t *testing.T) {
 			}
 		})
 		sess := env.sess
-		sess.Persistence = store.PersistHerdr
+		sess.SetPersistence(store.PersistHerdr)
 		env.srv.cfg = &config.Config{ScreenMatchV2: true}
 		env.srv.screenMatchV2Enabled = true
 		env.srv.pending = map[int64]map[*liveSocket]struct{}{}
@@ -1723,7 +1723,7 @@ func TestAgyTurn1ConvoScreenRebindingAvoidsMissingCallID(t *testing.T) {
 		agyTranscriptHookMu.Unlock()
 
 		env := newFakeGatedEnv(t, nil)
-		env.srv.corrald = nil
+		env.srv.setCorraldManager(nil)
 		env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
 			return func(ch ssh.Channel) {
 				defer ch.Close()
@@ -1737,7 +1737,7 @@ func TestAgyTurn1ConvoScreenRebindingAvoidsMissingCallID(t *testing.T) {
 			}
 		})
 		sess := env.sess
-		sess.Persistence = store.PersistHerdr
+		sess.SetPersistence(store.PersistHerdr)
 		env.srv.cfg = &config.Config{ScreenMatchV2: true}
 		env.srv.screenMatchV2Enabled = true
 		env.srv.pending = map[int64]map[*liveSocket]struct{}{}
@@ -1772,7 +1772,7 @@ func TestAgyTurn1ConvoScreenRebindingAvoidsMissingCallID(t *testing.T) {
 
 		var locateCalls atomic.Int32
 		env := newFakeGatedEnv(t, nil)
-		env.srv.corrald = nil
+		env.srv.setCorraldManager(nil)
 		env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
 			return func(ch ssh.Channel) {
 				defer ch.Close()
@@ -1796,7 +1796,7 @@ func TestAgyTurn1ConvoScreenRebindingAvoidsMissingCallID(t *testing.T) {
 			}
 		})
 		sess := env.sess
-		sess.Persistence = store.PersistHerdr
+		sess.SetPersistence(store.PersistHerdr)
 		env.srv.cfg = &config.Config{ScreenMatchV2: true}
 		env.srv.screenMatchV2Enabled = true
 		env.srv.pending = map[int64]map[*liveSocket]struct{}{}
@@ -1845,7 +1845,7 @@ func TestAgyTurn1ConvoScreenRebindingAvoidsMissingCallID(t *testing.T) {
 		agyTranscriptHookMu.Unlock()
 
 		env := newFakeGatedEnv(t, nil)
-		env.srv.corrald = nil
+		env.srv.setCorraldManager(nil)
 		env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
 			return func(ch ssh.Channel) {
 				defer ch.Close()
@@ -1859,7 +1859,7 @@ func TestAgyTurn1ConvoScreenRebindingAvoidsMissingCallID(t *testing.T) {
 			}
 		})
 		sess := env.sess
-		sess.Persistence = store.PersistHerdr
+		sess.SetPersistence(store.PersistHerdr)
 		env.srv.cfg = &config.Config{ScreenMatchV2: true}
 		env.srv.screenMatchV2Enabled = true
 		env.srv.pending = map[int64]map[*liveSocket]struct{}{}
@@ -1911,7 +1911,7 @@ func TestAgyTornReadDismissedDialogAvoidsMissingCallID(t *testing.T) {
 		})
 		var screenReads atomic.Int32
 		env := newFakeGatedEnv(t, nil)
-		env.srv.corrald = nil
+		env.srv.setCorraldManager(nil)
 		env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
 			return func(ch ssh.Channel) {
 				defer ch.Close()
@@ -1926,7 +1926,7 @@ func TestAgyTornReadDismissedDialogAvoidsMissingCallID(t *testing.T) {
 			}
 		})
 		sess := env.sess
-		sess.Persistence = store.PersistHerdr
+		sess.SetPersistence(store.PersistHerdr)
 		env.srv.cfg = &config.Config{ScreenMatchV2: true}
 		env.srv.screenMatchV2Enabled = true
 		env.srv.pending = map[int64]map[*liveSocket]struct{}{}
@@ -1961,7 +1961,7 @@ func TestAgyTornReadDismissedDialogAvoidsMissingCallID(t *testing.T) {
 			return settledLog, true
 		})
 		env := newFakeGatedEnv(t, nil)
-		env.srv.corrald = nil
+		env.srv.setCorraldManager(nil)
 		env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
 			return func(ch ssh.Channel) {
 				defer ch.Close()
@@ -1972,7 +1972,7 @@ func TestAgyTornReadDismissedDialogAvoidsMissingCallID(t *testing.T) {
 			}
 		})
 		sess := env.sess
-		sess.Persistence = store.PersistHerdr
+		sess.SetPersistence(store.PersistHerdr)
 		env.srv.cfg = &config.Config{ScreenMatchV2: true}
 		env.srv.screenMatchV2Enabled = true
 		env.srv.pending = map[int64]map[*liveSocket]struct{}{}

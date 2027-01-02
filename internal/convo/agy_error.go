@@ -28,6 +28,157 @@ type AgyErrorStep struct {
 	RetryDelaySec float64 // f24.f3.f10 google.rpc.RetryInfo.retryDelay in seconds
 }
 
+const (
+	AgyStepStatusRunning      = 2
+	AgyStepStatusDone         = 3
+	AgyStepStatusArchivedDone = 5
+	AgyStepStatusCanceled     = 6
+	AgyStepStatusError        = 7
+	AgyStepStatusWaiting      = 9
+)
+
+func agyDBStepIsTerminal(status int) bool {
+	switch status {
+	case AgyStepStatusDone, AgyStepStatusArchivedDone, AgyStepStatusCanceled, AgyStepStatusError:
+		return true
+	default:
+		return false
+	}
+}
+
+// AgyRawDBStep is one raw row read from conversations/<sid>.db's steps table.
+type AgyRawDBStep struct {
+	Idx      int
+	StepType int
+	Status   int
+	Payload  []byte
+}
+
+// AgyDBToolCallRef is one tool call entry decoded from a step_type == 15
+// (PLANNER_RESPONSE) step payload's f20 -> repeated f7 list.
+type AgyDBToolCallRef struct {
+	CallID     string
+	RawName    string
+	ArgsJSON   string
+	ArgsDigest string
+}
+
+// AgyDBToolExecStep is one step_type == 132 (TOOL_EXECUTION) row belonging to
+// a PLANNER_RESPONSE turn, carrying live SQLite step status and tool call metadata.
+type AgyDBToolExecStep struct {
+	Idx        int
+	Status     int
+	CallID     string
+	RawName    string
+	ArgsJSON   string
+	ArgsDigest string
+}
+
+// AgyDBTurnSteps captures decoded PLANNER_RESPONSE (step_type == 15) and
+// subsequent TOOL_EXECUTION (step_type == 132) steps for one turn.
+type AgyDBTurnSteps struct {
+	PlannerStepIdx int
+	PlannerCalls   []AgyDBToolCallRef
+	ToolExecs      []AgyDBToolExecStep
+}
+
+func decodeAgyDBToolCallTriple(b []byte) (callID, rawName, argsJSON string) {
+	pbWalk(b, func(fn uint64, wt uint8, _ uint64, chunk []byte) {
+		if wt != 2 {
+			return
+		}
+		switch fn {
+		case 1:
+			if callID == "" {
+				callID = strings.TrimSpace(string(chunk))
+			}
+		case 2:
+			if rawName == "" {
+				rawName = strings.TrimSpace(string(chunk))
+			}
+		case 3:
+			if argsJSON == "" {
+				argsJSON = string(chunk)
+			}
+		}
+	})
+	return callID, rawName, argsJSON
+}
+
+// DecodeAgyDBTurnSteps decodes step_type == 15 (PLANNER_RESPONSE at plannerStepIdx)
+// and step_type == 132 (TOOL_EXECUTION strictly after plannerStepIdx, stopping
+// before any later PLANNER_RESPONSE) using protobuf wire traversal.
+func DecodeAgyDBTurnSteps(rows []AgyRawDBStep, plannerStepIdx int) *AgyDBTurnSteps {
+	if len(rows) == 0 || plannerStepIdx <= 0 {
+		return nil
+	}
+	sorted := append([]AgyRawDBStep(nil), rows...)
+	slices.SortFunc(sorted, func(a, b AgyRawDBStep) int { return a.Idx - b.Idx })
+
+	out := &AgyDBTurnSteps{PlannerStepIdx: plannerStepIdx}
+	for _, row := range sorted {
+		if row.Idx < plannerStepIdx {
+			continue
+		}
+		if row.StepType == 15 {
+			if row.Idx > plannerStepIdx {
+				// Subsequent PLANNER_RESPONSE starts a newer turn; stop collecting.
+				break
+			}
+			pbWalk(row.Payload, func(fn uint64, wt uint8, _ uint64, b []byte) {
+				if fn != 20 || wt != 2 {
+					return
+				}
+				pbWalk(b, func(fn2 uint64, wt2 uint8, _ uint64, b2 []byte) {
+					if fn2 != 7 || wt2 != 2 {
+						return
+					}
+					cid, rname, ajson := decodeAgyDBToolCallTriple(b2)
+					out.PlannerCalls = append(out.PlannerCalls, AgyDBToolCallRef{
+						CallID:     cid,
+						RawName:    rname,
+						ArgsJSON:   ajson,
+						ArgsDigest: agyCanonicalArgsDigest([]byte(ajson)),
+					})
+				})
+			})
+			continue
+		}
+		if row.StepType == 132 && row.Idx > plannerStepIdx {
+			status := row.Status
+			var cid, rname, ajson string
+			pbWalk(row.Payload, func(fn uint64, wt uint8, v uint64, b []byte) {
+				switch fn {
+				case 4:
+					if wt == 0 && status == 0 {
+						status = int(v)
+					}
+				case 5:
+					if wt == 2 {
+						pbWalk(b, func(fn2 uint64, wt2 uint8, _ uint64, b2 []byte) {
+							if fn2 == 4 && wt2 == 2 && cid == "" && rname == "" && ajson == "" {
+								cid, rname, ajson = decodeAgyDBToolCallTriple(b2)
+							}
+						})
+					}
+				}
+			})
+			out.ToolExecs = append(out.ToolExecs, AgyDBToolExecStep{
+				Idx:        row.Idx,
+				Status:     status,
+				CallID:     cid,
+				RawName:    rname,
+				ArgsJSON:   ajson,
+				ArgsDigest: agyCanonicalArgsDigest([]byte(ajson)),
+			})
+		}
+	}
+	if len(out.PlannerCalls) == 0 && len(out.ToolExecs) == 0 {
+		return nil
+	}
+	return out
+}
+
 // DecodeAgyErrorStep decodes the protobuf wire payload of an agy steps row
 // (step_type = 17) without external dependencies. Malformed or truncated input
 // is tolerated and returns false only when no error fields could be extracted.

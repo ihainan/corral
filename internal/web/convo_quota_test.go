@@ -579,14 +579,20 @@ func TestQuotaOfAgyUsageWithCreditsPlan(t *testing.T) {
 	if !ok || !q.Known || q.Plan != "Google AI Ultra" || len(q.Groups) != 1 {
 		t.Fatalf("usage + ultra credits: ok=%v q=%+v", ok, q)
 	}
+	if q.RemainingCredits == nil || *q.RemainingCredits != 25000 {
+		t.Fatalf("usage + ultra remaining_credits = %v, want 25000", q.RemainingCredits)
+	}
 	q, ok = quotaOfAgyUsage([]byte(usageJSON+"\n"+creditsPro), now)
 	if !ok || !q.Known || q.Plan != "Google AI Pro" {
 		t.Fatalf("usage + pro credits: ok=%v q=%+v", ok, q)
 	}
-	// Unknown or missing plan_name must remain empty (never "Unknown").
+	if q.RemainingCredits == nil || *q.RemainingCredits != 1000 {
+		t.Fatalf("usage + pro remaining_credits = %v, want 1000", q.RemainingCredits)
+	}
+	// Unknown or missing plan_name must remain empty (never "Unknown"), and 0/omitted remaining_credits must remain nil.
 	for _, tail := range []string{creditsUnknown, creditsEmpty, `{"status":"ERROR"}`, `warning: credits unavailable`} {
 		q, ok := quotaOfAgyUsage([]byte(usageJSON+"\n"+tail), now)
-		if !ok || !q.Known || q.Plan != "" || len(q.Groups) != 1 {
+		if !ok || !q.Known || q.Plan != "" || len(q.Groups) != 1 || q.RemainingCredits != nil {
 			t.Errorf("tail %q: ok=%v q=%+v", tail, ok, q)
 		}
 	}
@@ -599,11 +605,25 @@ func TestQuotaOfAgyUsageWithCreditsPlan(t *testing.T) {
 	realUsage := `{"conversation_id":"","status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.2320464551448822,"reset_time":"2026-12-03T07:01:52Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.9241782426834106,"reset_time":"2026-12-01T07:14:17Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},{"id":"3p-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}`
 	realCredits := `{"conversation_id":"","status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":0}}}`
 	q, ok = quotaOfAgyUsage([]byte(realUsage+"\n\n"+realCredits), now)
-	if !ok || !q.Known || q.Plan != "" || len(q.Groups) != 2 {
+	if !ok || !q.Known || q.Plan != "" || len(q.Groups) != 2 || q.RemainingCredits != nil {
 		t.Fatalf("real agy output: ok=%v q=%+v", ok, q)
 	}
 	if q.Groups[0].Weekly == nil || q.Groups[0].Weekly.Used < 76.5 || q.Groups[0].Weekly.Used > 77.0 {
 		t.Fatalf("real agy gemini weekly used = %+v, want ~76.8", q.Groups[0].Weekly)
+	}
+}
+
+func TestLoadPersistedAgyQuotaMetadataFallback(t *testing.T) {
+	newer := quotaInfo{Known: true, UpdatedAt: 2000}
+	persisted := &quotaInfo{Known: true, UpdatedAt: 1000, Account: "user@example.com", Plan: "Google AI Ultra"}
+	got, _ := newerQuota(newer, time.Unix(2000, 0), persisted)
+	if got.UpdatedAt != 2000 || got.Account != "user@example.com" || got.Plan != "Google AI Ultra" {
+		t.Fatalf("newerQuota metadata preserve = %+v", got)
+	}
+	persistedHost := &quotaInfo{Known: true, UpdatedAt: 1000, Account: "host:42", Plan: "Unknown"}
+	got2, _ := newerQuota(newer, time.Unix(2000, 0), persistedHost)
+	if got2.Account != "" || got2.Plan != "" {
+		t.Fatalf("newerQuota should ignore host:* account and Unknown plan, got %+v", got2)
 	}
 }
 

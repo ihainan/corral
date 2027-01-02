@@ -1,6 +1,7 @@
 import type { MenuItem } from '../components/ui'
 import type { I18nKey } from '../i18n'
 import type { MuxKind } from './sessionName'
+import type { TitleSource } from './tmuxRow'
 
 // The agents page's list: its rows, their groups and their order (plain,
 // for the list, the switcher and Alt+Up/Down alike; tested on its own).
@@ -35,6 +36,7 @@ export interface OrderOpts {
 export interface ConvoListRow {
   key: string
   title: string
+  titleSource?: TitleSource
   where: string // its workspace or session (its host too, where there are several)
   now?: string // what it is about now, where known: waits to be allowed, the step under way, how its answer begins
   program?: string // the program in it, for its icon

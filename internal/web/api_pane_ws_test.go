@@ -542,16 +542,25 @@ func TestPaneSocketExitSignalCodeMapping(t *testing.T) {
 			}
 			defer ws.CloseNow()
 
-			typ, data, err := ws.Read(ctx)
-			if err != nil || typ != websocket.MessageText {
-				t.Fatalf("read exit msg: typ=%v err=%v", typ, err)
-			}
 			var msg struct {
 				T    string `json:"t"`
 				Code int    `json:"code"`
 			}
-			if err := json.Unmarshal(data, &msg); err != nil || msg.T != "exit" || msg.Code != tc.wantCode {
-				t.Fatalf("got message %s, want exit code %d", data, tc.wantCode)
+			for {
+				typ, data, err := ws.Read(ctx)
+				if err != nil || typ != websocket.MessageText {
+					t.Fatalf("read exit msg: typ=%v err=%v", typ, err)
+				}
+				if err := json.Unmarshal(data, &msg); err != nil {
+					t.Fatalf("unmarshal msg %s: %v", data, err)
+				}
+				if msg.T == "lease" {
+					continue
+				}
+				if msg.T != "exit" || msg.Code != tc.wantCode {
+					t.Fatalf("got message %s, want exit code %d", data, tc.wantCode)
+				}
+				break
 			}
 		})
 	}

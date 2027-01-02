@@ -496,7 +496,10 @@ window.__measureReviveFixture = function() {
 
 runUnitAndSourceChecks()
 const bin = findChromium()
-if (!bin) {
+if (typeof globalThis.WebSocket !== 'function') {
+  console.log('notion-revive-agent: skipped (requires Node 22+ WebSocket)')
+  process.exit(0)
+} else if (!bin) {
   console.log('notion-revive-agent: skipping headless Chrome checks (no Chromium binary found)')
 } else {
   await runBrowserChecks(bin)

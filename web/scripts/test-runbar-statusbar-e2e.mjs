@@ -102,10 +102,13 @@ function createMockServer() {
   let bindAgent = 'claude' // 'claude' | 'opencode' | 'codex'
   let translateEnabled = false
   let translateCalls = []
+  let subItems = []
+  let subFetchCount = 0
+  let emptySessions = false
   let gen = 1
   let rev = 1
 
-  const makeSessions = () => [
+  const makeSessions = () => emptySessions ? [] : [
     {
       id: 'sess-runbar',
       host_id: 1,
@@ -593,6 +596,9 @@ function createMockServer() {
         if (body.bindAgent !== undefined) bindAgent = body.bindAgent
         if (body.translateEnabled !== undefined) translateEnabled = body.translateEnabled
         if (body.resetTranslateCalls) translateCalls = []
+        if (body.subItems !== undefined) subItems = body.subItems
+        if (body.resetSubFetchCount) subFetchCount = 0
+        if (body.emptySessions !== undefined) emptySessions = body.emptySessions
         if (!body.keepGen) gen++
         rev++
         sendJson(res, { ok: true, lang, theme, termTheme, corraldMode, convoMode, agentStatus, bindAgent, translateEnabled, translateCalls: translateCalls.length, gen, rev })
@@ -601,6 +607,9 @@ function createMockServer() {
     }
     if (p === '/api/_test/translate-calls' && req.method === 'GET') {
       return sendJson(res, { calls: translateCalls })
+    }
+    if (p === '/api/_test/sub-fetches' && req.method === 'GET') {
+      return sendJson(res, { count: subFetchCount })
     }
     if (p === '/api/me/translate' && req.method === 'GET') {
       return sendJson(res, {
@@ -656,12 +665,14 @@ function createMockServer() {
     if (p === '/api/sessions/sess-runbar') return sendJson(res, makeSessions()[0])
     if (p === '/api/sessions/sess-runbar/conversation') return sendJson(res, makeConversation(url.searchParams.get('pane') || 'w1:p1'))
     if (p === '/api/sessions/sess-runbar/conversation/quota') {
+      const nowSec = Math.floor(Date.now() / 1000)
       const resetInSec = 5 * 86400 + 2 * 3600 + 20
       return sendJson(res, {
         known: true,
         plan: 'pro',
-        weekly: { used: 38, resets_at: Math.floor(Date.now() / 1000) + resetInSec, at: Math.floor(Date.now() / 1000) - 30 },
-        updated_at: Math.floor(Date.now() / 1000) - 30,
+        five_hour: { used: 20, resets_at: nowSec + 3 * 3600 + 20, at: nowSec - 30 },
+        weekly: { used: 38, resets_at: nowSec + resetInSec, at: nowSec - 30 },
+        updated_at: nowSec - 30,
       })
     }
     if (p === '/api/sessions/sess-runbar/conversation/git') {
@@ -678,7 +689,10 @@ function createMockServer() {
       return sendJson(res, { text: screenText, digest: convoMode === 'r4CodexGoal' ? 'd-goal' : 'd0', cols: 120, rows: 40 })
     }
     if (p === '/api/push') return sendJson(res, { enabled: false, devices: [] })
-    if (p === '/api/subscriptions') return sendJson(res, { items: [], server_time: nowSec, cooldown_seconds: 300 })
+    if (p === '/api/subscriptions') {
+      subFetchCount++
+      return sendJson(res, { items: subItems, server_time: nowSec, cooldown_seconds: 300 })
+    }
     if (p === '/api/corrald/notices') return sendJson(res, { notices: [] })
     if (p === '/api/corrald/hints') return sendJson(res, { hints: [] })
     if (p === '/api/shared' || p === '/api/me/tokens' || p === '/api/credentials') {
@@ -945,8 +959,21 @@ try {
   assert.equal(sbHealthyZh.firstHasSep, false)
   assert.equal(sbHealthyZh.sepInsideSession, false)
   assert.equal(sbHealthyZh.sepInsideQuota, false)
-  assert.ok(sbHealthyZh.quotaText.includes('Claude') && sbHealthyZh.quotaText.includes('本周已用 38%') && sbHealthyZh.quotaText.includes('5 天 2 小时后重置'), `unexpected zh quota text: ${sbHealthyZh.quotaText}`)
+  assert.ok(
+    sbHealthyZh.quotaText.includes('5 小时剩余 80%') && sbHealthyZh.quotaText.includes('本周剩余 62%'),
+    `unexpected dual-window zh quota text: ${sbHealthyZh.quotaText}`,
+  )
   assert.ok(sbHealthyZh.quotaAria.includes('Claude') && sbHealthyZh.quotaAria.includes('本周已用 38%') && sbHealthyZh.quotaAria.includes('5 天 2 小时后重置'))
+  const composerDupCheck = await evalJson(`(() => ({
+    hasEnvFooter: !!document.querySelector('.composer-env-footer'),
+    hasEnvHost: !!document.querySelector('.composer-env-host'),
+    hasEnvCwd: !!document.querySelector('.composer-env-cwd'),
+    statusCwdText: document.querySelector('.wb-status-left .wb-status-cwd')?.innerText?.trim() || null,
+  }))()`)
+  assert.equal(composerDupCheck.hasEnvFooter, false, 'single-pane desktop must hide .composer-env-footer when StatusBar shows host, cwd, and branch')
+  assert.equal(composerDupCheck.hasEnvHost, false, 'single-pane desktop composer-env-footer must not duplicate host already in StatusBar')
+  assert.equal(composerDupCheck.hasEnvCwd, false, 'single-pane desktop must not duplicate working directory already in StatusBar')
+  assert.equal(composerDupCheck.statusCwdText, '/srv/corral', 'StatusBar must display working directory')
   await snap('agents-1440-zh-light.png')
 
   // Expand the collapsed work group and confirm active step IS visible inside the expanded body.
@@ -1043,14 +1070,20 @@ try {
         assert.equal(sb.corraldAria, expectedTip)
       }
       if (cfg.width === 1440) {
-        assert.equal(sb.quotaUntilVisible, true)
-        assert.equal(sb.quotaAgentNameVisible, true)
         if (cfg.lang === 'en') {
-          assert.ok(sb.quotaText.includes('Claude') && sb.quotaText.includes('38% used this week') && sb.quotaText.includes('resets in 5d 2h'), `unexpected en quota: ${sb.quotaText}`)
+          assert.ok(
+            sb.quotaText.includes('5h left 80%') && sb.quotaText.includes('Weekly left 62%'),
+            `unexpected dual-window en quota: ${sb.quotaText}`,
+          )
+          assert.ok(sb.quotaAria.includes('Claude') && sb.quotaAria.includes('38% used this week') && sb.quotaAria.includes('resets in 5d 2h'), `unexpected en quota aria: ${sb.quotaAria}`)
+        } else {
+          assert.ok(
+            sb.quotaText.includes('5 小时剩余 80%') && sb.quotaText.includes('本周剩余 62%'),
+            `unexpected dual-window zh quota: ${sb.quotaText}`,
+          )
+          assert.ok(sb.quotaAria.includes('Claude') && sb.quotaAria.includes('本周已用 38%') && sb.quotaAria.includes('后重置'), `unexpected zh quota aria: ${sb.quotaAria}`)
         }
       } else if (cfg.width === 820) {
-        assert.equal(sb.quotaUntilVisible, false, '820px must omit reset time')
-        assert.equal(sb.quotaAgentNameVisible, false, '820px must omit agent name')
         assert.ok(sb.quotaAria.includes('Claude') && (cfg.lang === 'zh-CN' ? sb.quotaAria.includes('后重置') : sb.quotaAria.includes('resets in')), 'aria-label must keep full text at 820px')
       }
     }
@@ -1575,13 +1608,20 @@ try {
   await waitFor('Boolean(document.querySelector(".convo-work.is-solo .convo-step-head"))', 'R4-9 pane 1 solo')
   await evalJson('document.querySelector(".convo-work.is-solo .convo-step-head").click()')
   await waitFor('Boolean(document.querySelector(".convo-work.is-solo .convo-step-body"))', 'R4-9 pane 1 expanded')
+  // Ensure Host Project Tree sidebar is active so idle/done panes are selectable.
+  await evalJson(`(() => {
+    const tabs = [...document.querySelectorAll('.wb-view-switch [role="tab"]')];
+    const treeTab = tabs[1];
+    if (treeTab && treeTab.getAttribute('aria-selected') !== 'true') treeTab.click();
+  })()`)
+  await waitFor('document.querySelectorAll(".wb-tree-session-main, .convo-list-row").length >= 2', 'R4-9 sidebar rows ready')
   // Switch to pane 2 (same seq=2, part=0, missing tool.id) via sidebar click (in-app navigation, same JS runtime!).
-  await evalJson('[...document.querySelectorAll(".convo-list-row")].find(r => r.innerText.includes("Second session pane"))?.click()')
+  await evalJson('[...document.querySelectorAll(".wb-tree-session-main, .convo-list-row")].find(r => r.innerText.includes("Second session pane"))?.click()')
   await waitFor('document.body.innerText.includes("Pane 2 command without id")', 'R4-9 pane 2 loaded')
   const pane2Expanded = await evalJson('document.querySelector(".convo-work.is-solo .convo-step-head")?.getAttribute("aria-expanded")')
   assert.equal(pane2Expanded, 'false', 'R4-9: missing-id tool in pane 2 must NOT inherit expanded state from pane 1')
   // Switch back to pane 1 -> pane 1's expanded state is still preserved!
-  await evalJson('[...document.querySelectorAll(".convo-list-row")].find(r => r.innerText.includes("Inspect sheet pipeline"))?.click()')
+  await evalJson('[...document.querySelectorAll(".wb-tree-session-main, .convo-list-row")].find(r => r.innerText.includes("Inspect sheet pipeline"))?.click()')
   await waitFor('document.body.innerText.includes("Pane 1 command without id")', 'R4-9 pane 1 restored')
   const pane1Restored = await evalJson('document.querySelector(".convo-work.is-solo .convo-step-head")?.getAttribute("aria-expanded")')
   assert.equal(pane1Restored, 'true', 'R4-9: returning to pane 1 must preserve its expanded missing-id tool')
@@ -1701,6 +1741,227 @@ try {
     assert.ok(diffPx >= 6, `R4-10 (${w}): pixel-level PNG check around .convo-runs-goal::before must show visible divider pixels, got ${diffPx}`)
     await snap(shot)
   }
+
+  // =========================================================================
+  // 7. Batch 1 / Change 03: Clicking .wb-quota mounts .wb-quota-pop via
+  //    document.body portal (position: fixed) fully visible above .wb-status
+  //    without clipping across widths & themes, and closes cleanly on Escape.
+  // =========================================================================
+  for (const cfg of [
+    { width: 1440, height: 900, lang: 'zh-CN', theme: 'light' },
+    { width: 820, height: 1000, lang: 'en', theme: 'dark' },
+  ]) {
+    await openPage('/agents?s=sess-runbar&pane=w1%3Ap1', {
+      width: cfg.width,
+      height: cfg.height,
+      lang: cfg.lang,
+      theme: cfg.theme,
+      corraldMode: 'healthy',
+      convoMode: 'mixed',
+    })
+    await waitFor('Boolean(document.querySelector(".wb-status-left .wb-quota"))', `quota chip (${cfg.width})`)
+    await evalJson('document.querySelector(".wb-status-left .wb-quota").closest("button").click()')
+    await waitFor('Boolean(document.querySelector("body > .wb-quota-pop"))', `portaled quota pop (${cfg.width})`)
+    const popGeom = await evalJson(`(() => {
+      const pop = document.querySelector('body > .wb-quota-pop');
+      const status = document.querySelector('.wb-status');
+      const pr = pop.getBoundingClientRect();
+      const sr = status.getBoundingClientRect();
+      const cs = getComputedStyle(pop);
+      return {
+        parentTag: pop.parentElement?.tagName,
+        insideStatus: !!pop.closest('.wb-status'),
+        position: cs.position,
+        top: pr.top,
+        bottom: pr.bottom,
+        left: pr.left,
+        right: pr.right,
+        width: pr.width,
+        height: pr.height,
+        statusTop: sr.top,
+        vw: window.innerWidth,
+        vh: window.innerHeight,
+      };
+    })()`)
+    assert.equal(popGeom.parentTag, 'BODY', `quota pop (${cfg.width}) must portal directly into document.body`)
+    assert.equal(popGeom.insideStatus, false, `quota pop (${cfg.width}) must not be trapped inside .wb-status`)
+    assert.equal(popGeom.position, 'fixed', `quota pop (${cfg.width}) must use position: fixed`)
+    assert.ok(popGeom.top > 0, `quota pop (${cfg.width}) top must be > 0, got ${popGeom.top}`)
+    assert.ok(popGeom.bottom <= popGeom.statusTop, `quota pop (${cfg.width}) must float above .wb-status (bottom=${popGeom.bottom}, statusTop=${popGeom.statusTop})`)
+    assert.ok(popGeom.left >= 12 - 1, `quota pop (${cfg.width}) left must be clamped >= 12, got ${popGeom.left}`)
+    assert.ok(popGeom.right <= popGeom.vw - 12 + 1, `quota pop (${cfg.width}) right must be clamped <= vw - 12, got ${popGeom.right} vs ${popGeom.vw}`)
+    assert.ok(popGeom.height >= 60, `quota pop (${cfg.width}) must render full unclipped height, got ${popGeom.height}`)
+
+    // Press Escape -> popover closes
+    await evalJson('window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))')
+    await waitFor('!document.querySelector(".wb-quota-pop")', `quota pop Escape close (${cfg.width})`)
+  }
+
+  // 7b. GlobalQuotaOverviewChip when no single session is focused (global-ready inbox):
+  //     single low-frequency GET /api/subscriptions fetch, multi-platform warn thresholds,
+  //     dividers === visibleCount - 1, and portaled body > .wb-quota-pop.wb-quota-pop-global!
+  const futureReset = Math.floor(Date.now() / 1000) + 3 * 86400 + 4 * 3600
+  await setServerState({
+    emptySessions: true,
+    resetSubFetchCount: true,
+    subItems: [
+      {
+        provider: 'claude',
+        account_key: 'claude-1',
+        plan: 'pro',
+        host_id: 1,
+        host_name: 'dev-box',
+        hosts: [{ host_id: 1, host_name: 'dev-box', seen_at: Math.floor(Date.now() / 1000) }],
+        quota: {
+          known: true,
+          plan: 'pro',
+          weekly: { used: 84, resets_at: futureReset, at: Math.floor(Date.now() / 1000) - 60 },
+        },
+        updated_at: Math.floor(Date.now() / 1000) - 60,
+        seen_at: Math.floor(Date.now() / 1000) - 60,
+        can_refresh: false,
+      },
+      {
+        provider: 'codex',
+        account_key: 'codex-1',
+        plan: 'plus',
+        host_id: 1,
+        host_name: 'dev-box',
+        hosts: [{ host_id: 1, host_name: 'dev-box', seen_at: Math.floor(Date.now() / 1000) }],
+        quota: {
+          known: true,
+          plan: 'plus',
+          five_hour: { used: 32, resets_at: Math.floor(Date.now() / 1000) + 7200, at: Math.floor(Date.now() / 1000) - 60 },
+        },
+        updated_at: Math.floor(Date.now() / 1000) - 60,
+        seen_at: Math.floor(Date.now() / 1000) - 60,
+        can_refresh: false,
+      },
+    ],
+  })
+  await openPage('/agents', {
+    width: 1440,
+    height: 900,
+    lang: 'zh-CN',
+    theme: 'light',
+    corraldMode: 'healthy',
+  })
+  await waitFor('Boolean(document.querySelector(".wb-status-left .wb-quota-overview"))', 'global quota overview chip')
+  const ovSb = await evalJson(measureStatusBarExpr)
+  assert.equal(ovSb.dividerCount, ovSb.visibleCount - 1, 'global quota overview status bar dividers must equal visibleCount - 1')
+  const ovInfo = await evalJson(`(() => ({
+    text: document.querySelector('.wb-quota-overview').innerText.replace(/\\s+/g, ' ').trim(),
+    hasWarn: !!document.querySelector('.wb-quota-ov-item.is-warn'),
+  }))()`)
+  assert.ok(ovInfo.text.includes('Claude') && ovInfo.text.includes('Codex'), `overview chip must list both platforms: ${ovInfo.text}`)
+  assert.equal(ovInfo.hasWarn, true, 'Claude 84% used must trigger is-warn threshold')
+  await evalJson('document.querySelector(".wb-quota-overview").closest("button").click()')
+  await waitFor('Boolean(document.querySelector("body > .wb-quota-pop.wb-quota-pop-global"))', 'global quota overview popover')
+  const ovPop = await evalJson(`(() => {
+    const pop = document.querySelector('body > .wb-quota-pop.wb-quota-pop-global');
+    const sr = document.querySelector('.wb-status').getBoundingClientRect();
+    const pr = pop.getBoundingClientRect();
+    return { top: pr.top, bottom: pr.bottom, statusTop: sr.top, height: pr.height, text: pop.innerText };
+  })()`)
+  assert.ok(ovPop.top > 0 && ovPop.bottom <= ovPop.statusTop && ovPop.height >= 100, `global quota pop must float unclipped above status bar: ${JSON.stringify(ovPop)}`)
+  assert.ok(ovPop.text.includes('Claude') && ovPop.text.includes('Codex'), 'global quota pop must show both platforms')
+  await evalJson('window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))')
+  await waitFor('!document.querySelector(".wb-quota-pop")', 'global quota pop close on Escape')
+  const subFetches = await (await fetch(`${baseUrl}/api/_test/sub-fetches`)).json()
+  assert.equal(subFetches.count, 1, `GlobalQuotaOverviewChip must fetch /api/subscriptions at most once on mount, got ${subFetches.count}`)
+
+  // 7c. Compact GlobalQuotaOverviewChip on right of StatusBar deduplicates active QuotaChip provider
+  //     (shows only Codex while viewing Claude session, and hides completely when only Claude exists).
+  await setServerState({
+    emptySessions: false,
+    resetSubFetchCount: true,
+    subItems: [
+      {
+        provider: 'claude',
+        account_key: 'claude-1',
+        plan: 'pro',
+        host_id: 1,
+        host_name: 'dev-box',
+        hosts: [{ host_id: 1, host_name: 'dev-box', seen_at: Math.floor(Date.now() / 1000) }],
+        quota: {
+          known: true,
+          plan: 'pro',
+          five_hour: { used: 20, resets_at: Math.floor(Date.now() / 1000) + 7200, at: Math.floor(Date.now() / 1000) - 60 },
+          weekly: { used: 38, resets_at: futureReset, at: Math.floor(Date.now() / 1000) - 60 },
+        },
+        updated_at: Math.floor(Date.now() / 1000) - 60,
+        seen_at: Math.floor(Date.now() / 1000) - 60,
+        can_refresh: false,
+      },
+      {
+        provider: 'codex',
+        account_key: 'codex-1',
+        plan: 'plus',
+        host_id: 1,
+        host_name: 'dev-box',
+        hosts: [{ host_id: 1, host_name: 'dev-box', seen_at: Math.floor(Date.now() / 1000) }],
+        quota: {
+          known: true,
+          plan: 'plus',
+          five_hour: { used: 32, resets_at: Math.floor(Date.now() / 1000) + 7200, at: Math.floor(Date.now() / 1000) - 60 },
+        },
+        updated_at: Math.floor(Date.now() / 1000) - 60,
+        seen_at: Math.floor(Date.now() / 1000) - 60,
+        can_refresh: false,
+      },
+    ],
+  })
+  await openPage('/agents?s=sess-runbar&pane=w1%3Ap1', {
+    width: 1440,
+    height: 900,
+    lang: 'en',
+    theme: 'light',
+    corraldMode: 'healthy',
+    convoMode: 'mixed',
+  })
+  await waitFor('Boolean(document.querySelector(".wb-status-left .wb-quota") && document.querySelector(".wb-status-right .wb-quota-overview"))', 'dual quota + compact right overview')
+  const rightCompact = await evalJson(`(() => ({
+    leftText: document.querySelector('.wb-status-left .wb-quota').innerText.replace(/\\s+/g, ' ').trim(),
+    rightText: document.querySelector('.wb-status-right .wb-quota-overview').innerText.replace(/\\s+/g, ' ').trim(),
+  }))()`)
+  assert.ok(rightCompact.leftText.includes('5h left 80%') && rightCompact.leftText.includes('Weekly left 62%'), `left dual quota: ${rightCompact.leftText}`)
+  assert.ok(rightCompact.rightText.includes('Codex') && !rightCompact.rightText.includes('Claude'), `right compact overview must omit active Claude provider: ${rightCompact.rightText}`)
+
+  // When only Claude is configured in subscriptions, right compact overview hides completely
+  await setServerState({
+    emptySessions: false,
+    subItems: [
+      {
+        provider: 'claude',
+        account_key: 'claude-1',
+        plan: 'pro',
+        host_id: 1,
+        host_name: 'dev-box',
+        hosts: [{ host_id: 1, host_name: 'dev-box', seen_at: Math.floor(Date.now() / 1000) }],
+        quota: {
+          known: true,
+          plan: 'pro',
+          five_hour: { used: 20, resets_at: Math.floor(Date.now() / 1000) + 7200, at: Math.floor(Date.now() / 1000) - 60 },
+          weekly: { used: 38, resets_at: futureReset, at: Math.floor(Date.now() / 1000) - 60 },
+        },
+        updated_at: Math.floor(Date.now() / 1000) - 60,
+        seen_at: Math.floor(Date.now() / 1000) - 60,
+        can_refresh: false,
+      },
+    ],
+  })
+  await openPage('/agents?s=sess-runbar&pane=w1%3Ap1', {
+    width: 1440,
+    height: 900,
+    lang: 'en',
+    theme: 'light',
+    corraldMode: 'healthy',
+    convoMode: 'mixed',
+  })
+  await waitFor('Boolean(document.querySelector(".wb-status-left .wb-quota"))', 'left quota when only claude configured')
+  await new Promise((r) => setTimeout(r, 200))
+  const rightHidden = await evalJson('document.querySelector(".wb-status-right .wb-quota-overview") === null')
+  assert.equal(rightHidden, true, 'compact right GlobalQuotaOverviewChip must hide completely when active provider is the only configured provider')
 
   console.log('test-runbar-statusbar-e2e: PASS')
 } finally {

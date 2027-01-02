@@ -168,11 +168,13 @@ type newAgentRun struct {
 	rewindAtImages    int
 	rewindHasAtImages bool
 	rewindClear       bool
-	codexAfterState   int           // 0=not started, 1=running, 2=done (guarded by newAgents.mu)
-	codexAfterCh      chan struct{} // closed when codexAfterState becomes 2
-	rewound           bool          // guarded by newAgents.mu once run.done closes
-	rewoundCleared    bool          // guarded by newAgents.mu once run.done closes
-	named             bool          // guarded by newAgents.mu once run.done closes
+	codexAfterState   int                  // 0=not started, 1=running, 2=done (guarded by newAgents.mu)
+	codexAfterCh      chan struct{}        // closed when codexAfterState becomes 2
+	rewound           bool                 // guarded by newAgents.mu once run.done closes
+	rewoundCleared    bool                 // guarded by newAgents.mu once run.done closes
+	named             bool                 // guarded by newAgents.mu once run.done closes
+	promptRecorded    bool                 // guarded by newAgents.mu
+	promptResult      promptDeliveryResult // guarded by newAgents.mu
 }
 
 type uncertainLaunch struct {
@@ -226,12 +228,22 @@ type cachedHome struct {
 	retryAfter time.Time
 }
 
+type cachedSpawnPath struct {
+	val        string
+	retryAfter time.Time
+}
+
+const herdrSpawnPathMarker = "__CORRAL_SPAWN_PATH__="
+
+var herdrSpawnPathCommand = "/bin/sh -c " + sshx.QuoteShell(agentExtraPathSh+"\nprintf '"+herdrSpawnPathMarker+"%s\\n' \"$PATH\"")
+
 type newAgents struct {
-	mu        sync.Mutex
-	runs      map[string]*newAgentRun     // by person, session, key
-	busy      map[string]bool             // by person and session
-	uncertain map[string]*uncertainLaunch // by person, session, normalized dir, kind
-	homes     map[string]cachedHome       // cached remote home dir (or failure backoff) by session ID
+	mu         sync.Mutex
+	runs       map[string]*newAgentRun     // by person, session, key
+	busy       map[string]bool             // by person and session
+	uncertain  map[string]*uncertainLaunch // by person, session, normalized dir, kind
+	homes      map[string]cachedHome       // cached remote home dir (or failure backoff) by session ID
+	spawnPaths map[string]cachedSpawnPath  // cached supplemental PATH (or failure backoff) by session ID
 }
 
 // POST /api/sessions/{id}/agents {"dir", "kind", "label", "resume", "fork", "at", "worktree", "key"}
@@ -240,33 +252,37 @@ type newAgents struct {
 // key under way), 429 busy (another under way); 400 bad_folder; 422
 // start_failed (herdr's own words; "closed": the workspace made for it was
 // closed again).
+type newAgentBody struct {
+	Dir    string `json:"dir"`
+	Kind   string `json:"kind"`
+	Label  string `json:"label"`
+	Resume string `json:"resume"`
+	Fork   bool   `json:"fork"` // (resume a copy: Claude Code's or Codex's; the folder, the session's own)
+	At     string `json:"at"`   // (fork: of it up to before this message the person typed; Claude Code's)
+	// (fork, Codex's: rewound in its own terminal to before the person's
+	// message back-th from the last, its words at_text — codexRewind.)
+	Back             int    `json:"back"`
+	AtText           string `json:"at_text"`
+	AtImages         *int   `json:"at_images"`
+	Clear            bool   `json:"clear"`           // (its input emptied after: the message taken to the page's own)
+	Worktree         bool   `json:"worktree"`        // (not with resume: a session taken up stays where it was)
+	WorktreeBranch   string `json:"worktree_branch"` // (optional branch name when creating a Herdr Git worktree)
+	ParentPane       string `json:"parent_pane"`     // (optional herdr parent pane to record corral_spawn lineage)
+	Placement        string `json:"placement"`       // ("workspace" (default) or "split" inside parent_pane's workspace)
+	Prompt           string `json:"prompt"`          // (initial prompt for new Devin sessions, delivered via gated pane paste after startup)
+	Model            string `json:"model"`           // (optional startup --model value for new sessions)
+	Effort           string `json:"effort"`          // (optional startup reasoning/thinking effort for claude/codex/agy)
+	Mode             string `json:"mode"`            // (optional startup --mode for agy: accept-edits|auto|plan)
+	Sandbox          bool   `json:"sandbox"`         // (optional startup --sandbox for agy)
+	AgyTransport     string `json:"agy_transport"`   // (optional "terminal" | "acp" for agy)
+	Key              string `json:"key"`
+	IntentID         string `json:"intent_id"`
+	ConfirmDuplicate bool   `json:"confirm_duplicate"` // (user confirmed starting another agent despite a recent uncertain launch)
+	InSession        bool   `json:"in_session"`        // (tmux: start the agent in a new window of this tmux session instead of creating another tmux session)
+}
+
 func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
-	var b struct {
-		Dir    string `json:"dir"`
-		Kind   string `json:"kind"`
-		Label  string `json:"label"`
-		Resume string `json:"resume"`
-		Fork   bool   `json:"fork"` // (resume a copy: Claude Code's or Codex's; the folder, the session's own)
-		At     string `json:"at"`   // (fork: of it up to before this message the person typed; Claude Code's)
-		// (fork, Codex's: rewound in its own terminal to before the person's
-		// message back-th from the last, its words at_text — codexRewind.)
-		Back             int    `json:"back"`
-		AtText           string `json:"at_text"`
-		AtImages         *int   `json:"at_images"`
-		Clear            bool   `json:"clear"`           // (its input emptied after: the message taken to the page's own)
-		Worktree         bool   `json:"worktree"`        // (not with resume: a session taken up stays where it was)
-		WorktreeBranch   string `json:"worktree_branch"` // (optional branch name when creating a Herdr Git worktree)
-		ParentPane       string `json:"parent_pane"`     // (optional herdr parent pane to record corral_spawn lineage)
-		Placement        string `json:"placement"`       // ("workspace" (default) or "split" inside parent_pane's workspace)
-		Prompt           string `json:"prompt"`          // (initial prompt for new Devin sessions, delivered via gated pane paste after startup)
-		Model            string `json:"model"`           // (optional startup --model value for new sessions)
-		Effort           string `json:"effort"`          // (optional startup reasoning/thinking effort for claude/codex/agy)
-		Mode             string `json:"mode"`            // (optional startup --mode for agy: accept-edits|auto|plan)
-		Sandbox          bool   `json:"sandbox"`         // (optional startup --sandbox for agy)
-		Key              string `json:"key"`
-		ConfirmDuplicate bool   `json:"confirm_duplicate"` // (user confirmed starting another agent despite a recent uncertain launch)
-		InSession        bool   `json:"in_session"`        // (tmux: start the agent in a new window of this tmux session instead of creating another tmux session)
-	}
+	var b newAgentBody
 	err := readJSON(r, &b)
 	if err == nil && b.Kind == "pi" {
 		writeError(w, http.StatusConflict, "read_only_agent", "pi is read-only here; start or resume it in the terminal")
@@ -283,6 +299,18 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mode := strings.TrimSpace(b.Mode)
+	agyTransport := strings.TrimSpace(b.AgyTransport)
+	if agyTransport != "" && agyTransport != "terminal" && agyTransport != persistACP {
+		writeError(w, http.StatusBadRequest, "bad_request", "agy_transport must be terminal or acp")
+		return
+	}
+	if agyTransport == persistACP && b.Kind != "agy" {
+		writeError(w, http.StatusBadRequest, "bad_request", "agy_transport=acp is only supported for Antigravity")
+		return
+	}
+	if agyTransport == persistACP && mode != "" {
+		mode = uiModeToACP(mode)
+	}
 	if err == nil && mode != "" && (!agentModeOK(b.Kind, mode) || b.Resume != "") {
 		writeError(w, http.StatusBadRequest, "invalid_mode", "execution mode is invalid or not supported for this agent")
 		return
@@ -311,6 +339,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	if err != nil || !promptOK || (!agentKinds[b.Kind] && !isTerminal) ||
 		(isTerminal && (b.Resume != "" || b.Fork || b.Worktree || b.ParentPane != "" || b.Placement != "" || model != "" || effort != "" || mode != "" || b.Sandbox || b.Prompt != "")) ||
 		!newAgentKey.MatchString(b.Key) ||
+		(b.IntentID != "" && !launchIntentIDRE.MatchString(b.IntentID)) ||
 		(b.ParentPane != "" && !herdrPaneID.MatchString(b.ParentPane)) ||
 		(b.Placement != "" && b.Placement != "workspace" && b.Placement != "split") ||
 		(b.Placement == "split" && b.ParentPane == "") ||
@@ -330,12 +359,26 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 		writeErrorExtra(w, http.StatusBadRequest, "bad_folder", "a folder's full path (or one under ~/) is required", map[string]any{"reason": "format"})
 		return
 	}
+	if b.Kind == "agy" && agyTransport == persistACP {
+		u := currentUser(r)
+		ts, rerr := s.resolveWorkSession(u.ID, r.PathValue("id"))
+		if rerr != nil {
+			writeError(w, http.StatusNotFound, "not_found", "no such session")
+			return
+		}
+		if b.Placement == "split" || b.Fork {
+			writeError(w, http.StatusBadRequest, "bad_request", "split and fork are not supported in ACP mode")
+			return
+		}
+		s.launchAgyACPAgentHTTP(w, r, u, ts.HostID, ts.HostName, ts, dir, model, effort, uiModeToACP(mode), &b)
+		return
+	}
 	// (A tmux session's: the agent in a tmux session of its own — or in a new
 	// window of this tmux session when in_session is set — see newAgent.)
 	var sess *term.Session
 	var socket string
 	var targetTmuxSession string
-	if ts, err := s.terms.Get(currentUser(r).ID, r.PathValue("id")); err == nil && ts.CurrentPersistence() == "tmux" {
+	if ts, err := s.resolveWorkSession(currentUser(r).ID, r.PathValue("id")); err == nil && ts.CurrentPersistence() == "tmux" {
 		if b.Placement == "split" {
 			writeError(w, http.StatusConflict, "unsupported", "split subagent is only supported in herdr sessions")
 			return
@@ -397,6 +440,38 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	if b.Kind == "devin" && b.Resume == "" && prompt != "" {
 		devinPrompt = prompt
 	}
+	// True write-ahead claim in SQLite BEFORE reserving or executing any remote
+	// launch so retries across gateway restarts never spawn duplicate agents.
+	claimedMuxSucceeded := false
+	if b.IntentID != "" {
+		outcome, existingIntent, cerr := s.claimNewAgentIntent(r.Context(), u.ID, sess, b.IntentID, b.Kind, dir, home, devinPrompt)
+		if cerr != nil {
+			writeError(w, http.StatusInternalServerError, "store_error", "failed to persist launch intent")
+			return
+		}
+		if existingIntent != nil && existingIntent.MuxStep == store.LaunchStepSucceeded {
+			claimedMuxSucceeded = true
+		}
+		switch outcome {
+		case store.LaunchClaimConflict:
+			writeErrorExtra(w, http.StatusConflict, "intent_conflict", "launch intent_id was already used with different target parameters", map[string]any{
+				"intent": makeLaunchIntentView(existingIntent),
+			})
+			return
+		case store.LaunchClaimAlreadySucceeded:
+			writeErrorExtra(w, http.StatusConflict, "launch_already_succeeded", "agent launch intent already succeeded", map[string]any{
+				"session_id": existingIntent.SessionID,
+				"pane_id":    existingIntent.PaneID,
+				"intent":     makeLaunchIntentView(existingIntent),
+			})
+			return
+		case store.LaunchClaimUncertain:
+			writeErrorExtra(w, http.StatusConflict, "launch_intent_uncertain", "agent launch intent is in flight or has an uncertain outcome", map[string]any{
+				"intent": makeLaunchIntentView(existingIntent),
+			})
+			return
+		}
+	}
 	run, first, busy, dup := s.newAgents.takeWithOpts(key, who, newAgentTakeOpts{
 		sessionID:         sess.ID,
 		userID:            u.ID,
@@ -417,9 +492,15 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	})
 	switch {
 	case busy:
+		if b.IntentID != "" {
+			s.revertClaimedNewAgentIntent(r.Context(), u.ID, b.IntentID, "busy", devinPrompt != "", claimedMuxSucceeded)
+		}
 		writeError(w, http.StatusTooManyRequests, "busy", "another agent is being started in this session")
 		return
 	case dup != nil:
+		if b.IntentID != "" {
+			s.revertClaimedNewAgentIntent(r.Context(), u.ID, b.IntentID, "recent_uncertain", devinPrompt != "", claimedMuxSucceeded)
+		}
 		extra := map[string]any{"key": dup.key}
 		if dup.pane != "" {
 			extra["pane"] = dup.pane
@@ -441,7 +522,17 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), newAgentWait+30*time.Second)
 	defer cancel()
 	rec := &recorder{header: http.Header{}}
-	s.newAgent(ctx, rec, sess, socket, dir, b.Kind, b.Label, agentStart{resume: b.Resume, fork: b.Fork, forkSrc: forkSrc, at: b.At, worktree: b.Worktree, worktreeBranch: b.WorktreeBranch, back: b.Back, atText: b.AtText, atImages: atImages, hasAtImages: hasAtImages, clear: b.Clear, parentPane: b.ParentPane, placement: b.Placement, prompt: prompt, model: model, effort: effort, mode: mode, sandbox: b.Sandbox, key: b.Key, inSession: b.InSession && socket == "", targetTmuxSession: targetTmuxSession}, run)
+	s.newAgent(ctx, rec, sess, socket, dir, b.Kind, b.Label, agentStart{resume: b.Resume, fork: b.Fork, forkSrc: forkSrc, at: b.At, worktree: b.Worktree, worktreeBranch: b.WorktreeBranch, back: b.Back, atText: b.AtText, atImages: atImages, hasAtImages: hasAtImages, clear: b.Clear, parentPane: b.ParentPane, placement: b.Placement, prompt: prompt, model: model, effort: effort, mode: mode, sandbox: b.Sandbox, key: b.Key, intentID: b.IntentID, inSession: b.InSession && socket == "", targetTmuxSession: targetTmuxSession}, run)
+	if b.IntentID != "" {
+		s.recordNewAgentIntentFinish(ctx, u.ID, sess, b.IntentID, run, rec.status, rec.body.Bytes(), devinPrompt != "")
+	}
+	if b.Kind == "agy" && rec.status == http.StatusOK {
+		var launched struct {
+			Pane string `json:"pane"`
+		}
+		_ = json.Unmarshal(rec.body.Bytes(), &launched)
+		s.recordAgyLaunchBinding(ctx, u.ID, sess.HostID, b.Resume, launched.Pane)
+	}
 	clientLost := r.Context().Err() != nil
 	s.newAgents.finishRun(key, who, run, rec.status, rec.body.Bytes(), clientLost)
 	for k, v := range rec.header {
@@ -473,34 +564,37 @@ type agentStart struct {
 	forkSrc              string // pre-resolved log path from forkSource in apiNewAgent
 	at                   string
 	worktree             bool
-	worktreeBranch       string // optional custom branch for Herdr worktree.create
-	herdrWorktree        bool   // true when Herdr already created the git worktree workspace
-	back                 int    // (a Codex's copy: rewound to before the person's message back-th from the last — codexRewind)
-	atText               string // (its words)
-	atImages             int    // (how many images the rewound message itself had)
-	hasAtImages          bool   // (false when an older client omitted at_images)
-	clear                bool   // (its input emptied once seen holding them)
-	parentPane           string // (optional herdr parent pane for corral_spawn lineage)
-	placement            string // ("workspace" or "split")
-	prompt               string // (optional initial prompt for new Devin sessions, delivered via gated pane paste after startup)
-	model                string // (optional validated startup model, passed via modelFlag[kind])
-	effort               string // (optional validated startup effort for claude/codex/agy)
-	mode                 string // (optional validated startup --mode for agy)
-	sandbox              bool   // (optional startup --sandbox for agy)
-	key                  string // (idempotency key, reused as spawn evidence_key)
-	noExitRecord         bool   // (when CORRAL_EXITED_AGENTS=off, launch with bare exec without exit-code capture)
-	exitTok              string // (pre-generated launch token when CORRAL_EXITED_AGENTS=on)
-	claudeVersion        string // host's Claude Code version (empty: unknown -> keep inline ask hook)
-	permHookBin          string // absolute host corrald binary path when host advertises permission_hook
-	permHookSocket       string // host corrald unix socket path when host advertises permission_hook
-	permHookLaunch       string // random URL-safe launch token routing hook requests back to this owner/session/pane
-	permHookSubagent     bool   // host corrald advertises permission_hook_subagent
-	permHookSubagentHold int    // per-user subagent hold seconds (0..600) passed via --subagent-hold when permHookSubagent is true
-	devinLiveVersion     string // live-probed Devin CLI version right before launch (P1-02)
-	devinLiveBin         string // exact resolved Devin CLI absolute path probed right before launch (Round 3 §2)
-	devinConfigHash      string // live-probed ~/.config/devin/config.json hash right before launch
-	inSession            bool   // tmux: launch in a new window of targetTmuxSession instead of creating a new tmux session
-	targetTmuxSession    string // validated tmux session ID or name when inSession is true
+	worktreeBranch       string   // optional custom branch for Herdr worktree.create
+	herdrWorktree        bool     // true when Herdr already created the git worktree workspace
+	back                 int      // (a Codex's copy: rewound to before the person's message back-th from the last — codexRewind)
+	atText               string   // (its words)
+	atImages             int      // (how many images the rewound message itself had)
+	hasAtImages          bool     // (false when an older client omitted at_images)
+	clear                bool     // (its input emptied once seen holding them)
+	parentPane           string   // (optional herdr parent pane for corral_spawn lineage)
+	placement            string   // ("workspace" or "split")
+	prompt               string   // (optional initial prompt for new Devin sessions, delivered via gated pane paste after startup)
+	model                string   // (optional validated startup model, passed via modelFlag[kind])
+	effort               string   // (optional validated startup effort for claude/codex/agy)
+	mode                 string   // (optional validated startup --mode for agy)
+	sandbox              bool     // (optional startup --sandbox for agy)
+	allowResumeConfig    bool     // (internal: allow model/effort/mode/sandbox with resume during ACP->Terminal conversion)
+	key                  string   // (idempotency key, reused as spawn evidence_key)
+	intentID             string   // (optional persistent write-ahead launch_intent id)
+	noExitRecord         bool     // (when CORRAL_EXITED_AGENTS=off, launch with bare exec without exit-code capture)
+	exitTok              string   // (pre-generated launch token when CORRAL_EXITED_AGENTS=on)
+	claudeVersion        string   // host's Claude Code version (empty: unknown -> keep inline ask hook)
+	permHookBin          string   // absolute host corrald binary path when host advertises permission_hook
+	permHookSocket       string   // host corrald unix socket path when host advertises permission_hook
+	permHookLaunch       string   // random URL-safe launch token routing hook requests back to this owner/session/pane
+	permHookSubagent     bool     // host corrald advertises permission_hook_subagent
+	permHookSubagentHold int      // per-user subagent hold seconds (0..600) passed via --subagent-hold when permHookSubagent is true
+	devinLiveVersion     string   // live-probed Devin CLI version right before launch (P1-02)
+	devinLiveBin         string   // exact resolved Devin CLI absolute path probed right before launch (Round 3 §2)
+	devinConfigHash      string   // live-probed ~/.config/devin/config.json hash right before launch
+	inSession            bool     // tmux: launch in a new window of targetTmuxSession instead of creating a new tmux session
+	targetTmuxSession    string   // validated tmux session ID or name when inSession is true
+	extraFlags           []string // validated preserved CLI flags for in-place agent restart (agents_restart.go)
 }
 
 func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term.Session, socket, dir, kind, label string, how agentStart, run *newAgentRun) {
@@ -611,8 +705,8 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 	}
 	if kind == "claude" {
 		how.claudeVersion = s.claudeVersionForStart(ctx, sess)
-		if s.corrald != nil {
-			if tgt, ok := s.corrald.PermissionHookTargetForHost(sess.OwnerID, sess.HostID); ok {
+		if mgr := s.CorraldManager(); mgr != nil {
+			if tgt, ok := mgr.PermissionHookTargetForHost(sess.OwnerID, sess.HostID); ok {
 				how.permHookBin = tgt.BinPath
 				how.permHookSocket = tgt.SocketPath
 				how.permHookSubagent = tgt.SupportsSubagent
@@ -621,14 +715,16 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 				}
 			}
 		}
-	} else if kind == "devin" && s.corrald != nil {
-		if admitted, liveVer, liveBin, cfgHash := s.probeLiveDevinForLaunch(ctx, sess.OwnerID, sess.HostID, sess.Client()); admitted {
-			if tgt, ok := s.corrald.PermissionHookTargetForHost(sess.OwnerID, sess.HostID); ok && tgt.SupportsDevin {
-				how.permHookBin = tgt.BinPath
-				how.permHookSocket = tgt.SocketPath
-				how.devinLiveVersion = liveVer
-				how.devinLiveBin = liveBin
-				how.devinConfigHash = cfgHash
+	} else if kind == "devin" {
+		if mgr := s.CorraldManager(); mgr != nil {
+			if admitted, liveVer, liveBin, cfgHash := s.probeLiveDevinForLaunch(ctx, sess.OwnerID, sess.HostID, sess.Client()); admitted {
+				if tgt, ok := mgr.PermissionHookTargetForHost(sess.OwnerID, sess.HostID); ok && tgt.SupportsDevin {
+					how.permHookBin = tgt.BinPath
+					how.permHookSocket = tgt.SocketPath
+					how.devinLiveVersion = liveVer
+					how.devinLiveBin = liveBin
+					how.devinConfigHash = cfgHash
+				}
 			}
 		}
 	}
@@ -1111,11 +1207,11 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 					s.newAgents.setCodexAfterResult(run, rwDone, clDone, nmDone)
 				}
 				if kind == "devin" && how.resume == "" && how.prompt != "" {
-					sent := paneID != "" && tmuxSID != "" && s.devinSendInitialPrompt(ctx, sess, "tmux", sessionName, tmuxSID, tmuxSock, paneID, "", how.prompt)
-					out2["prompt_sent"] = sent
-					if !sent {
-						out2["prompt"] = how.prompt
+					pRes := promptNotRun
+					if paneID != "" && tmuxSID != "" {
+						pRes = s.devinSendInitialPrompt(ctx, sess, "tmux", sessionName, tmuxSID, tmuxSock, paneID, "", how.prompt, how.intentID)
 					}
+					s.recordPromptDeliveryOutcome(run, out2, pRes, how.prompt)
 				}
 				if how.worktree {
 					wtPath, wtBranch := tmuxMadeWorktree(string(out))
@@ -1209,11 +1305,11 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		}
 		if kind == "devin" && how.resume == "" && how.prompt != "" {
 			tp, ok := tmuxMadePane(sess, string(out))
-			sent := ok && tmuxSID != "" && s.devinSendInitialPrompt(ctx, sess, "tmux", sessionName, tmuxSID, tmuxSock, tp.pane, "", how.prompt)
-			out2["prompt_sent"] = sent
-			if !sent {
-				out2["prompt"] = how.prompt
+			pRes := promptNotRun
+			if ok && tmuxSID != "" {
+				pRes = s.devinSendInitialPrompt(ctx, sess, "tmux", sessionName, tmuxSID, tmuxSock, tp.pane, "", how.prompt, how.intentID)
 			}
+			s.recordPromptDeliveryOutcome(run, out2, pRes, how.prompt)
 		}
 		if how.worktree {
 			wtPath, wtBranch := tmuxMadeWorktree(string(out))
@@ -1270,6 +1366,14 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		keep = false
 		writeError(w, http.StatusNotFound, "not_found", "parent pane was not found in this herdr session")
 		return
+	}
+	if kind != "terminal" {
+		if sp := s.resolveHerdrSpawnPath(ctx, sess); sp != "" {
+			if spawnEnv == nil {
+				spawnEnv = map[string]string{}
+			}
+			spawnEnv["PATH"] = sp
+		}
 	}
 	c := herdrDialWait(w, ctx, sess, socket, 2*time.Second)
 	if c == nil {
@@ -1461,11 +1565,8 @@ startedOK:
 		s.newAgents.setCodexAfterResult(run, rwDone, clDone, nmDone)
 	}
 	if kind == "devin" && how.resume == "" && how.prompt != "" {
-		sent := s.devinSendInitialPrompt(ctx, sess, "herdr", "", "", "", pane, socket, how.prompt)
-		out["prompt_sent"] = sent
-		if !sent {
-			out["prompt"] = how.prompt
-		}
+		pRes := s.devinSendInitialPrompt(ctx, sess, "herdr", "", "", "", pane, socket, how.prompt, how.intentID)
+		s.recordPromptDeliveryOutcome(run, out, pRes, how.prompt)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -1581,12 +1682,12 @@ func agentArgs(kind string, how agentStart) []string {
 	case how.resume != "":
 		args = append(args, "--resume", how.resume)
 	}
-	if how.model != "" && how.resume == "" && agentModelOK(kind, how.model) {
+	if how.model != "" && (how.resume == "" || how.allowResumeConfig) && agentModelOK(kind, how.model) {
 		if flag := modelFlag[kind]; flag != "" {
 			args = append(args, flag, how.model)
 		}
 	}
-	if how.effort != "" && how.resume == "" && agentEffortOK(kind, how.effort) {
+	if how.effort != "" && (how.resume == "" || how.allowResumeConfig) && agentEffortOK(kind, how.effort) {
 		switch kind {
 		case "claude", "agy":
 			args = append(args, "--effort", how.effort)
@@ -1594,7 +1695,7 @@ func agentArgs(kind string, how agentStart) []string {
 			args = append(args, "-c", `model_reasoning_effort="`+how.effort+`"`)
 		}
 	}
-	if kind == "agy" && how.resume == "" {
+	if kind == "agy" && (how.resume == "" || how.allowResumeConfig) {
 		if how.mode != "" && agentModeOK(kind, how.mode) {
 			args = append(args, "--mode", how.mode)
 		}
@@ -1604,6 +1705,9 @@ func agentArgs(kind string, how agentStart) []string {
 	}
 	if how.worktree && !how.herdrWorktree && worktreeFlag[kind] != "" {
 		args = append(args, worktreeFlag[kind])
+	}
+	if len(how.extraFlags) > 0 {
+		args = append(args, how.extraFlags...)
 	}
 	return args
 }
@@ -1689,51 +1793,87 @@ func parseDevinPaneProc(out []byte) (pid, start int64, sid string, ok bool) {
 	return p, st, f[2], true
 }
 
+type promptDeliveryResult int
+
+const (
+	promptNotRun promptDeliveryResult = iota
+	promptSucceeded
+	promptUnknown
+)
+
 type devinInitialPromptIO struct {
-	findProc func(ctx context.Context) (pid, start int64, sid string, ok bool)
-	screen   func(ctx context.Context) (string, error)
-	send     func(ctx context.Context, pid, start int64, sid, boxDigest, prompt string) error
+	findProc     func(ctx context.Context) (pid, start int64, sid string, ok bool)
+	screen       func(ctx context.Context) (string, error)
+	onBeforeSend func() error
+	send         func(ctx context.Context, pid, start int64, sid, boxDigest, prompt string) error
+}
+
+func (s *Server) recordPromptDeliveryOutcome(run *newAgentRun, out map[string]any, res promptDeliveryResult, prompt string) {
+	if run != nil {
+		s.newAgents.mu.Lock()
+		run.promptRecorded = true
+		run.promptResult = res
+		s.newAgents.mu.Unlock()
+	}
+	switch res {
+	case promptSucceeded:
+		out["prompt_sent"] = true
+	case promptUnknown:
+		out["prompt_sent"] = false
+		out["prompt_unknown"] = true
+	default:
+		out["prompt_sent"] = false
+		out["prompt"] = prompt
+	}
 }
 
 // deliverDevinInitialPrompt waits for a newly started Devin pane to reach an
 // idle input box and delivers prompt via the gated pane-paste path (never on
-// CLI argv). Retries only on pre-send refusals (nothing typed yet).
-func deliverDevinInitialPrompt(ctx context.Context, prompt string, io devinInitialPromptIO, wait, step time.Duration) bool {
+// CLI argv). Distinguishes 3 exact states:
+//   - promptNotRun: pre-send validation/refusal/timeout before bytes were sent
+//   - promptSucceeded: confirmed delivery
+//   - promptUnknown: transport error / mid-send timeout after send started (lock_resend=true)
+func deliverDevinInitialPrompt(ctx context.Context, prompt string, io devinInitialPromptIO, wait, step time.Duration) promptDeliveryResult {
 	if prompt == "" {
-		return true
+		return promptSucceeded
 	}
 	deadline := time.Now().Add(wait)
 	for {
 		if ctx.Err() != nil {
-			return false
+			return promptNotRun
 		}
 		pid, start, sid, ok := io.findProc(ctx)
 		if ok {
 			if raw, err := io.screen(ctx); err == nil && devinIdleInput(raw) == nil {
 				plain := panelSGR.ReplaceAllString(raw, "")
 				if boxDigest, boxed := convo.DevinBoxDigest([]byte(plain)); boxed {
+					if io.onBeforeSend != nil {
+						if berr := io.onBeforeSend(); berr != nil {
+							return promptNotRun
+						}
+					}
 					serr := io.send(ctx, pid, start, sid, boxDigest, prompt)
 					if serr == nil {
-						return true
+						return promptSucceeded
 					}
 					if !devinPreSendRefused(serr) {
-						return false
+						return promptUnknown
 					}
 				}
 			}
 		}
 		if time.Now().After(deadline) {
-			return false
+			return promptNotRun
 		}
 		if !sleepWithCtx(ctx, step) {
-			return false
+			return promptNotRun
 		}
 	}
 }
 
 // devinSendInitialPrompt delivers the optional initial prompt to a newly
 // started Devin pane via gated bracketed paste over stdin (never via CLI args).
-func (s *Server) devinSendInitialPrompt(ctx context.Context, sess *term.Session, mode, tmuxName, tmuxSID, tmuxSock, pane, socket, prompt string) bool {
+func (s *Server) devinSendInitialPrompt(ctx context.Context, sess *term.Session, mode, tmuxName, tmuxSID, tmuxSock, pane, socket, prompt, intentID string) promptDeliveryResult {
 	tgt := sanitizeTmuxTarget(tmuxTargetID{SessionID: tmuxSID, SocketPath: tmuxSock})
 	io := devinInitialPromptIO{
 		findProc: func(pctx context.Context) (int64, int64, string, bool) {
@@ -1749,6 +1889,29 @@ func (s *Server) devinSendInitialPrompt(ctx context.Context, sess *term.Session,
 				return "", err
 			}
 			return string(res.Out), nil
+		},
+		onBeforeSend: func() error {
+			if intentID == "" || s.store == nil || !launchIntentIDRE.MatchString(intentID) {
+				return nil
+			}
+			muxOK := store.LaunchStepSucceeded
+			cliOK := store.LaunchStepSucceeded
+			inFlight := store.LaunchStepInFlight
+			patch := store.LaunchIntentPatch{
+				MuxStep:    &muxOK,
+				CliStep:    &cliOK,
+				PromptStep: &inFlight,
+			}
+			if pane != "" {
+				p := pane
+				patch.PaneID = &p
+			}
+			if tmuxName != "" {
+				m := tmuxName
+				patch.MuxSession = &m
+			}
+			_, err := s.store.UpdateLaunchIntent(ctx, sess.OwnerID, intentID, patch)
+			return err
 		},
 		send: func(pctx context.Context, pid, start int64, sid, boxDigest, text string) error {
 			_, err := s.runGated(pctx, sess, gatedReq{
@@ -2479,6 +2642,11 @@ func (a *newAgents) pruneLocked(now time.Time) {
 			delete(a.homes, sid)
 		}
 	}
+	for sid, sp := range a.spawnPaths {
+		if sp.val == "" && !now.Before(sp.retryAfter) {
+			delete(a.spawnPaths, sid)
+		}
+	}
 }
 
 func uncertainMapKey(who, dir, kind string) string {
@@ -2639,6 +2807,80 @@ func (a *newAgents) rememberHomeFailure(sessionID string) {
 	a.homes[sessionID] = cachedHome{retryAfter: time.Now().Add(newAgentHomeFailTTL)}
 }
 
+func (a *newAgents) spawnPathLookup(sessionID string) (val string, skipResolve bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	p, ok := a.spawnPaths[sessionID]
+	if !ok {
+		return "", false
+	}
+	if p.val != "" {
+		return p.val, true
+	}
+	if time.Now().Before(p.retryAfter) {
+		return "", true
+	}
+	delete(a.spawnPaths, sessionID)
+	return "", false
+}
+
+func (a *newAgents) rememberSpawnPath(sessionID, val string) {
+	if sessionID == "" || val == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.spawnPaths == nil {
+		a.spawnPaths = map[string]cachedSpawnPath{}
+	}
+	a.spawnPaths[sessionID] = cachedSpawnPath{val: val}
+}
+
+func (a *newAgents) rememberSpawnPathFailure(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.spawnPaths == nil {
+		a.spawnPaths = map[string]cachedSpawnPath{}
+	}
+	if cur, ok := a.spawnPaths[sessionID]; ok && cur.val != "" {
+		return
+	}
+	a.spawnPaths[sessionID] = cachedSpawnPath{retryAfter: time.Now().Add(newAgentHomeFailTTL)}
+}
+
+// resolveHerdrSpawnPath evaluates agentExtraPathSh once per session so herdr's
+// spawned shell inherits non-default nvm/fnm and user-local tool directories
+// matching capability probing and tmux launches.
+func (s *Server) resolveHerdrSpawnPath(ctx context.Context, sess *term.Session) string {
+	if sess == nil || sess.Client() == nil {
+		return ""
+	}
+	if cached, skip := s.newAgents.spawnPathLookup(sess.ID); skip {
+		return cached
+	}
+	pctx, pcancel := context.WithTimeout(ctx, 5*time.Second)
+	defer pcancel()
+	res, err := sshx.Exec(pctx, sess.Client(), herdrSpawnPathCommand, 32<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	if err == nil {
+		var found string
+		for _, raw := range strings.Split(string(res.Out), "\n") {
+			line := strings.TrimSuffix(raw, "\r")
+			if p, ok := strings.CutPrefix(line, herdrSpawnPathMarker); ok {
+				found = p
+			}
+		}
+		if found != "" && len(found) <= 16384 && !strings.ContainsAny(found, "\x00\n\r") {
+			s.newAgents.rememberSpawnPath(sess.ID, found)
+			return found
+		}
+	}
+	s.newAgents.rememberSpawnPathFailure(sess.ID)
+	return ""
+}
+
 // needsHomeForUncertain reports whether sessionID has an active uncertain
 // launch for who whose directory comparison against dir requires resolving the
 // remote home directory (and no cached home or active failure backoff exists).
@@ -2681,6 +2923,7 @@ func (a *newAgents) forgetSession(sessionID string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	delete(a.homes, sessionID)
+	delete(a.spawnPaths, sessionID)
 	prefix := sessionID + "\x00"
 	for k := range a.uncertain {
 		if strings.HasPrefix(k, prefix) {

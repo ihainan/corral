@@ -383,11 +383,11 @@ func newFakeGatedEnvWithDynamicFeatures(t *testing.T, featuresFn func() []string
 	s := &Server{
 		store:                   st,
 		terms:                   tm,
-		corrald:                 mgr,
 		perf:                    perf.New(perf.Options{}),
 		screenMatchV2Enabled:    true,
 		approvalReceiptsEnabled: true,
 	}
+	s.setCorraldManager(mgr)
 
 	return &fakeGatedEnv{
 		srv:       s,
@@ -925,7 +925,8 @@ func TestRunGatedErrorFallbackWhitelist(t *testing.T) {
 		t.Cleanup(func() { mgr.Close() })
 		mgr.OnHostConnected(ctx, u.ID, h.ID, "alice", "fp-p", "alice", sshClient)
 
-		s := &Server{store: st, corrald: mgr, perf: perf.New(perf.Options{})}
+		s := &Server{store: st, perf: perf.New(perf.Options{})}
+		s.setCorraldManager(mgr)
 		sess := newTestTermSession(t, u.ID, h.ID, "herdr", sshClient)
 
 		rctx, rcancel := context.WithTimeout(ctx, 3*time.Second)
@@ -1037,7 +1038,7 @@ func TestRunGatedErrorFallbackWhitelist(t *testing.T) {
 		env := newFakeGatedEnv(t, func(conn net.Conn, req proto.Request) {
 			t.Errorf("unexpected corrald RPC %s when corrald is nil", req.Method)
 		})
-		env.srv.corrald = nil
+		env.srv.setCorraldManager(nil)
 		out, err := env.srv.runGated(context.Background(), env.sess, baseReq)
 		if err != nil || string(out) != "ssh-fallback-ok\n" {
 			t.Fatalf("no_client: runGated = (%q, %v)", string(out), err)
@@ -1109,7 +1110,7 @@ func TestConvoPressReplyUnknownResultRecordsDedupDigest(t *testing.T) {
 
 	// Reuse env.sess (already registered in env.srv.terms) as a tmux session.
 	sess := env.sess
-	sess.Persistence = "tmux"
+	sess.SetPersistence("tmux")
 	sess.TmuxSession = "s1"
 	sess.SetTmuxIdentity("$0", "99", "")
 	env.srv.cfg = &config.Config{}
@@ -2239,12 +2240,57 @@ func TestCorraldGatedAgyNewFeatureFlagsMixedVersionFallback(t *testing.T) {
 			},
 		},
 		{
+			name:        "asurvey_choice_1_requires_FeatureAgySurveyChoiceV2",
+			dropFeature: proto.FeatureAgySurveyChoiceV2,
+			req: gatedReq{
+				Gate: "asurvey:" + dig16, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
+				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
+				Keys: []string{"1"}, Agent: "agy", MaxOut: 4096,
+			},
+		},
+		{
+			name:        "asurvey_requires_FeatureAgySurveySteadyV1",
+			dropFeature: proto.FeatureAgySurveySteadyV1,
+			req: gatedReq{
+				Gate: "asurvey:" + dig16, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
+				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
+				Keys: []string{"0"}, Agent: "agy", MaxOut: 4096,
+			},
+		},
+		{
+			name:        "aescp16_requires_FeatureAgySurveySteadyV1",
+			dropFeature: proto.FeatureAgySurveySteadyV1,
+			req: gatedReq{
+				Gate: "aescp:" + dig16, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
+				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
+				Keys: []string{"esc"}, Agent: "agy", MaxOut: 4096,
+			},
+		},
+		{
 			name:        "afree_requires_FeatureAgySurveyGateV1",
 			dropFeature: proto.FeatureAgySurveyGateV1,
 			req: gatedReq{
 				Gate: "afree:" + dig64, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
 				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
 				LenSpec: "5", Text: "hello", Agent: "agy", MaxOut: 4096,
+			},
+		},
+		{
+			name:        "afree_requires_FeatureAgyAutocompleteCursorV1",
+			dropFeature: proto.FeatureAgyAutocompleteCursorV1,
+			req: gatedReq{
+				Gate: "afree:" + dig64, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
+				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
+				LenSpec: "5", Text: "hello", Agent: "agy", MaxOut: 4096,
+			},
+		},
+		{
+			name:        "abox_requires_FeatureAgyAutocompleteCursorV1",
+			dropFeature: proto.FeatureAgyAutocompleteCursorV1,
+			req: gatedReq{
+				Gate: "abox:" + dig64, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
+				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
+				LenSpec: "keys", Keys: []string{"enter"}, Agent: "agy", MaxOut: 4096,
 			},
 		},
 		{
@@ -2257,10 +2303,37 @@ func TestCorraldGatedAgyNewFeatureFlagsMixedVersionFallback(t *testing.T) {
 			},
 		},
 		{
+			name:        "asendnow_requires_FeatureAgyAutocompleteCursorV1",
+			dropFeature: proto.FeatureAgyAutocompleteCursorV1,
+			req: gatedReq{
+				Gate: "asendnow:" + dig64, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
+				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
+				Keys: []string{"ctrl+enter"}, Agent: "agy", MaxOut: 4096,
+			},
+		},
+		{
 			name:        "amode_digest_requires_FeatureAgyModeDigestV1",
 			dropFeature: proto.FeatureAgyModeDigestV1,
 			req: gatedReq{
 				Gate: "amode:" + dig64, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
+				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
+				Keys: []string{"shift+tab"}, Agent: "agy", MaxOut: 4096,
+			},
+		},
+		{
+			name:        "amode_digest_requires_FeatureAgyAutocompleteCursorV1",
+			dropFeature: proto.FeatureAgyAutocompleteCursorV1,
+			req: gatedReq{
+				Gate: "amode:" + dig64, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
+				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
+				Keys: []string{"shift+tab"}, Agent: "agy", MaxOut: 4096,
+			},
+		},
+		{
+			name:        "amode_bare_requires_FeatureAgyAutocompleteCursorV1",
+			dropFeature: proto.FeatureAgyAutocompleteCursorV1,
+			req: gatedReq{
+				Gate: "amode", Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
 				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
 				Keys: []string{"shift+tab"}, Agent: "agy", MaxOut: 4096,
 			},
@@ -2336,6 +2409,56 @@ func TestCorraldGatedAgyNewFeatureFlagsMixedVersionFallback(t *testing.T) {
 			}
 		})
 	}
+
+	// Verify mixed-version FeatureAgySurveyChoiceV2 fallback behavior:
+	// a daemon with FeatureAgySurveyGateV1 but WITHOUT FeatureAgySurveyChoiceV2
+	// still handles Keys=["0"] over corrald while Keys=["1"|"2"|"3"] fall back to SSH.
+	t.Run("asurvey_v1_daemon_uses_corrald_for_0_and_ssh_fallback_for_ratings", func(t *testing.T) {
+		var v1Features []string
+		for _, f := range proto.DefaultFeatures() {
+			if f != proto.FeatureAgySurveyChoiceV2 {
+				v1Features = append(v1Features, f)
+			}
+		}
+		var rpcSendCount atomic.Int32
+		envV1 := newFakeGatedEnvWithFeatures(t, v1Features, func(conn net.Conn, req proto.Request) {
+			if req.Method == proto.MethodPaneSend {
+				rpcSendCount.Add(1)
+			}
+			resBytes, _ := json.Marshal(proto.PaneSendResult{Exit: 0, Out: []byte("corrald-ok")})
+			_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+		})
+
+		baseReq := gatedReq{
+			Gate: "asurvey:" + dig16, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
+			PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
+			Agent: "agy", MaxOut: 4096,
+		}
+
+		// Choice "0" still uses corrald (1 RPC, 0 SSH).
+		req0 := baseReq
+		req0.Keys = []string{"0"}
+		out0, err0 := envV1.srv.runGated(context.Background(), envV1.sess, req0)
+		if err0 != nil || strings.TrimSpace(string(out0)) != "corrald-ok" {
+			t.Fatalf("v1 daemon choice 0: got (%q, %v), want corrald-ok", string(out0), err0)
+		}
+		if envV1.sshCount.Load() != 0 || rpcSendCount.Load() != 1 {
+			t.Fatalf("v1 daemon choice 0 should use corrald: ssh=%d rpc=%d", envV1.sshCount.Load(), rpcSendCount.Load())
+		}
+
+		// Rating choices "1", "2", "3" cleanly fall back to SSH (0 new RPCs).
+		for i, choice := range []string{"1", "2", "3"} {
+			reqR := baseReq
+			reqR.Keys = []string{choice}
+			outR, errR := envV1.srv.runGated(context.Background(), envV1.sess, reqR)
+			if errR != nil || strings.TrimSpace(string(outR)) != "ssh-fallback-ok" {
+				t.Fatalf("v1 daemon choice %q: got (%q, %v), want ssh-fallback-ok", choice, string(outR), errR)
+			}
+			if envV1.sshCount.Load() != int32(i+1) || rpcSendCount.Load() != 1 {
+				t.Fatalf("v1 daemon choice %q should fall back to SSH without calling corrald: ssh=%d rpc=%d", choice, envV1.sshCount.Load(), rpcSendCount.Load())
+			}
+		}
+	})
 }
 
 // TestCorraldGatedAgyPhase2FeatureFallback verifies P0-3: when a connected
@@ -2718,5 +2841,97 @@ func TestCorraldGatedAgyClassfixV4FeatureFallback(t *testing.T) {
 				t.Fatalf("v4->v3 handoff downgrade %s: firstRPC=%d oldRPC=%d ssh=%d->%d", tc.name, firstRPCCount.Load(), oldRPCCount.Load(), beforeSSH, env.sshCount.Load())
 			}
 		})
+	}
+}
+
+// TestAgyScreenDigest16ThreeWayParity verifies exact 3-way digest equality across:
+//  1. gateway Go (web.agyScreenDigest16),
+//  2. SSH host shell pipe (agyScreenDigest16Pipe), and
+//  3. corrald daemon Go (agent.AgyScreenDigest16ForTest)
+//
+// across live-ticking ActiveItemsModel rows, bracketed wall-clock timer rows,
+// and leading spinners + parenthesized durations.
+func TestAgyScreenDigest16ThreeWayParity(t *testing.T) {
+	baseSurvey := "\nHow's the CLI experience so far? Help us improve:\n[1] Good  [2] Fine  [3] Bad  [0] Skip\n\nesc to cancel   auto · Gemini Carbon · high\n"
+	runShell := func(raw string) string {
+		t.Helper()
+		cmd := exec.Command("sh", "-c", agyScreenDigest16Pipe)
+		cmd.Stdin = strings.NewReader(raw)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("agyScreenDigest16Pipe failed: %v\n%s", err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	checkAllThree := func(name, raw string) string {
+		t.Helper()
+		webDig := agyScreenDigest16([]byte(raw))
+		shDig := runShell(raw)
+		agentDig := agent.AgyScreenDigest16ForTest([]byte(raw))
+		if webDig != shDig || webDig != agentDig {
+			t.Fatalf("%s 3-way digest mismatch: web=%q shell=%q corrald=%q", name, webDig, shDig, agentDig)
+		}
+		return webDig
+	}
+
+	pairs := []struct {
+		name string
+		a    string
+		b    string
+	}{
+		{
+			name: "active_subagent_elapsed_dot_duration",
+			a:    "\x1b[32m  ● Agent(self: Worker)  Matrix review... · 5m12s\x1b[0m\r\n" + baseSurvey,
+			b:    "  ● Agent(self: Worker)  Matrix review... · 5m13s   \n" + baseSurvey + "\n\n",
+		},
+		{
+			name: "active_subagent_hms_vs_s",
+			a:    "  ● Agent(self: Worker)  Matrix review... · 1h 2m 3s\n" + baseSurvey,
+			b:    "  ● Agent(self: Worker)  Matrix review... · 12s\n" + baseSurvey,
+		},
+		{
+			name: "bracketed_wall_clock_timer",
+			a:    "  ● [20:38:04] 4m timer running\n" + baseSurvey,
+			b:    "  ● [20:38:05] 3m59s timer running\n" + baseSurvey,
+		},
+		{
+			name: "leading_spinner_and_paren_duration",
+			a:    "  ⠋ Working (12s)\n" + baseSurvey,
+			b:    "  ⠙ Working (13s)\n" + baseSurvey,
+		},
+		{
+			name: "circle_spinner_and_spaced_paren_duration",
+			a:    "  ◐ Running (1m 23s)\n" + baseSurvey,
+			b:    "  ◌ Running (2m 4s)\n" + baseSurvey,
+		},
+		{
+			name: "indented_asterisk_spinner_and_elapsed_dot_duration",
+			a:    "  ✽ Agent(self: Worker) · 12s\n" + baseSurvey,
+			b:    "  ✻ Agent(self: Worker) · 15s\n" + baseSurvey,
+		},
+		{
+			name: "indented_asterisk_spinner_all_glyphs_1",
+			a:    "  ✢ Agent(self: Worker) · 1s\n" + baseSurvey,
+			b:    "  ✳ Agent(self: Worker) · 2s\n" + baseSurvey,
+		},
+		{
+			name: "indented_asterisk_spinner_all_glyphs_2",
+			a:    "  ✶ Agent(self: Worker) · 3s\n" + baseSurvey,
+			b:    "  ✼ Agent(self: Worker) · 4s\n" + baseSurvey,
+		},
+	}
+	for _, p := range pairs {
+		da := checkAllThree(p.name+"/a", p.a)
+		db := checkAllThree(p.name+"/b", p.b)
+		if da != db {
+			t.Fatalf("%s: digest changed across tick: a=%q b=%q", p.name, da, db)
+		}
+	}
+
+	// Non-ticking content differences MUST still produce distinct digests across all 3.
+	dOrig := checkAllThree("distinct/orig", "  ⠋ Working (12s)\n"+baseSurvey)
+	dDiff := checkAllThree("distinct/diff", "  ⠋ Compiling (12s)\n"+baseSurvey)
+	if dOrig == dDiff {
+		t.Fatalf("distinct non-timer text unexpectedly produced identical digest %q", dOrig)
 	}
 }

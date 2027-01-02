@@ -282,6 +282,8 @@ func validSessionPane(persistence, pane string) bool {
 		return herdrPane.MatchString(pane)
 	case "tmux":
 		return tmuxPane.MatchString(pane)
+	case persistACP:
+		return pane == "" || pane == persistACP
 	default:
 		return herdrPane.MatchString(pane)
 	}
@@ -289,6 +291,9 @@ func validSessionPane(persistence, pane string) bool {
 
 func convoStateKey(sess *term.Session, pane string) string {
 	p := sess.CurrentPersistence()
+	if p == persistACP {
+		return sess.ID + "\x00" + persistACP
+	}
 	if p == "herdr" || (p == "tmux" && pane != "") {
 		return sess.ID + "\x00" + pane
 	}
@@ -336,6 +341,21 @@ func convoLocateTmuxAllWithSocketAndExitsTokenSpecsCleanup(tmuxSocketPath string
 		tmuxSocketPath = ""
 	}
 	return convoLocateWithSessionExitsTokenSpecsCleanup("tmux_all", "", "", "watch", "", "", "", tmuxSocketPath, withExits, readSpecs, deleteSpecs, keepTokens, allowOrphanCleanup)
+}
+
+// hostObserveProbeCommand builds the single merged read-only host observation
+// probe used by HostObserver when corrald is absent:
+//  1. Enumerates `herdr session list --json` (if installed).
+//  2. Discovers live tmux sockets from default socket, configuredTmuxSocket,
+//     and /proc/[0-9]*/environ TMUX=<socket_path>,<pid>,<idx> of active coding
+//     agent processes (never blind full-filesystem scanning), then lists panes
+//     on each unique socket.
+//  3. Runs the shared /proc coding-agent locate scan.
+func hostObserveProbeCommand(configuredTmuxSocket string) string {
+	if !isValidTmuxSocket(configuredTmuxSocket) {
+		configuredTmuxSocket = ""
+	}
+	return convoLocateWithSessionExitsTokenSpecsCleanup("host_observe", "", "", "watch", "", "", "", configuredTmuxSocket, true, nil, nil, nil, false)
 }
 
 // tmuxCheckPaneCommand performs a lightweight read-only check of one tmux
@@ -548,7 +568,84 @@ func convoLocateWithSessionExitsTokenSpecsCleanup(mode, tmuxName, tmuxPane, time
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 mode=$1 times=$4 only=$5 sidwant=$6 pidwant=$7 tsock=$8
 ` + tmuxCmdHelperSh + `
-if [ "$mode" = tmux_all ]; then
+if [ "$mode" = host_observe ]; then
+  unset TMUX TMUX_PANE
+  us=$(printf '\037')
+  if command -v herdr >/dev/null 2>&1; then
+    hj=$(herdr session list --json 2>/dev/null | head -c 65536)
+    [ -n "$hj" ] && printf 'obsherdr=%s\0' "$hj"
+  else
+    printf 'obsherdr_missing=1\0'
+  fi
+  if command -v tmux >/dev/null 2>&1; then
+    _obs_seen_socks=""
+    _obs_all_tp=""
+    _obs_trunc=0
+    _obs_add_sock() {
+      _s="$1"
+      _rs=""
+      case "$_s" in
+        '') _rs=$(tmux -u display-message -p '#{socket_path}' 2>/dev/null | head -n 1) ;;
+        /*) _rs=$(tmux -u -S "$_s" display-message -p '#{socket_path}' 2>/dev/null | head -n 1) ;;
+        *)  _rs=$(tmux -u -L "$_s" display-message -p '#{socket_path}' 2>/dev/null | head -n 1) ;;
+      esac
+      [ -n "$_rs" ] || return 0
+      case "
+$_obs_seen_socks
+" in
+        *"
+$_rs
+"*) return 0 ;;
+      esac
+      _obs_seen_socks="$_obs_seen_socks
+$_rs"
+      case "$_s" in
+        '') _one=$(tmux -u list-panes -a -F "#{socket_path}${us}#{pid}${us}#{session_id}${us}#{session_name}${us}#{session_attached}${us}#{window_id}${us}#{window_index}${us}#{window_name}${us}#{window_active}${us}#{window_zoomed_flag}${us}#{?automatic-rename,1,0}${us}#{pane_id}${us}#{pane_index}${us}#{pane_pid}${us}#{pane_tty}${us}#{pane_current_command}${us}#{pane_current_path}${us}#{pane_active}${us}` + deadFmt + `${us}#{?@corral_ephemeral,1,0}${us}#{host_short}` + startTimeFmt + `${us}#{pane_title}" 2>/dev/null) ;;
+        /*) _one=$(tmux -u -S "$_s" list-panes -a -F "#{socket_path}${us}#{pid}${us}#{session_id}${us}#{session_name}${us}#{session_attached}${us}#{window_id}${us}#{window_index}${us}#{window_name}${us}#{window_active}${us}#{window_zoomed_flag}${us}#{?automatic-rename,1,0}${us}#{pane_id}${us}#{pane_index}${us}#{pane_pid}${us}#{pane_tty}${us}#{pane_current_command}${us}#{pane_current_path}${us}#{pane_active}${us}` + deadFmt + `${us}#{?@corral_ephemeral,1,0}${us}#{host_short}` + startTimeFmt + `${us}#{pane_title}" 2>/dev/null) ;;
+        *)  _one=$(tmux -u -L "$_s" list-panes -a -F "#{socket_path}${us}#{pid}${us}#{session_id}${us}#{session_name}${us}#{session_attached}${us}#{window_id}${us}#{window_index}${us}#{window_name}${us}#{window_active}${us}#{window_zoomed_flag}${us}#{?automatic-rename,1,0}${us}#{pane_id}${us}#{pane_index}${us}#{pane_pid}${us}#{pane_tty}${us}#{pane_current_command}${us}#{pane_current_path}${us}#{pane_active}${us}` + deadFmt + `${us}#{?@corral_ephemeral,1,0}${us}#{host_short}` + startTimeFmt + `${us}#{pane_title}" 2>/dev/null) ;;
+      esac
+      [ -n "$_one" ] || return 0
+      if [ -n "$_obs_all_tp" ]; then
+        _obs_all_tp="$_obs_all_tp
+$_one"
+      else
+        _obs_all_tp="$_one"
+      fi
+      if [ "$(printf '%s' "$_obs_all_tp" | wc -c)" -gt 262144 ]; then
+        _obs_trunc=1
+      fi
+    }
+    _obs_add_sock ""
+    [ -n "$tsock" ] && _obs_add_sock "$tsock"
+    if [ -r /proc/self/stat ]; then
+      for _pd in /proc/[0-9]*; do
+        [ -O "$_pd" ] || continue
+        [ -r "$_pd/comm" ] && [ -r "$_pd/environ" ] || continue
+        IFS= read -r _pc <"$_pd/comm" 2>/dev/null || continue
+        _is_ag=0
+        case "$_pc" in
+          claude|codex|agy|antigravity|opencode|devin|pi) _is_ag=1 ;;
+          node|bun) grep -q 'claude' "$_pd/cmdline" 2>/dev/null && _is_ag=1 ;;
+          [0-9]*.[0-9]*) case $(readlink "$_pd/exe" 2>/dev/null) in */claude/*) _is_ag=1 ;; esac ;;
+        esac
+        [ "$_is_ag" = 1 ] || continue
+        _tm=$(tr '\0\n' '\n\001' <"$_pd/environ" 2>/dev/null | sed -n 's/^TMUX=//p' | head -n 1)
+        _sp=${_tm%%,*}
+        case "$_sp" in
+          /*) [ -S "$_sp" ] && _obs_add_sock "$_sp" ;;
+        esac
+        [ "$_obs_trunc" = 1 ] && break
+      done
+    fi
+    if [ "$_obs_trunc" = 1 ]; then
+      printf 'tmuxpanes_err=truncated\0'
+    elif [ -n "$_obs_all_tp" ]; then
+      printf '` + panesKey + `=%s\0' "$_obs_all_tp"
+    else
+      printf '` + panesKey + `=\0'
+    fi
+  fi
+elif [ "$mode" = tmux_all ]; then
   unset TMUX TMUX_PANE
   us=$(printf '\037')
   if tp=$(tcmd list-panes -a -F "#{socket_path}${us}#{pid}${us}#{session_id}${us}#{session_name}${us}#{session_attached}${us}#{window_id}${us}#{window_index}${us}#{window_name}${us}#{window_active}${us}#{window_zoomed_flag}${us}#{?automatic-rename,1,0}${us}#{pane_id}${us}#{pane_index}${us}#{pane_pid}${us}#{pane_tty}${us}#{pane_current_command}${us}#{pane_current_path}${us}#{pane_active}${us}` + deadFmt + `${us}#{?@corral_ephemeral,1,0}${us}#{host_short}` + startTimeFmt + `${us}#{pane_title}" 2>/dev/null); then
@@ -624,7 +721,11 @@ codex_resume_of() {
 ` + convoEndpointSh + claudeConfigDirSh + `
 # A process's record: what it is, where its log is, and where it runs.
 rec() { # pid start fg procstart sid log agent [via]
-  env=$(tr '\0\n' '\n\001' <"/proc/$1/environ" 2>/dev/null | grep -E '^(HERDR_PANE_ID|HERDR_SOCKET_PATH|TMUX|TMUX_PANE)=' | head -c 4096)
+  if [ "$mode" = host_observe ]; then
+    env=$(tr '\0\n' '\n\001' <"/proc/$1/environ" 2>/dev/null | grep -E '^(HERDR_PANE_ID|HERDR_SOCKET_PATH|TMUX|TMUX_PANE|CORRAL_PARENT_PANE|CORRAL_PARENT_TERM|CORRAL_PARENT_SESSION)=' | head -c 4096)
+  else
+    env=$(tr '\0\n' '\n\001' <"/proc/$1/environ" 2>/dev/null | grep -E '^(HERDR_PANE_ID|HERDR_SOCKET_PATH|TMUX|TMUX_PANE)=' | head -c 4096)
+  fi
   link_of "/proc/$1/fd/0" 200; tty=$l
   # (Read with the shell's own read: a process started for each step of
   # each of them, as many as there are, is most of what this takes.)
@@ -645,7 +746,7 @@ rec() { # pid start fg procstart sid log agent [via]
   # of what it holds, and is never ahead. Their fractions made nine digits
   # long, to be compared as text.)
   lw= lt=; [ -n "$6" ] && lw=$(stat -c %Y "$6" 2>/dev/null)
-  if [ "$times" = times ] && [ -n "$6" ] && [ "${6%.jsonl}" != "$6" ]; then
+  if { [ "$times" = times ] || [ "$times" = watch ]; } && [ -n "$6" ] && [ "${6%.jsonl}" != "$6" ]; then
     lt=$(tail -c 262144 "$6" 2>/dev/null | grep -aEo '"(timestamp|created_at)" *: *"20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9:.]*Z"' | cut -d'"' -f4 |
       awk -v now="$(date -u +%Y-%m-%dT%H:%M:%S).999999999" '{ t = $0; sub(/Z$/, "", t); if (t !~ /\./) t = t "."; i = index(t, "."); t = substr(t, 1, i) substr(substr(t, i + 1) "000000000", 1, 9) }
         (t "") <= (now "") && (t "") > (k "") { k = t; m = $0 } END { print m }')
@@ -662,7 +763,7 @@ rec() { # pid start fg procstart sid log agent [via]
   fi
   _sn_line=
   [ -n "$_rec_sname" ] && _sn_line="sname=$_rec_sname$nl"
-  if [ "$mode" = tmux_all ]; then
+  if [ "$mode" = tmux_all ] || [ "$mode" = host_observe ]; then
     printf 'pid=%s\nstart=%s\nbtime=%s\nhz=%s\nfg=%s\nprocstart=%s\nsid=%s\nlog=%s\nlogmtime=%s\nlogts=%s\ntty=%s\ncwd=%s\nanc=%s\nagent=%s\nvia=%s\nep=%s\nauth=%s\nac=%s\nprocstatus=%s\nwaitingfor=%s\nlogstate=%s\n%s%s\0' "$1" "$2" "$btime" "$hz" "$3" "$4" "$5" "$6" "$lw" "$lt" "$tty" "$cwd" "$anc" "$7" "${8-}" "$ep" "$auth" "$ac" "$_rec_pst" "$_rec_pwf" "$_rec_lst" "$_sn_line" "$env"
     _rec_sname= _rec_pst= _rec_pwf= _rec_lst=
   else
@@ -775,7 +876,7 @@ emit_claude() { # pid sessionfile cfgdir
   # "name" key anywhere in the JSON; Claude Code's sessions/<pid>.json currently
   # has no nested object containing a "name" field.
   json_str_esc name; clip_sname; _rec_sname=$v
-  if [ "$mode" = tmux_all ]; then
+  if [ "$mode" = tmux_all ] || [ "$mode" = host_observe ]; then
     json_str status; _rec_pst=$v
     json_str waitingFor; _rec_pwf=$v
   fi
@@ -959,7 +1060,7 @@ meta_of() { head -n 1 "$1" 2>/dev/null | head -c 8192 | awk 'match($0, /"payload
 # write silence window).
 codex_turn_state() {
   _cts=
-  [ "$mode" = tmux_all ] && [ -f "$1" ] || return 0
+  { [ "$mode" = tmux_all ] || [ "$mode" = host_observe ]; } && [ -f "$1" ] || return 0
   _cts=$(tail -c 65536 "$1" 2>/dev/null | awk '
     /"type"[ ]*:[ ]*"event_msg"/ {
       ts = ""
@@ -998,7 +1099,7 @@ for d in $codexes; do
     case $l in ''|*"$nl"*) continue;; "$cxhome"/sessions/*/rollout-*.jsonl) ;; *) continue;; esac
     codex_subagent "$l" && continue
     codex_turn_state "$l"
-    if [ "$mode" = tmux_all ]; then
+    if [ "$mode" = tmux_all ] || [ "$mode" = host_observe ]; then
       printf 'cand=%s\ncandcwd=%s\ncandts=%s\ncandmtime=%s\ncandfork=%s\ncandstate=%s\0' "$l" "$(meta_of "$l" cwd)" "$(meta_of "$l" timestamp)" "$(stat -c %Y "$l" 2>/dev/null)" "$(meta_of "$l" forked_from_id)" "$_cts"
     else
       printf 'cand=%s\ncandcwd=%s\ncandts=%s\ncandmtime=%s\ncandfork=%s\0' "$l" "$(meta_of "$l" cwd)" "$(meta_of "$l" timestamp)" "$(stat -c %Y "$l" 2>/dev/null)" "$(meta_of "$l" forked_from_id)"
@@ -1042,7 +1143,7 @@ for d in $codexes; do
   fi
   stat_of "$pid" || continue
   _rec_lst=
-  if [ "$mode" = tmux_all ] && [ -n "$log" ]; then
+  if { [ "$mode" = tmux_all ] || [ "$mode" = host_observe ]; } && [ -n "$log" ]; then
     codex_turn_state "$log"
     _rec_lst=$_cts
   fi
@@ -1275,6 +1376,7 @@ type convoProc struct {
 	fgKnown     bool  // true when /proc scan explicitly reported fg=0 or fg=1 (P1-12)
 	started     int64 // when it started, unix milliseconds (0 when not known; within the second the host's boot time is known to)
 	wrote       int64 // when its log was last written, unix milliseconds (0: not known)
+	rawMtime    int64 // raw file mtime from logmtime, unix milliseconds (0: not known)
 	wroteTold   bool  // wrote is its last record's time (not the file's)
 	sid, log    string
 	sessionName string // (Claude Code) sessions/<pid>.json "name" (SendMessage peer name)
@@ -1283,17 +1385,20 @@ type convoProc struct {
 	// holds (opencode serve --service, found by the port it talks to):
 	// what herdr says of its session may be another pane's (the service
 	// tells herdr, as the pane that began it), not taken.
-	ocService     bool
-	piAmbiguous   bool  // (pi) multiple pi processes share the same session directory
-	piMtime       int64 // (pi) latest session file mtime in unix ms (for comparison with started)
-	herdrPane     string
-	herdrSocket   string
-	tmuxSocket    string // (TMUX is "<socket>,<server pid>,<session index>")
-	tmuxServerPID string
-	tmuxPane      string
-	tty           string     // what its input is ("/dev/pts/3"; a pipe, or "", when it has no terminal)
-	cwd           string     // where it runs
-	anc           []convoAnc // its parent, the parent's parent… (to 40, not init)
+	ocService           bool
+	piAmbiguous         bool  // (pi) multiple pi processes share the same session directory
+	piMtime             int64 // (pi) latest session file mtime in unix ms (for comparison with started)
+	herdrPane           string
+	herdrSocket         string
+	corralParentPane    string
+	corralParentTerm    string
+	corralParentSession string
+	tmuxSocket          string // (TMUX is "<socket>,<server pid>,<session index>")
+	tmuxServerPID       string
+	tmuxPane            string
+	tty                 string     // what its input is ("/dev/pts/3"; a pipe, or "", when it has no terminal)
+	cwd                 string     // where it runs
+	anc                 []convoAnc // its parent, the parent's parent… (to 40, not init)
 	// ep: the host its requests go to, where that is not the model's own
 	// maker (so "" for api.anthropic.com, and for a Codex at OpenAI's own);
 	// auth: how it signs in, one of convoAuths. Read on the host, which
@@ -1433,6 +1538,8 @@ type convoLocated struct {
 	hostNow                        int64                          // the host's clock when it was looked at, unix milliseconds (0: not known)
 	bootID                         string                         // Linux /proc/sys/kernel/random/boot_id when available
 	resumeOf                       map[int64]string               // ("codex resume <id>": by pid, the conversation each was started at)
+	obsHerdrRaw                    string                         // (host_observe `herdr session list --json` output)
+	obsHerdrMissing                bool                           // (host_observe herdr not installed)
 }
 
 // now: the host's clock when it was looked at (to the end of its second),
@@ -1539,6 +1646,14 @@ func parseConvoLocate(out string) (l convoLocated) {
 		}
 		if rec == "panemissing=1" {
 			l.paneMissing = true
+			continue
+		}
+		if rec == "obsherdr_missing=1" {
+			l.obsHerdrMissing = true
+			continue
+		}
+		if v, ok := strings.CutPrefix(rec, "obsherdr="); ok {
+			l.obsHerdrRaw = v
 			continue
 		}
 		if v, ok := strings.CutPrefix(rec, "tmuxpanes_err="); ok {
@@ -1655,8 +1770,11 @@ func parseConvoLocate(out string) (l convoLocated) {
 				// When its log was last written: what the agent last said
 				// or was told, for a pane the gateway never saw change.
 				// (Its last record's time, where it has one: see logts.)
-				if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 && !p.wroteTold {
-					p.wrote = n * 1000
+				if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+					p.rawMtime = n * 1000
+					if !p.wroteTold {
+						p.wrote = n * 1000
+					}
 				}
 			case "logts":
 				// The time its last record says (a JSON log's): the file's
@@ -1700,6 +1818,18 @@ func parseConvoLocate(out string) (l convoLocated) {
 				p.herdrPane = v
 			case "HERDR_SOCKET_PATH":
 				p.herdrSocket = v
+			case "CORRAL_PARENT_PANE":
+				if len(v) <= 64 {
+					p.corralParentPane = v
+				}
+			case "CORRAL_PARENT_TERM":
+				if len(v) <= 128 {
+					p.corralParentTerm = v
+				}
+			case "CORRAL_PARENT_SESSION":
+				if len(v) <= 128 {
+					p.corralParentSession = v
+				}
 			case "TMUX":
 				parts := strings.Split(v, ",")
 				if len(parts) == 3 {
@@ -2865,6 +2995,16 @@ type convoState struct {
 	agyDBWalMtime  time.Time
 	agyDBWasBusy   bool
 	agyDBWasGrew   bool
+	// (An Antigravity CLI parent conversation: cached waiting subagents from conversation_summaries.db.)
+	agyWaitSubStatAt    time.Time
+	agyWaitSubQueriedAt time.Time
+	agyWaitSubChecked   bool
+	agyWaitSubSize      int64
+	agyWaitSubMtime     time.Time
+	agyWaitSubWalExist  bool
+	agyWaitSubWalSize   int64
+	agyWaitSubWalMtime  time.Time
+	agyWaitingSubs      []convoWaitingSubagent
 	// (An Antigravity CLI transcript: 64-byte content anchors detecting
 	// in-place TranscriptAppender.Rewrite when SFTP Stat().Sys() is nil and
 	// ModTime() has only second-level resolution.)
@@ -3498,9 +3638,12 @@ type convoBind struct {
 	// for an agent whose endpoint is not read (OpenCode's). Auth: how it
 	// signs in (convoAuths). The host of the address only: a token, and a
 	// key an address may carry, stay on the host.
-	Via  string `json:"via,omitempty"`
-	Auth string `json:"auth,omitempty"`
-	ac   string
+	Via              string `json:"via,omitempty"`
+	Auth             string `json:"auth,omitempty"`
+	Transport        string `json:"transport,omitempty"`          // "acp" for Antigravity native ACP sessions
+	WorkerInstanceID string `json:"worker_instance_id,omitempty"` // ACP worker instance ID
+	Sandbox          string `json:"sandbox,omitempty"`            // "enabled" | "disabled" | "unknown"
+	ac               string
 	// started is when the process started (unix milliseconds; 0 when not
 	// known): what was queued before was another process's.
 	started int64
@@ -3556,9 +3699,14 @@ type convoAnswer struct {
 	// this conversation to currently-online Corral agent sessions/panes matched
 	// from the latest locate scan.
 	Peers              map[string]convo.PeerInfo `json:"peers,omitempty"`
+	WaitingSubagents   []convoWaitingSubagent    `json:"waiting_subagents,omitempty"`
 	PermissionRequest  *convoPermissionRequest   `json:"permission_request,omitempty"`
 	PermissionRequests []convoPermissionRequest  `json:"permission_requests,omitempty"`
 	PermissionOutcome  *convoPermissionOutcome   `json:"permission_outcome,omitempty"`
+	AcpLive            *proto.AgyACPLiveTurn     `json:"acp_live,omitempty"`
+	AcpAuthRequired    bool                      `json:"acp_auth_required,omitempty"`
+	AcpSandbox         string                    `json:"acp_sandbox,omitempty"`
+	AcpLastError       string                    `json:"acp_last_error,omitempty"`
 	Entries            []convo.Entry             `json:"entries"`
 }
 
@@ -3635,6 +3783,9 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 		return nil, false
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	if sess.CurrentPersistence() == persistACP {
+		return s.readConversationAgyACP(w, r, sess, pane, gen, rev, older, look)
+	}
 	if sess.CurrentPersistence() != "herdr" && sess.CurrentPersistence() != "tmux" {
 		perfOutcome = convoUnsupported
 		return &convoAnswer{Reason: convoUnsupported, Entries: []convo.Entry{}}, true
@@ -3861,6 +4012,11 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 				postUnlock = append(postUnlock, notifyFn)
 			}
 			if waits {
+				ans.AgentStatus, ans.WaitingFor = "waiting", "permission prompt"
+			}
+		}
+		if st.reason == convoNoLog && sess.CurrentPersistence() == "tmux" && st.bind != nil && st.agent == "codex" && !st.sub {
+			if s.codexNoLogWaits(ctx, sess, st) {
 				ans.AgentStatus, ans.WaitingFor = "waiting", "permission prompt"
 			}
 		}
@@ -4174,6 +4330,24 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 	if merged := mergeTmuxBgAgentList(nativeSubs, keptCLIs); len(merged) > 0 {
 		ans.BgAgentList = merged
 	}
+	if st.agent == "agy" && !st.sub {
+		hasActiveSubagents := false
+		if ag, ok := st.parser.(*convo.Agy); ok && len(ag.Subagents()) > 0 {
+			hasActiveSubagents = true
+		}
+		if !hasActiveSubagents {
+			for _, r := range ans.Running {
+				if r.Kind == "agent" {
+					hasActiveSubagents = true
+					break
+				}
+			}
+		}
+		if !hasActiveSubagents && len(ans.BgAgentList) > 0 {
+			hasActiveSubagents = true
+		}
+		ans.WaitingSubagents = s.agyWaitingSubagents(ctx, sess, st, hasActiveSubagents)
+	}
 	if ended := convo.EndedCmds(st.parser); len(ended) > 0 {
 		liveIDs := make(map[string]bool, len(ans.Running)+len(keptCLIs))
 		for _, r := range ans.Running {
@@ -4232,8 +4406,34 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 		ocBoundSID = strings.TrimSpace(st.bind.Session)
 	}
 	ans.Bind = cloneConvoBind(st.bind)
+	var enrichPane, enrichSID, enrichReply string
+	if ans.Available && st.parser != nil && st.reason == "" && !st.sub && ans.AgentStatus != "busy" && len(ans.Running) == 0 {
+		if reply, ok := convo.LastAssistantReply(st.parser); ok && strings.TrimSpace(reply.Text) != "" {
+			enrichPane = pane
+			if enrichPane == "" && st.bind != nil {
+				enrichPane = st.bind.Pane
+			}
+			enrichSID = ocBoundSID
+			enrichReply = reply.Text
+		}
+	}
 	st.mu.Unlock()
 	stLocked = false
+	if enrichPane != "" && enrichReply != "" {
+		var curMark string
+		var env inboxMetaEnvelope
+		if json.Unmarshal(sess.Info().Meta, &env) == nil {
+			for _, ws := range env.Workspaces {
+				for _, ag := range ws.Agents {
+					if !ag.Exited && ag.PaneID == enrichPane && ag.TurnMark != "" {
+						curMark = ag.TurnMark
+						break
+					}
+				}
+			}
+		}
+		s.enrichInboxDeliverySummaryFromTurn(sess, enrichPane, curMark, enrichSID, enrichReply)
+	}
 	if hasOpenCodePermissionRequests(ans.PermissionRequests) {
 		if liveStrictPaneFailed {
 			stripOpenCodePermissionRequests(&ans)
@@ -5363,6 +5563,10 @@ func (st *convoState) adopt(sid, log, agent, reason string) {
 		st.agyDBChecked, st.agyDBSize, st.agyDBMtime = false, 0, time.Time{}
 		st.agyDBWalExist, st.agyDBWalSize, st.agyDBWalMtime = false, 0, time.Time{}
 		st.agyDBWasBusy, st.agyDBWasGrew = false, false
+		st.agyWaitSubStatAt, st.agyWaitSubQueriedAt, st.agyWaitSubChecked = time.Time{}, time.Time{}, false
+		st.agyWaitSubSize, st.agyWaitSubMtime = 0, time.Time{}
+		st.agyWaitSubWalExist, st.agyWaitSubWalSize, st.agyWaitSubWalMtime = false, 0, time.Time{}
+		st.agyWaitingSubs = nil
 		st.agyIdleBox, st.agyInterruptNotice, st.agyIdleBoxStreak, st.agyIdleBoxFor, st.agyIdleBoxStep = false, false, 0, "", 0
 		st.clearAgyAnchors()
 		st.long, st.strip, st.ocCursor, st.ocCursorK, st.ocCursorID = nil, b64Strip{}, 0, 0, ""
@@ -5406,6 +5610,7 @@ func (st *convoState) resetForLogRewrite() {
 	st.olderLog, st.olderChecked, st.hops, st.olderSeen, st.chainStart = "", false, 0, nil, false
 	st.long, st.strip = nil, b64Strip{}
 	st.agyDBStatAt, st.agyDBQueriedAt, st.agyDBChecked = time.Time{}, time.Time{}, false
+	st.agyWaitSubStatAt, st.agyWaitSubQueriedAt, st.agyWaitSubChecked = time.Time{}, time.Time{}, false
 	st.agyIdleBox, st.agyInterruptNotice, st.agyIdleBoxStreak, st.agyIdleBoxFor, st.agyIdleBoxStep = false, false, 0, "", 0
 	st.clearAgyAnchors()
 	if st.bind != nil {
@@ -5416,7 +5621,7 @@ func (st *convoState) resetForLogRewrite() {
 // seekTailForLargeLog positions a freshly opened or rewritten large log
 // (> convoTail) at size-convoTail so reads only transfer the latest tail
 // window instead of replaying tens of megabytes from byte 0.
-func (st *convoState) seekTailForLargeLog(c *sftplite.Client, sess *term.Session, size int64) {
+func (st *convoState) seekTailForLargeLog(s *Server, c *sftplite.Client, sess *term.Session, size int64) {
 	if size <= convoTail {
 		return
 	}
@@ -5428,14 +5633,43 @@ func (st *convoState) seekTailForLargeLog(c *sftplite.Client, sess *term.Session
 	if st.agent == "claude" && !st.sub {
 		st.lookEarlierTitle(sess, st.offset+convoTitleSlack)
 	} else if ag, ok := st.parser.(*convo.Agy); ok && !st.sub {
-		if head, herr := c.ReadRange(st.log, 0, 16<<10); herr == nil {
+		seeded := ""
+		if s != nil && sess != nil {
+			if st.pane != "" {
+				if t := strings.TrimSpace(s.herdrSocks.agyTitleOf(sess.ID, st.pane)); t != "" && !convo.IsGenericGeneratedTitle(t) {
+					seeded = t
+				}
+			}
+			if seeded == "" && st.sid != "" && sess.OwnerID > 0 && s.store != nil {
+				sctx, scancel := context.WithTimeout(context.Background(), 2*time.Second)
+				if cached, cerr := s.store.CachedThoughtTranslations(sctx, sess.OwnerID, "_", []string{"agy-sid:" + strings.ToLower(st.sid)}); cerr == nil {
+					if t := strings.TrimSpace(cached["agy-sid:"+strings.ToLower(st.sid)]); t != "" && !convo.IsGenericGeneratedTitle(t) {
+						seeded = t
+					}
+				}
+				scancel()
+			}
+		}
+		if head, herr := c.ReadRange(st.log, 0, 256<<10); herr == nil {
 			st.updateAgyHead(head)
-			tmp := convo.NewAgy()
+			if seeded != "" {
+				ag.SetTitle(seeded)
+			} else {
+				tmp := convo.NewAgy()
+				tmp.Feed(head)
+				ag.SetTitle(tmp.Title())
+			}
+		} else if seeded != "" {
+			ag.SetTitle(seeded)
+		}
+	} else if cx, ok := st.parser.(*convo.Codex); ok && !st.sub {
+		if head, herr := c.ReadRange(st.log, 0, 256<<10); herr == nil {
+			tmp := convo.NewCodex()
 			tmp.Feed(head)
-			ag.SetTitle(tmp.Title())
+			cx.SetTitle(tmp.Title())
 		}
 	} else if pi, ok := st.parser.(*convo.Pi); ok && !st.sub {
-		if head, herr := c.ReadRange(st.log, 0, 128<<10); herr == nil {
+		if head, herr := c.ReadRange(st.log, 0, 256<<10); herr == nil {
 			tmp := convo.NewPi()
 			tmp.Feed(head)
 			pi.SetTitle(tmp.Title())
@@ -5565,7 +5799,7 @@ func (s *Server) readConvoWithCtx(parentCtx context.Context, sess *term.Session,
 			// (A Codex's read from its start: what it goes on from, if
 			// anything — told by readOlder, asked for as anything before.)
 			st.older = codexChains(st)
-			st.seekTailForLargeLog(c, sess, size)
+			st.seekTailForLargeLog(s, c, sess, size)
 		}
 		n := min(size-st.offset, limit)
 		var data []byte
@@ -5599,7 +5833,7 @@ func (s *Server) readConvoWithCtx(parentCtx context.Context, sess *term.Session,
 			if mismatch {
 				st.resetForLogRewrite()
 				limit = convoTail
-				st.seekTailForLargeLog(c, sess, size)
+				st.seekTailForLargeLog(s, c, sess, size)
 				n = min(size-st.offset, limit)
 				data, err = c.ReadRange(st.log, st.offset, int(n))
 				if err != nil {
@@ -5804,30 +6038,54 @@ func convoCustomTitle(sess *term.Session, log, sid string, upto int64) []byte {
 	return customTitleLine(out, sid)
 }
 
-// customTitleLine: the row, if it is one (a row of its own, not the words
-// inside another's), of that session.
+// customTitleLine: picks the winning title row for session sid from grep/awk
+// output — the last "custom-title" row wins, else the last "ai-title" row.
 func customTitleLine(out []byte, sid string) []byte {
-	var r struct {
-		Type        string `json:"type"`
-		CustomTitle string `json:"customTitle"`
-		SessionID   string `json:"sessionId"`
+	var lastCustom, lastAI []byte
+	for _, rawLine := range bytes.Split(out, []byte{'\n'}) {
+		rawLine = bytes.TrimSpace(rawLine)
+		if len(rawLine) == 0 {
+			continue
+		}
+		var r struct {
+			Type        string `json:"type"`
+			CustomTitle string `json:"customTitle"`
+			AITitle     string `json:"aiTitle"`
+			SessionID   string `json:"sessionId"`
+		}
+		if json.Unmarshal(rawLine, &r) != nil || (r.SessionID != "" && r.SessionID != sid) {
+			continue
+		}
+		switch r.Type {
+		case "custom-title":
+			if line, err := json.Marshal(map[string]string{"type": r.Type, "customTitle": r.CustomTitle}); err == nil {
+				lastCustom = append(line, '\n')
+			}
+		case "ai-title":
+			if strings.TrimSpace(r.AITitle) != "" {
+				if line, err := json.Marshal(map[string]string{"type": r.Type, "aiTitle": r.AITitle}); err == nil {
+					lastAI = append(line, '\n')
+				}
+			}
+		}
 	}
-	if json.Unmarshal(bytes.TrimSpace(out), &r) != nil || r.Type != "custom-title" || (r.SessionID != "" && r.SessionID != sid) {
-		return nil
+	if len(lastCustom) > 0 {
+		return lastCustom
 	}
-	line, err := json.Marshal(map[string]string{"type": r.Type, "customTitle": r.CustomTitle})
-	if err != nil {
-		return nil
-	}
-	return append(line, '\n')
+	return lastAI
 }
 
 // convoTitleCommand: fixed, its first upto bytes only, the log's path (one locateConvo found, under
 // .claude/projects/) and the session id (validated) its arguments. Rows
 // Claude Code writes for a name begin so; a tool's input that holds the
 // words does not. Of this session's only (a log may hold another's).
+// Matches both "custom-title" and "ai-title" so >4 MiB Claude logs don't lose
+// their ai-title, preferring the last custom-title over the last ai-title.
 func convoTitleCommand(log, sid string, upto int64) string {
-	return "head -c " + strconv.FormatInt(max(upto, 0), 10) + " " + sshx.QuoteShell(log) + " 2>/dev/null | LC_ALL=C grep -a '^{\"type\":\"custom-title\"' | grep -F " + sshx.QuoteShell(`"sessionId":"`+sid+`"`) + " | tail -n 1 | head -c 65536"
+	return "head -c " + strconv.FormatInt(max(upto, 0), 10) + " " + sshx.QuoteShell(log) +
+		` 2>/dev/null | LC_ALL=C grep -a -E '^\{"type":"(custom-title|ai-title)"' | grep -F ` +
+		sshx.QuoteShell(`"sessionId":"`+sid+`"`) +
+		` | awk '/^\{"type":"custom-title"/{c=$0} /^\{"type":"ai-title"/{a=$0} END{if(c!="") print c; else if(a!="") print a}' | head -c 65536`
 }
 
 // readOlder reads in the part of the log before what was read: up to
@@ -5901,7 +6159,7 @@ func (s *Server) readOlderCtx(parentCtx context.Context, sess *term.Session, st 
 					return errLogChanged
 				}
 				fsize := fi.Size()
-				st.seekTailForLargeLog(c, sess, fsize)
+				st.seekTailForLargeLog(s, c, sess, fsize)
 				rn := min(fsize-st.offset, int64(convoTail))
 				rdata, rerr2 := c.ReadRange(log, st.offset, int(rn))
 				if rerr2 != nil {
@@ -6695,7 +6953,7 @@ esac
 # (Not read, it exits 8: no screen is not an empty one.)
 screen() {
   [ "$rd" -gt 0 ] || return 0
-  sleep 0.7
+  if [ "$kind" = agy ] || [ -n "$agy" ]; then sleep 0.12 2>/dev/null || sleep 1; else sleep 0.7; fi
   if [ "$mode" = tmux ]; then
     check_tmux_pane || exit 22
     s=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || exit 8
@@ -6951,11 +7209,12 @@ front() {
   elif [ "$(head -c 16 "/proc/$pid/comm" 2>/dev/null)" = agy ]; then
     kind=agy
     [ -n "$(agy_noninter "$pid")" ] && return 1
-    agy_fds "/proc/$pid"
     if [ "$sid" = 00000000-0000-0000-0000-000000000000 ]; then
+      agy_fds "/proc/$pid"
       [ -z "$agysid" ] || return 1
     else
-      [ "$agysid" = "$sid" ] || return 1
+      agy_fds "/proc/$pid" "$sid"
+      [ "$agysid" = "$(printf '%s' "$sid" | tr 'A-F' 'a-f')" ] || return 1
     fi
   elif [ "$(head -c 16 "/proc/$pid/comm" 2>/dev/null)" = devin ]; then
     kind=devin
@@ -7310,9 +7569,15 @@ gate_enter() {
     case $st in
     waiting)
       if [ "$_agy_pp" = 1 ]; then
-        if [ "$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)" != waiting ]; then exit 27; fi
-      fi
-      exit 5 ;;
+        if [ -n "$box" ]; then exit 5; fi
+        _ag=$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)
+        case $_ag in
+        waiting) exit 5 ;;
+        dialog|dialog_working|survey|autocomplete) exit 27 ;;
+        esac
+      else
+        exit 5
+      fi ;;
     title-unread)
       if [ "$_agy_pp" != 1 ] || [ "${_agy_cap_ok:-0}" != 1 ] || [ -n "$ags" ]; then
         exit 5
@@ -7323,28 +7588,46 @@ gate_enter() {
   esac
   # (Antigravity CLI post-paste safety invariants: verify foreground process,
   # live PromptModel box on col-0 ">", and non-empty draft/fold/attachment
-  # before pressing Enter or Alt+M; retry briefly while still pre-paste empty
-  # or transiently blank mid-redraw.)
+  # before pressing Enter or Alt+M; retry briefly while the ">" box is still
+  # empty waiting for paste render or the screen is transiently blank /
+  # mid-redraw, failing closed immediately on approvals, pickers, surveys, or
+  # non-">" mode flips.)
   if [ "$_agy_pp" = 1 ]; then
     _app_ok=0
     if _agy_box_has_draft; then
       _app_ok=1
+    elif [ -n "$box" ] && [ "$agy_chev" != '>' ]; then
+      exit 27
     fi
-    _app_t=0
-    while [ "$_app_ok" = 0 ] && { [ "$st" = idle ] || { [ "$st" = title-unread ] && [ "${_agy_cap_ok:-0}" = 1 ] && [ -z "$ags" ]; }; } && [ "$_app_t" -lt 4 ]; do
+    _app_t=0 _app_odd=0
+    while [ "$_app_ok" = 0 ] && [ "$_app_t" -lt 20 ]; do
+      if { [ "$st" = title-unread ] && [ "${_agy_cap_ok:-0}" = 1 ] && [ -z "$ags" ]; } || [ "$st" = waiting ]; then
+        [ "$_app_odd" -lt 6 ] || break
+        _app_odd=$((_app_odd + 1))
+      elif [ -n "$box" ] && [ "$agy_chev" = '>' ]; then
+        _app_odd=0
+      else
+        break
+      fi
       _app_t=$((_app_t + 1))
       sleep 0.05 2>/dev/null || sleep 1
       front_or_exit 27
       waiting
       case $st in
       waiting)
-        if [ "$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)" != waiting ]; then exit 27; fi
-        exit 5 ;;
+        if [ -n "$box" ]; then exit 5; fi
+        _ag=$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)
+        case $_ag in
+        waiting) exit 5 ;;
+        dialog|dialog_working|survey|autocomplete) exit 27 ;;
+        esac ;;
       title-unread)
         if [ "${_agy_cap_ok:-0}" != 1 ] || [ -n "$ags" ]; then exit 5; fi ;;
       esac
       if _agy_box_has_draft; then
         _app_ok=1
+      elif [ -n "$box" ] && [ "$agy_chev" != '>' ]; then
+        exit 27
       fi
     done
     [ "$st" = title-unread ] && exit 5
@@ -8325,7 +8608,8 @@ END {
 	if isAgySurveyGate {
 		subAgySurveyTrust = `if [ "$gate" = asurvey ]; then
   [ "$kind" = agy ] || exit 3
-  [ "$len" = keys ] && [ "$#" -eq 1 ] && [ "$1" = 0 ] || exit 4
+  [ "$len" = keys ] && [ "$#" -eq 1 ] || exit 4
+  case "$1" in 0|1|2|3) ;; *) exit 4 ;; esac
   case $agy in ''|*[!0-9a-f]*) exit 4 ;; esac
   [ "${#agy}" -eq 16 ] || exit 4
   command -v sha256sum >/dev/null 2>&1 || exit 11
@@ -8346,9 +8630,9 @@ END {
   typing=1
   if [ "$mode" = tmux ]; then
     check_tmux_pane || exit 22
-    tcmd send-keys -t "$p" -l '0' 9>&- || exit 6
+    tcmd send-keys -t "$p" -l "$1" 9>&- || exit 6
   else
-    HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" '0' >/dev/null 2>&1 9>&- || exit 6
+    HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "$1" >/dev/null 2>&1 9>&- || exit 6
   fi
   _asurvey_i=0
   while [ "$_asurvey_i" -lt 6 ]; do
@@ -8538,10 +8822,13 @@ reply_check_same() {
 		if !needAgyGuard {
 			subAgyGuard = "return 1"
 		}
-		if strings.HasPrefix(gate, "areplyv2:") || strings.HasPrefix(gate, "areply:") {
+		if strings.HasPrefix(gate, "areplyv2:") || strings.HasPrefix(gate, "areply:") || isAgyTrustGate {
 			subAgyBox, subAgyHasText, subAgyMeta = "return 1", "return 1", "return 1"
 		} else if isAgyGuardGate {
 			subAgyHasText = "return 1"
+			if isAgySurveyGate {
+				subAgyMeta = "return 1"
+			}
 		}
 	}
 	if gate == "" || isAgyGate || isLookGate {
@@ -9004,6 +9291,21 @@ var (
 	sendScreenChangedRetryDelay = 180 * time.Millisecond
 	sendCombinedMaxRetries      = 2
 
+	// Transient no_input pre-type retry schedules on what=="send" (before any
+	// bytes/keys are sent). Overridable in tests.
+	sendNoInputRetryDelays = []time.Duration{
+		180 * time.Millisecond,
+		320 * time.Millisecond,
+		500 * time.Millisecond,
+	}
+	sendInitialNoInputRetryDelays = []time.Duration{
+		200 * time.Millisecond,
+		350 * time.Millisecond,
+		550 * time.Millisecond,
+		800 * time.Millisecond,
+		1200 * time.Millisecond,
+	}
+
 	initialSessionLogMaxBytes   = 256 << 10
 	initialSessionLogReaderMu   sync.RWMutex
 	initialSessionLogReaderHook func(ctx context.Context, sess *term.Session, agent, logPath string) ([]byte, bool)
@@ -9013,37 +9315,56 @@ const (
 	pressRetryNone          = 0
 	pressRetryCheckFailed   = 1
 	pressRetryScreenChanged = 2
+	pressRetryNoInput       = 3
+
+	agyNoLogSentinelPrefix = "agy-nolog:"
 )
 
 // convoPressWithBody: a plain message that the host could not check (exit 24,
 // nothing written) or refused before typing due to a transient screen refresh
 // (exit 10 in pre_type/pre_submit with 0 keys sent) is tried again from the
 // start, every check made anew, at most sendCombinedMaxRetries times total
-// within sendCheckFailedRetryWindow.
+// within sendCheckFailedRetryWindow. Turn-1 sends on NO_SESSION that hit a
+// transient startup no_input before any keys are sent retry up to
+// len(sendInitialNoInputRetryDelays) times so locate and screen blockers are
+// freshly re-evaluated.
 func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what string, sess *term.Session, b convoPressBody, err error) {
+	if sess != nil && sess.CurrentPersistence() == persistACP {
+		s.convoPressAgyACP(w, r, what, sess, b, err)
+		return
+	}
 	deadline := sendCheckFailedNow().Add(sendCheckFailedRetryWindow)
 	tries := sendCheckFailedMaxRetries
 	screenTries := sendScreenChangedMaxRetries
 	totalCap := sendCombinedMaxRetries
+	noInputTries := 0
 	if what != "send" || b.Queue || b.Fill || err != nil {
 		tries = 0
 		screenTries = 0
 		totalCap = 0
 	}
-	checkN, screenN := 0, 0
+	if what == "send" && !b.Fill && err == nil && (isInitialNoSession(b.Session) || b.RequireInitialSession) {
+		noInputTries = len(sendInitialNoInputRetryDelays)
+	}
+	checkN, screenN, noInputN := 0, 0, 0
 	for {
 		total := checkN + screenN
 		kind := s.convoPressAttempt(w, r, what, sess, b, err, sendAttempt{
-			repeat:     total > 0,
-			last:       checkN >= tries || total >= totalCap,
-			lastScreen: screenN >= screenTries || total >= totalCap,
-			deadline:   deadline,
+			repeat:      total > 0,
+			last:        checkN >= tries || total >= totalCap,
+			lastScreen:  screenN >= screenTries || total >= totalCap,
+			noInputN:    noInputN,
+			lastNoInput: noInputN >= noInputTries,
+			deadline:    deadline,
 		})
 		switch kind {
 		case pressRetryCheckFailed:
 			checkN++
 		case pressRetryScreenChanged:
 			screenN++
+		case pressRetryNoInput:
+			noInputN++
+			deadline = sendCheckFailedNow().Add(sendCheckFailedRetryWindow)
 		default:
 			return
 		}
@@ -9052,10 +9373,12 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 
 // sendAttempt: which try of a message this is (convoPressWithBody).
 type sendAttempt struct {
-	repeat     bool // (one was refused before this: what could not be read is no longer let pass)
-	last       bool
-	lastScreen bool
-	deadline   time.Time
+	repeat      bool // (one was refused before this: what could not be read is no longer let pass)
+	last        bool
+	lastScreen  bool
+	noInputN    int
+	lastNoInput bool
+	deadline    time.Time
 }
 
 func isInitialNoSession(sid string) bool {
@@ -9066,6 +9389,43 @@ func initialSessionLogCommand(pid int64, logPath string, maxBytes int) string {
 	if maxBytes <= 0 {
 		maxBytes = initialSessionLogMaxBytes
 	}
+	pidArg := ""
+	if pid > 0 {
+		pidArg = strconv.FormatInt(pid, 10)
+	}
+	if strings.HasPrefix(logPath, agyNoLogSentinelPrefix) {
+		sid := strings.ToLower(strings.TrimPrefix(logPath, agyNoLogSentinelPrefix))
+		if !sessionUUID.MatchString(sid) || pid <= 0 {
+			return "sh -c 'exit 3'"
+		}
+		// Antigravity CLI opens */presence/<uuid>.lock before Turn 1 while
+		// brain/<uuid>/.system_generated/logs/transcript_full.jsonl does not
+		// exist on disk yet. Verify via /proc/$pid/fd/* that this exact PID
+		// holds that lock, reject symlinks or predated files/dirs, and return
+		// any existing transcript bytes (or empty stdout when absent -> 0 turns).
+		script := `[ -n "$2" ] && [ -d "/proc/$2" ] || exit 3; ` +
+			`pm=$(stat -c %Y "/proc/$2" 2>/dev/null) || exit 3; ` +
+			`case "$pm" in ''|*[!0-9]*) exit 3 ;; esac; ` +
+			`nl=$(printf '\nx'); nl=${nl%x}; base=; lock=; ` +
+			`for fd in "/proc/$2"/fd/*; do ` +
+			`l=$(readlink "$fd" 2>/dev/null) || continue; ` +
+			`case $l in *"$nl"*) continue;; ` +
+			`*/presence/*.lock) id=${l##*/}; id=${id%.lock}; id=$(printf '%s' "$id" | tr 'A-F' 'a-f'); ` +
+			`if [ "$id" = "$1" ]; then base=${l%/presence/*}; lock=$l; break; fi ;; esac; ` +
+			`done; ` +
+			`[ -n "$base" ] || exit 3; ` +
+			`[ ! -L "$lock" ] || exit 1; ` +
+			`if [ -e "$lock" ]; then lm=$(stat -c %Y "$lock" 2>/dev/null) || exit 3; case "$lm" in ''|*[!0-9]*) exit 3 ;; esac; [ $((lm + 5)) -ge "$pm" ] || exit 3; fi; ` +
+			`[ ! -L "$base/brain" ] && [ ! -L "$base/brain/$1" ] && [ ! -L "$base/brain/$1/.system_generated" ] && [ ! -L "$base/brain/$1/.system_generated/logs" ] || exit 1; ` +
+			`if [ -d "$base/brain/$1" ]; then dm=$(stat -c %Y "$base/brain/$1" 2>/dev/null) || exit 3; case "$dm" in ''|*[!0-9]*) exit 3 ;; esac; [ $((dm + 5)) -ge "$pm" ] || exit 3; fi; ` +
+			`for f in "$base/brain/$1/.system_generated/logs/transcript_full.jsonl" "$base/brain/$1/.system_generated/logs/transcript.jsonl"; do ` +
+			`[ ! -L "$f" ] || exit 1; ` +
+			`if [ -e "$f" ]; then [ -f "$f" ] || exit 1; ` +
+			`fm=$(stat -c %Y "$f" 2>/dev/null) || exit 3; case "$fm" in ''|*[!0-9]*) exit 3 ;; esac; [ $((fm + 5)) -ge "$pm" ] || exit 3; ` +
+			`sz=$(wc -c < "$f" 2>/dev/null) || exit 1; [ "$sz" -le ` + strconv.Itoa(maxBytes) + ` ] || exit 2; cat -- "$f"; fi; ` +
+			`done`
+		return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(sid) + " " + sshx.QuoteShell(pidArg)
+	}
 	script := `[ ! -L "$1" ] && [ -f "$1" ] && [ ! -L "${1%/*}" ] || exit 1; ` +
 		`[ -n "$2" ] && [ -d "/proc/$2" ] || exit 3; ` +
 		`pm=$(stat -c %Y "/proc/$2" 2>/dev/null) || exit 3; ` +
@@ -9075,10 +9435,6 @@ func initialSessionLogCommand(pid int64, logPath string, maxBytes int) string {
 		`[ $((fm + 5)) -ge "$pm" ] || exit 3; ` +
 		`[ $((now - fm)) -le 30 ] || exit 4; ` +
 		`sz=$(wc -c < "$1" 2>/dev/null) || exit 1; [ "$sz" -le ` + strconv.Itoa(maxBytes) + ` ] || exit 2; cat -- "$1"`
-	pidArg := ""
-	if pid > 0 {
-		pidArg = strconv.FormatInt(pid, 10)
-	}
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(logPath) + " " + sshx.QuoteShell(pidArg)
 }
 
@@ -9192,6 +9548,8 @@ func initialSessionLineAllowed(agent string, line []byte) bool {
 func initialSessionLogHasZeroUserTurns(agent string, raw []byte) bool {
 	switch agent {
 	case "claude", "codex", "agy":
+	case "opencode":
+		return parseOpenCodeZeroCheck(raw, 0)
 	default:
 		return false
 	}
@@ -9231,10 +9589,11 @@ func (s *Server) isInitialSessionCreated(ctx context.Context, sess *term.Session
 }
 
 // verifyZeroTurnInitialSession checks that front is the exact same foreground
-// process (pid, start) with a real newly created non-empty log path whose
-// mtime does not predate process start and whose contents strictly satisfy
-// initialSessionLogHasZeroUserTurns. Used both when emitting
-// initial_session_created and when re-verifying require_initial_session=true.
+// process (pid, start) with a real newly created 0-turn session (file log for
+// claude/codex/agy, presence-lock check for agy before transcript creation, or
+// read-only SQLite zero_check for opencode) whose timestamp does not predate
+// process start. Used both when emitting initial_session_created and when
+// re-verifying require_initial_session=true.
 func (s *Server) verifyZeroTurnInitialSession(ctx context.Context, sess *term.Session, b convoPressBody, front *convoProc) bool {
 	if front == nil || !front.fg || front.agent == "pi" {
 		return false
@@ -9242,7 +9601,7 @@ func (s *Server) verifyZeroTurnInitialSession(ctx context.Context, sess *term.Se
 	if b.PID <= 0 || b.Start <= 0 || front.pid != b.PID || front.start != b.Start {
 		return false
 	}
-	if front.sid == "" || isInitialNoSession(front.sid) || strings.TrimSpace(front.log) == "" {
+	if front.sid == "" || isInitialNoSession(front.sid) {
 		return false
 	}
 	// Reject sessions whose recorded last write predates this process start
@@ -9250,7 +9609,18 @@ func (s *Server) verifyZeroTurnInitialSession(ctx context.Context, sess *term.Se
 	if front.started > 0 && front.wrote > 0 && front.wrote+5000 < front.started {
 		return false
 	}
-	raw, ok := s.readInitialSessionLog(ctx, sess, front.agent, front.pid, front.log)
+	if front.agent == "opencode" {
+		return s.verifyOpenCodeZeroTurnInitialSession(ctx, sess, front)
+	}
+	logPath := strings.TrimSpace(front.log)
+	if logPath == "" {
+		if front.agent == "agy" && sessionUUID.MatchString(strings.ToLower(front.sid)) {
+			logPath = agyNoLogSentinelPrefix + strings.ToLower(front.sid)
+		} else {
+			return false
+		}
+	}
+	raw, ok := s.readInitialSessionLog(ctx, sess, front.agent, front.pid, logPath)
 	if !ok {
 		return false
 	}
@@ -9884,7 +10254,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	// say: nothing typed — needs it to be the same process, its thread not
 	// told for sure (a daemon's Codex is often bound weakly, 11-15); one told
 	// to be another is not this conversation's.)
-	lookOnly := what == "suggest" && front != nil && front.agent == "codex"
+	lookOnly := (what == "suggest" || (what == "screen" && b.Session == convoNoSession)) && front != nil && front.agent == "codex"
 	if what == "reply" && front != nil && front.pid == b.PID && front.start == b.Start &&
 		((front.agent == "agy" && (!s.screenMatchV2On() || b.InstanceID == "" || front.sid != b.Session)) || front.agent == "devin" || (front.agent == "opencode" && (!s.screenMatchV2On() || s.shouldRefuseOpenCodeHerdrReplyWithIdentity(sess, b.Pane, readonlyApprovalIdentity{
 			SID:   front.sid,
@@ -10612,7 +10982,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 						writeApprovalTerminalOnly(w)
 						return
 					}
-					agyChk, _ := convo.VerifyAgyCallPendingV2Scoped(rawAgy, convo.AgyCallScope(sid, logPath), wantCallID, liveStr)
+					agyChk, _ := s.verifyAgyCallPendingV2(ctx, sess, sid, logPath, wantCallID, liveStr, rawAgy)
 					switch agyChk.Status {
 					case convo.InstanceOK:
 						semInstanceID = wantCallID
@@ -11043,7 +11413,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 							if !okAgy {
 								return nil, &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
 							}
-							fAgy, _ := convo.VerifyAgyCallPendingV2Scoped(rawAgy, convo.AgyCallScope(expectedSID, expectedLogPath), expectedID, string(finalRaw))
+							fAgy, _ := s.verifyAgyCallPendingV2(vctx, sess, expectedSID, expectedLogPath, expectedID, string(finalRaw), rawAgy)
 							curAfter := s.snapshotLogFileCursor(vctx, sess, expectedLogPath, 0)
 							if sess.Client() != nil {
 								if !curBefore.captured || !curAfter.captured {
@@ -11235,90 +11605,137 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			reason = code
 			writeError(w, status, code, msg)
 		}
-		sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-		cleanOut, paneCols, _, err := s.readAgyColorScreenWithCols(sctx, sess, b.Pane, socket)
-		scancel()
-		if isPaneMovedExit(err) {
-			refuse(http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
-			return
-		}
-		if errors.Is(err, sshx.ErrBusy) {
-			ended.Done()
-			reason = "busy"
-			writeSSHChannelsBusy(w)
-			return
-		}
-		if err != nil {
-			refuse(http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
-			return
-		}
-		if sd, _, _, okSurvey := agyDetectFeedbackSurveyFromRaw(cleanOut, paneCols); okSurvey {
-			ended.Done()
-			reason = "proactive_feedback"
-			writeErrorExtra(w, http.StatusConflict, "proactive_feedback", "Antigravity CLI is showing an experience survey; skip it to continue.", map[string]any{
-				"survey_digest": sd,
-			})
-			return
-		}
-		info, boxed := agyBoxInspectWithCols(cleanOut, paneCols)
-		box := info.digest
-		switch err := agyIdleInputColorWithCols(string(cleanOut), paneCols); {
-		case errors.Is(err, errAgyAsks):
-			refuse(http.StatusConflict, "agent_waiting", "it asks for an answer: answer it in the terminal first")
-			return
-		case errors.Is(err, errAgySubagentView):
-			refuse(http.StatusConflict, "subagent_view", "a subagent view is open in the terminal")
-			return
-		case errors.Is(err, errAgyPicker):
-			refuse(http.StatusConflict, "picker", "an interactive panel is open in the terminal")
-			return
-		case errors.Is(err, errDraft):
-			// Support in_box submit for agy send ONLY when the box is on col-0
-			// ">", complete (no folded lines or attachments), and holds the
-			// exact full message verbatim (respecting blank lines, indent & cols).
-			if what == "send" && boxed && !info.isSurvey && info.chevron == '>' && info.complete && info.hasVisibleDraft && box != "" && agyDraftMatchesExactWithCols(info.rawDraftLines, text, info.paneCols) {
-				inBox = true
-				gate = "abox:" + box
-				press = []string{"enter"}
-				if sess.CurrentPersistence() == "tmux" {
-					press = []string{"Enter"}
+		var cleanOut []byte
+		var paneCols int
+		var info agyBoxInfo
+		var box string
+		autoSkipTried := false
+		for sample := 0; ; sample++ {
+			sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
+			var err error
+			cleanOut, paneCols, _, err = s.readAgyColorScreenWithCols(sctx, sess, b.Pane, socket)
+			scancel()
+			if isPaneMovedExit(err) {
+				refuse(http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+				return
+			}
+			if errors.Is(err, sshx.ErrBusy) {
+				ended.Done()
+				reason = "busy"
+				writeSSHChannelsBusy(w)
+				return
+			}
+			if err != nil {
+				refuse(http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
+				return
+			}
+			if _, _, _, okSurvey := agyDetectFeedbackSurveyFromRaw(cleanOut, paneCols); okSurvey {
+				if !autoSkipTried && (what == "send" || what == "command" || what == "mode") {
+					autoSkipTried = true
+					if newRaw, newCols, skipped := s.autoSkipAgySurveyIfPresent(ctx, sess, b.Pane, socket, front.pid, front.start, front.sid, front.log, cleanOut, paneCols, &ended); skipped {
+						cleanOut, paneCols = newRaw, newCols
+					}
 				}
+				if sd2, _, _, stillSurvey := agyDetectFeedbackSurveyFromRaw(cleanOut, paneCols); stillSurvey {
+					ended.Done()
+					reason = "proactive_feedback"
+					writeErrorExtra(w, http.StatusConflict, "proactive_feedback", "Antigravity CLI is showing an experience survey; skip it to continue.", map[string]any{
+						"survey_digest": sd2,
+					})
+					return
+				}
+			}
+			var boxed bool
+			info, boxed = agyBoxInspectWithCols(cleanOut, paneCols)
+			box = info.digest
+			retryNoInput := false
+			switch err := agyIdleInputColorWithCols(string(cleanOut), paneCols); {
+			case errors.Is(err, errAgyAsks):
+				refuse(http.StatusConflict, "agent_waiting", "it asks for an answer: answer it in the terminal first")
+				return
+			case errors.Is(err, errAgySubagentView):
+				refuse(http.StatusConflict, "subagent_view", "a subagent view is open in the terminal")
+				return
+			case errors.Is(err, errAgyPicker):
+				refuse(http.StatusConflict, "picker", "an interactive panel is open in the terminal")
+				return
+			case errors.Is(err, errDraft):
+				// Support in_box submit for agy send ONLY when the box is on col-0
+				// ">", complete (no folded lines or attachments), and holds the
+				// exact full message verbatim (respecting blank lines, indent & cols).
+				if what == "send" && boxed && !info.isSurvey && info.chevron == '>' && info.complete && info.hasVisibleDraft && box != "" && agyDraftMatchesExactWithCols(info.rawDraftLines, text, info.paneCols) {
+					inBox = true
+					gate = "abox:" + box
+					press = []string{"enter"}
+					if sess.CurrentPersistence() == "tmux" {
+						press = []string{"Enter"}
+					}
+					break
+				}
+				ended.Done()
+				reason = "draft"
+				if boxed && !info.isSurvey && info.hasVisibleDraft && info.visibleDraft != "" && box != "" {
+					clipped := clip(info.visibleDraft, 200)
+					truncated := clipped != info.visibleDraft || !info.complete
+					complete := info.exactComplete() && !truncated
+					writeErrorExtra(w, http.StatusConflict, "draft", err.Error(), map[string]any{
+						"draft":     clipped,
+						"digest":    box,
+						"complete":  complete,
+						"truncated": truncated,
+						"chevron":   string(info.chevron),
+					})
+				} else if boxed && !info.isSurvey && box != "" {
+					writeErrorExtra(w, http.StatusConflict, "draft", err.Error(), map[string]any{
+						"digest":    box,
+						"complete":  false,
+						"truncated": true,
+						"chevron":   string(info.chevron),
+					})
+				} else {
+					writeError(w, http.StatusConflict, "draft", err.Error())
+				}
+				return
+			case errors.Is(err, errAgyModePrompt):
+				if what == "send_now" {
+					refuse(http.StatusConflict, "screen_changed", "the input box is not ready for send now")
+					return
+				}
+				if !boxed || box == "" {
+					retryNoInput = true
+				}
+			case err != nil || !boxed || box == "":
+				plain := sgr.ReplaceAllString(strings.ReplaceAll(strings.ReplaceAll(string(cleanOut), "\x00", ""), "\r", ""), "")
+				if top := agyTopLevelBlocker(plain); top != "" {
+					switch top {
+					case "workspace_trust":
+						refuse(http.StatusConflict, "agent_waiting", "it asks for an answer: answer it in the terminal first")
+					case "subagent_view", "subagent_detail", "transcript_view":
+						refuse(http.StatusConflict, "subagent_view", "a subagent view is open in the terminal")
+					default:
+						refuse(http.StatusConflict, "cannot_verify", "its input is not seen on its screen: send it in the terminal")
+					}
+					return
+				}
+				retryNoInput = true
+			}
+			if !retryNoInput {
 				break
 			}
-			ended.Done()
-			reason = "draft"
-			if boxed && !info.isSurvey && info.hasVisibleDraft && info.visibleDraft != "" && box != "" {
-				clipped := clip(info.visibleDraft, 200)
-				truncated := clipped != info.visibleDraft || !info.complete
-				complete := info.exactComplete() && !truncated
-				writeErrorExtra(w, http.StatusConflict, "draft", err.Error(), map[string]any{
-					"draft":     clipped,
-					"digest":    box,
-					"complete":  complete,
-					"truncated": truncated,
-					"chevron":   string(info.chevron),
-				})
-			} else if boxed && !info.isSurvey && box != "" {
-				writeErrorExtra(w, http.StatusConflict, "draft", err.Error(), map[string]any{
-					"digest":    box,
-					"complete":  false,
-					"truncated": true,
-					"chevron":   string(info.chevron),
-				})
-			} else {
-				writeError(w, http.StatusConflict, "draft", err.Error())
+			if what == "send" && !b.Fill {
+				if isInitialNoSession(b.Session) || b.RequireInitialSession {
+					if !try.lastNoInput && try.noInputN < len(sendInitialNoInputRetryDelays) &&
+						sendCheckFailedSleep(ctx, sendInitialNoInputRetryDelays[try.noInputN]) {
+						ended.Done()
+						retryKind = pressRetryNoInput
+						return
+					}
+				} else if sample < len(sendNoInputRetryDelays) {
+					if sendCheckFailedSleep(ctx, sendNoInputRetryDelays[sample]) {
+						continue
+					}
+				}
 			}
-			return
-		case errors.Is(err, errAgyModePrompt):
-			if what == "send_now" {
-				refuse(http.StatusConflict, "screen_changed", "the input box is not ready for send now")
-				return
-			}
-			if !boxed || box == "" {
-				refuse(http.StatusConflict, "cannot_verify", "its input is not seen on its screen: send it in the terminal")
-				return
-			}
-		case err != nil || !boxed || box == "":
 			refuse(http.StatusConflict, "cannot_verify", "its input is not seen on its screen: send it in the terminal")
 			return
 		}
@@ -11383,6 +11800,18 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		if err == nil {
 			norm := strings.ReplaceAll(string(res.Out), "\r", "")
 			plain := sgr.ReplaceAllString(norm, "")
+			if _, ok := convo.ParseWorkspaceTrust("codex", norm); ok {
+				ended.Done()
+				reason = "agent_waiting"
+				writeError(w, http.StatusConflict, "agent_waiting", "it asks for confirmation before continuing: answer it first")
+				return
+			}
+			if _, ok := convo.ParseStartupUpdatePrompt("codex", norm); ok {
+				ended.Done()
+				reason = "agent_waiting"
+				writeError(w, http.StatusConflict, "agent_waiting", "it asks for confirmation before continuing: answer it first")
+				return
+			}
 			if codexAnyDialogOpen(plain) {
 				ended.Done()
 				reason = "dialog_open"
@@ -11400,6 +11829,20 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 				}
 				writeError(w, http.StatusConflict, "draft", "its input holds words typed in the terminal")
 				return
+			}
+			if what == "send" && !b.Fill && (isInitialNoSession(b.Session) || b.RequireInitialSession) {
+				if inspectScreenBlocker("codex", norm, false).Code == "no_input" {
+					if !try.lastNoInput && try.noInputN < len(sendInitialNoInputRetryDelays) &&
+						sendCheckFailedSleep(ctx, sendInitialNoInputRetryDelays[try.noInputN]) {
+						ended.Done()
+						retryKind = pressRetryNoInput
+						return
+					}
+					ended.Done()
+					reason = "cannot_verify"
+					writeError(w, http.StatusConflict, "cannot_verify", "its input is not seen on its screen: send it in the terminal")
+					return
+				}
 			}
 			if what == "send" && b.QueueIfBusy && !b.Queue {
 				codexQueueNow = codexScreenWorking(plain)
@@ -11429,39 +11872,62 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			reason = code
 			writeError(w, status, code, msg)
 		}
-		sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-		res, err := sshx.Exec(sctx, sess.Client(), convoColorScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-		scancel()
-		if isPaneMovedExit(err) {
-			refuse(http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
-			return
-		}
-		if errors.Is(err, sshx.ErrBusy) {
-			ended.Done()
-			reason = "busy"
-			writeSSHChannelsBusy(w)
-			return
-		}
-		if err != nil {
-			refuse(http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
-			return
-		}
-		rawScreen := strings.ReplaceAll(string(res.Out), "\r", "")
-		if ocAnyDialogOpen(rawScreen) {
-			refuse(http.StatusConflict, "dialog_open", errOCDialogOpen.Error())
-			return
-		}
-		plainOut := []byte(sgr.ReplaceAllString(string(res.Out), ""))
-		shown, _, _ := screenOf(plainOut)
-		box, boxed := ocBoxDigest(plainOut)
-		switch err := ocIdleInput(shown); {
-		case errors.Is(err, errOcAsks):
-			refuse(http.StatusConflict, "agent_waiting", "it asks for an answer: answer it in the terminal first")
-			return
-		case errors.Is(err, errDraft):
-			refuse(http.StatusConflict, "draft", err.Error())
-			return
-		case err != nil || !boxed:
+		var box string
+		for sample := 0; ; sample++ {
+			sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
+			res, err := sshx.Exec(sctx, sess.Client(), convoColorScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+			scancel()
+			if isPaneMovedExit(err) {
+				refuse(http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+				return
+			}
+			if errors.Is(err, sshx.ErrBusy) {
+				ended.Done()
+				reason = "busy"
+				writeSSHChannelsBusy(w)
+				return
+			}
+			if err != nil {
+				refuse(http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
+				return
+			}
+			rawScreen := strings.ReplaceAll(string(res.Out), "\r", "")
+			if ocAnyDialogOpen(rawScreen) {
+				refuse(http.StatusConflict, "dialog_open", errOCDialogOpen.Error())
+				return
+			}
+			plainOut := []byte(sgr.ReplaceAllString(string(res.Out), ""))
+			shown, _, _ := screenOf(plainOut)
+			var boxed bool
+			box, boxed = ocBoxDigest(plainOut)
+			retryNoInput := false
+			switch err := ocIdleInput(shown); {
+			case errors.Is(err, errOcAsks):
+				refuse(http.StatusConflict, "agent_waiting", "it asks for an answer: answer it in the terminal first")
+				return
+			case errors.Is(err, errDraft):
+				refuse(http.StatusConflict, "draft", err.Error())
+				return
+			case err != nil || !boxed:
+				retryNoInput = true
+			}
+			if !retryNoInput {
+				break
+			}
+			if !b.Fill {
+				if isInitialNoSession(b.Session) || b.RequireInitialSession {
+					if !try.lastNoInput && try.noInputN < len(sendInitialNoInputRetryDelays) &&
+						sendCheckFailedSleep(ctx, sendInitialNoInputRetryDelays[try.noInputN]) {
+						ended.Done()
+						retryKind = pressRetryNoInput
+						return
+					}
+				} else if sample < len(sendNoInputRetryDelays) {
+					if sendCheckFailedSleep(ctx, sendNoInputRetryDelays[sample]) {
+						continue
+					}
+				}
+			}
 			refuse(http.StatusConflict, "cannot_verify", "its input is not seen on its screen: send it in the terminal")
 			return
 		}
@@ -11496,6 +11962,14 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			return
 		}
 		shown, digest, _ := screenOf(res.Out)
+		if _, ok := convo.ParseWorkspaceTrust("codex", shown); ok {
+			refuse(http.StatusConflict, "agent_waiting", "it asks for confirmation before continuing: answer it first")
+			return
+		}
+		if _, ok := convo.ParseStartupUpdatePrompt("codex", shown); ok {
+			refuse(http.StatusConflict, "agent_waiting", "it asks for confirmation before continuing: answer it first")
+			return
+		}
 		if codexAnyDialogOpen(shown) {
 			refuse(http.StatusConflict, "dialog_open", "a picker or dialog is open in the terminal: close it first")
 			return
@@ -11592,6 +12066,16 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			reason = "pane_moved"
 			writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
 			return
+		}
+		if ok && what == "send" && !b.Fill && (isInitialNoSession(b.Session) || b.RequireInitialSession) {
+			if inspectScreenBlocker("claude", scr, false).Code == "no_input" {
+				if !try.lastNoInput && try.noInputN < len(sendInitialNoInputRetryDelays) &&
+					sendCheckFailedSleep(ctx, sendInitialNoInputRetryDelays[try.noInputN]) {
+					ended.Done()
+					retryKind = pressRetryNoInput
+					return
+				}
+			}
 		}
 		plain := sgr.ReplaceAllString(scr, "")
 		ls, read := boxDraftLines(scr)
@@ -11710,6 +12194,10 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		in = "" // (Enter only: nothing pasted)
 	}
 	roundBeforePress := s.paneRound(sess.ID, b.Pane)
+	var sendStartedAtMs int64
+	if (what == "send" || what == "send_now") && s.store != nil {
+		sendStartedAtMs = s.store.Now().UnixMilli()
+	}
 	var refusalMeta *gatedRefusalMeta
 	var corraldLogCursor *proto.PaneSendLogCursor
 	var outBytes []byte
@@ -12058,6 +12546,13 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 		return
 	case errors.As(err, &exitErr) && exitErr.Status >= exitOwnerSubagent && exitErr.Status <= exitOwnerLast:
+		if exitErr.Status == exitOwnerNone && what == "send" && !b.Fill && (isInitialNoSession(b.Session) || b.RequireInitialSession) &&
+			(refusalMeta == nil || refusalMeta.KeysSent == 0) &&
+			!try.lastNoInput && try.noInputN < len(sendInitialNoInputRetryDelays) &&
+			sendCheckFailedSleep(ctx, sendInitialNoInputRetryDelays[try.noInputN]) {
+			retryKind = pressRetryNoInput
+			return
+		}
 		// (Claude Code's input box not the conversation's: nothing typed, or typed and no Enter.)
 		reason, _, _ = writeOwnerRefusal(w, err)
 		return
@@ -12174,6 +12669,13 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			tag := s.paneAlertTag(sess, b.Pane)
 			s.waitAlerts.resetApprovalCount(tag)
 			s.waitAlerts.resetDoneCount(tag)
+		}
+		if (what == "send" || what == "send_now") && b.Pane != "" {
+			agSess := strings.TrimSpace(b.Session)
+			if front != nil && strings.TrimSpace(front.sid) != "" {
+				agSess = strings.TrimSpace(front.sid)
+			}
+			s.autoCompleteDeliveriesOnUserContinue(r.Context(), sess, b.Pane, agSess, false, sendStartedAtMs)
 		}
 		if what == "reply" && !b.Fill && semInstanceID != "" {
 			if corraldLogCursor != nil {

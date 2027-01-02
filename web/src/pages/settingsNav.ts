@@ -143,7 +143,7 @@ export const SETTINGS_CATS: SettingsCatDef[] = [
     id: 'general',
     group: 'general',
     labelKey: 'settings.cat.general',
-    keywords: 'appearance theme dark light system language shortcuts hotkeys confirm leave close tab cmd+w ctrl+w about version commit notices third party 中文 english 外观 主题 深色 浅色 语言 快捷键 终端获得焦点 关闭 离开 确认 误关 关于 版本 版本号 提交号 第三方声明',
+    keywords: 'appearance theme dark light system language default home landing page agents hosts shortcuts hotkeys confirm leave close tab cmd+w ctrl+w about version commit notices third party 中文 english 外观 主题 深色 浅色 语言 默认首页 首页 智能体工作台 主机列表 快捷键 终端获得焦点 关闭 离开 确认 误关 关于 版本 版本号 提交号 第三方声明',
     iconKey: 'sliders',
   },
   {
@@ -313,6 +313,7 @@ export const SETTINGS_ITEMS: SettingsItemDef[] = [
   // General
   { id: 'theme', cat: 'general', labelKey: 'settings.theme', keywords: 'theme dark light system appearance 主题 深色 浅色 跟随系统 外观' },
   { id: 'language', cat: 'general', labelKey: 'settings.language', keywords: 'language chinese english 中文 英文 语言' },
+  { id: 'defaultHome', cat: 'general', labelKey: 'settings.defaultHome', keywords: 'default home landing page root agents workbench hosts 默认打开首页 默认首页 首页 智能体工作台 主机列表' },
   { id: 'shortcuts', cat: 'general', sub: 'shortcuts', labelKey: 'settings.sub.shortcuts', keywords: 'shortcuts hotkeys cmd ctrl alt palette sidebar switch rail 快捷键 命令面板 筛选 切换 侧栏' },
   { id: 'keysFirst', cat: 'general', sub: 'advanced', labelKey: 'settings.general.keysFirst', keywords: 'keys first focus terminal corral alt ctrl+p 终端获得焦点 终端优先 应用优先' },
   { id: 'confirmLeave', cat: 'general', sub: 'advanced', labelKey: 'settings.confirmLeave', keywords: 'confirm leave close refresh tab cmd+w ctrl+w 关闭 刷新 确认 离开 误关' },

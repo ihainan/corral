@@ -2267,3 +2267,165 @@ export function collapsePendingScopeChanges(
     items: valid,
   }
 }
+
+// States where post-SSH-connect corrald onboarding should be suggested.
+// Only 'off' is eligible: 'stopped' is rejected by backend install (409 invalid_state),
+// and 'rebind' requires the dedicated host-identity-change confirmation flow.
+export const CORRALD_ONBOARDING_ELIGIBLE_STATES = new Set<CorraldState>(['off'])
+
+export function shouldPromptCorraldOnboarding(
+  status: CorraldStatus | null | undefined,
+  opts?: { adminDisabled?: boolean; auth?: string },
+): boolean {
+  if (opts?.adminDisabled) return false
+  if (opts?.auth === 'ask') return false
+  if (!status || status.admin_disabled) return false
+  return CORRALD_ONBOARDING_ELIGIBLE_STATES.has(status.state)
+}
+
+export function canStartCorraldOnboardingInstall(status: CorraldStatus | null | undefined): boolean {
+  if (!status || status.admin_disabled) return false
+  return status.state === 'off' || status.state === 'error'
+}
+
+export function shouldShowHostEditCorraldBanner(opts: {
+  editing: boolean
+  loaded: boolean
+  corraldRunning: boolean
+  corraldStatus?: CorraldStatus | null
+  adminDisabled?: boolean
+  savedAuth?: string
+  hasUnsavedConnChanges: boolean
+}): boolean {
+  if (
+    !opts.editing ||
+    !opts.loaded ||
+    opts.corraldRunning ||
+    opts.adminDisabled ||
+    opts.savedAuth === 'ask' ||
+    opts.hasUnsavedConnChanges
+  ) {
+    return false
+  }
+  if (!opts.corraldStatus) return false
+  return shouldPromptCorraldOnboarding(opts.corraldStatus, {
+    adminDisabled: opts.adminDisabled,
+    auth: opts.savedAuth,
+  })
+}
+
+export function formatCorraldHostTarget(host: {
+  name?: string
+  username?: string
+  address?: string
+  port?: number
+}): string {
+  const user = (host.username ?? '').trim()
+  const addr = (host.address ?? '').trim()
+  const port = host.port && host.port !== 22 ? `:${host.port}` : ''
+  if (user && addr) return `${user}@${addr}${port}`
+  return (host.name ?? '').trim() || addr || ''
+}
+
+export function buildCorraldOnboardingInstallPayload(
+  status: Pick<CorraldStatus, 'state' | 'manifest_hash'> | null | undefined,
+): { manifest_hash?: string } {
+  const payload: { manifest_hash?: string } = {}
+  if (status?.manifest_hash) payload.manifest_hash = status.manifest_hash
+  return payload
+}
+
+export type CorraldOnboardingPollOutcome =
+  | { kind: 'continue' }
+  | { kind: 'unavailable' }
+  | { kind: 'admin_disabled' }
+  | { kind: 'running' }
+  | { kind: 'cancelled' }
+  | { kind: 'off' }
+  | {
+      kind: 'failed'
+      code: string
+      detail?: string
+      message?: string
+      os?: string
+      machineId?: string
+    }
+
+// Classify a polled CorraldStatus during onboarding install so non-polling
+// terminal states (stopped/paused/rebind/lost/incompatible/remove_pending/off)
+// always stop polling and surface a clear recovery or exit path.
+export function classifyCorraldOnboardingPoll(next: CorraldStatus | null): CorraldOnboardingPollOutcome {
+  if (next === null) return { kind: 'unavailable' }
+  if (next.admin_disabled) return { kind: 'admin_disabled' }
+  if (next.state === 'running') return { kind: 'running' }
+  if (next.op?.state === 'cancelled') return { kind: 'cancelled' }
+  if (
+    next.state === 'error' ||
+    next.op?.state === 'failed' ||
+    (next.state === 'off' && !isOpActive(next.op) && !!next.error)
+  ) {
+    return {
+      kind: 'failed',
+      code: next.error?.code || next.op?.error_code || 'other',
+      detail: next.error?.detail ?? next.op?.detail,
+      message: next.error?.message,
+      os: next.error?.os,
+      machineId: next.machine_id ?? next.error?.machine_id,
+    }
+  }
+  if (!shouldPollCorrald(next)) {
+    if (next.state === 'off') return { kind: 'off' }
+    return {
+      kind: 'failed',
+      code: next.error?.code || next.op?.error_code || 'other',
+      detail: next.error?.detail ?? next.op?.detail,
+      message: next.error?.message,
+      os: next.error?.os,
+      machineId: next.machine_id ?? next.error?.machine_id,
+    }
+  }
+  return { kind: 'continue' }
+}
+
+// Module-scoped active cold-start corrald onboarding store (keyed by userKey)
+// so responsive viewport resizes that swap desktop <TerminalTabs> and mobile
+// <AgentsChatGate> shells preserve the in-progress onboarding step.
+export interface ActiveColdStartCorraldStep<THost = unknown> {
+  host: THost
+  status: CorraldStatus
+}
+
+const activeColdStartCorraldSteps = new Map<string, ActiveColdStartCorraldStep<unknown>>()
+const coldStartCorraldStepListeners = new Set<() => void>()
+
+export function getActiveColdStartCorraldStep<THost = unknown>(
+  userKey: string,
+): ActiveColdStartCorraldStep<THost> | null {
+  if (!userKey) return null
+  return (activeColdStartCorraldSteps.get(userKey) as ActiveColdStartCorraldStep<THost> | undefined) ?? null
+}
+
+export function setActiveColdStartCorraldStep<THost = unknown>(
+  userKey: string,
+  step: ActiveColdStartCorraldStep<THost> | null,
+): void {
+  if (!userKey) return
+  const prev = activeColdStartCorraldSteps.get(userKey) ?? null
+  if (prev === step) return
+  if (step === null) activeColdStartCorraldSteps.delete(userKey)
+  else activeColdStartCorraldSteps.set(userKey, step)
+  for (const fn of coldStartCorraldStepListeners) fn()
+}
+
+export function subscribeColdStartCorraldStep(fn: () => void): () => void {
+  coldStartCorraldStepListeners.add(fn)
+  return () => {
+    coldStartCorraldStepListeners.delete(fn)
+  }
+}
+
+export function clearActiveColdStartCorraldSteps(): void {
+  if (activeColdStartCorraldSteps.size === 0) return
+  activeColdStartCorraldSteps.clear()
+  for (const fn of coldStartCorraldStepListeners) fn()
+}

@@ -9,7 +9,7 @@ export function agentAlertTargetKey(url: string): string | null {
   if (!url) return null
   try {
     const u = new URL(url, 'https://corral.local')
-    if (u.pathname !== '/agents') return null
+    if (u.pathname !== '/agents' && u.pathname !== '/') return null
     const s = u.searchParams.get('s')
     const pane = u.searchParams.get('pane')
     if (!s || !pane) return null

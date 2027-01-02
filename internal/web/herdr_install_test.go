@@ -399,12 +399,14 @@ func TestHerdrInstallAPIAndRefreshAndConcurrency(t *testing.T) {
 	homeAsk := t.TempDir()
 	srvAsk := h.sshServer(homeAsk)
 	srvAsk.HandleExec(testutil.ShellExec(homeAsk, func(string) bool { return true }, "PATH="+cleanPath))
-	r = alice.do("POST", "/api/hosts", map[string]any{
-		"name": "ask-box", "address": "127.0.0.1", "port": srvAsk.Addr.Port,
-		"username": "alice", "auth": "ask",
+	askSeed, err := h.store.CreateHost(context.Background(), &store.Host{
+		OwnerID: aliceID, Name: "ask-box", Address: "127.0.0.1", Port: srvAsk.Addr.Port,
+		Username: "alice", Auth: store.AuthAsk, Persistence: store.PersistTmux,
 	})
-	mustStatus(t, r, http.StatusCreated, "create ask host")
-	askHostID := int64(r.json()["id"].(float64))
+	if err != nil {
+		t.Fatalf("seed legacy ask host: %v", err)
+	}
+	askHostID := askSeed.ID
 
 	r = alice.do("POST", fmt.Sprintf("/api/hosts/%d/install-herdr", askHostID), map[string]any{})
 	if r.Status != http.StatusConflict || r.code() != "password_required" {

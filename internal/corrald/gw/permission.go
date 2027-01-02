@@ -365,6 +365,12 @@ func (m *Manager) handlePermissionRequestEvent(sc *sharedConn, ev proto.Event) {
 			return
 		}
 	}
+	if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentAgyACP {
+		refs = m.filterAgyACPScopeRefs(refs)
+		if len(refs) == 0 {
+			return
+		}
+	}
 	m.watchCbMu.RLock()
 	fn := m.onPermissionRequest
 	m.watchCbMu.RUnlock()
@@ -391,6 +397,12 @@ func (m *Manager) handlePermissionResolvedEvent(sc *sharedConn, ev proto.Event) 
 			return
 		}
 	}
+	if proto.NormalizePermissionAgentKind(data.AgentKind) == proto.PermissionAgentAgyACP {
+		refs = m.filterAgyACPScopeRefs(refs)
+		if len(refs) == 0 {
+			return
+		}
+	}
 	m.watchCbMu.RLock()
 	fn := m.onPermissionResolved
 	m.watchCbMu.RUnlock()
@@ -401,7 +413,7 @@ func (m *Manager) handlePermissionResolvedEvent(sc *sharedConn, ev proto.Event) 
 
 func (m *Manager) syncPermissionsAsync(sc *sharedConn, client *Client, hello *proto.HelloResult) {
 	if m == nil || sc == nil || client == nil || hello == nil ||
-		(!hello.HasFeature(proto.FeaturePermissionHook) && !hello.HasFeature(proto.FeatureCodexAppServer) && !hello.HasFeature(proto.FeaturePermissionOpenCode) && !hello.HasFeature(proto.FeaturePermissionDevin)) {
+		(!hello.HasFeature(proto.FeaturePermissionHook) && !hello.HasFeature(proto.FeatureCodexAppServer) && !hello.HasFeature(proto.FeaturePermissionOpenCode) && !hello.HasFeature(proto.FeaturePermissionDevin) && !hello.HasFeature(proto.FeatureAgyACP)) {
 		return
 	}
 	m.watchCbMu.RLock()
@@ -477,7 +489,7 @@ func (m *Manager) runOnePermissionSync(
 	fn func(refs []HostUserRef, reqs []proto.PermissionRequestInfo, syncSeq uint64),
 ) {
 	if hello == nil ||
-		(!hello.HasFeature(proto.FeaturePermissionHook) && !hello.HasFeature(proto.FeatureCodexAppServer) && !hello.HasFeature(proto.FeaturePermissionOpenCode) && !hello.HasFeature(proto.FeaturePermissionDevin)) {
+		(!hello.HasFeature(proto.FeaturePermissionHook) && !hello.HasFeature(proto.FeatureCodexAppServer) && !hello.HasFeature(proto.FeaturePermissionOpenCode) && !hello.HasFeature(proto.FeaturePermissionDevin) && !hello.HasFeature(proto.FeatureAgyACP)) {
 		return
 	}
 	var syncSeq uint64
@@ -497,25 +509,42 @@ func (m *Manager) runOnePermissionSync(
 	if !stillActive || len(refs) == 0 {
 		return
 	}
-	var ocAllowedRefs, ocDeniedRefs []HostUserRef
+	// Partition host refs by (ocAllowed, acpAllowed) consent bitmask so each
+	// host only receives pending requests within its consented manifest scope.
+	buckets := [4][]HostUserRef{}
 	for _, ref := range refs {
-		if ref.UserID > 0 && ref.HostID > 0 && m.SupportsOpenCodePermission(ref.UserID, ref.HostID) {
-			ocAllowedRefs = append(ocAllowedRefs, ref)
-		} else {
-			ocDeniedRefs = append(ocDeniedRefs, ref)
+		mask := 0
+		if ref.UserID > 0 && ref.HostID > 0 {
+			if m.SupportsOpenCodePermission(ref.UserID, ref.HostID) {
+				mask |= 1
+			}
+			if m.SupportsAgyACP(ref.UserID, ref.HostID) {
+				mask |= 2
+			}
 		}
+		buckets[mask] = append(buckets[mask], ref)
 	}
-	if len(ocAllowedRefs) > 0 {
-		fn(ocAllowedRefs, reqs, syncSeq)
-	}
-	if len(ocDeniedRefs) > 0 {
-		nonOC := make([]proto.PermissionRequestInfo, 0, len(reqs))
+	for mask, group := range buckets {
+		if len(group) == 0 {
+			continue
+		}
+		allowOC := (mask & 1) != 0
+		allowACP := (mask & 2) != 0
+		if allowOC && allowACP {
+			fn(group, reqs, syncSeq)
+			continue
+		}
+		filtered := make([]proto.PermissionRequestInfo, 0, len(reqs))
 		for _, req := range reqs {
-			if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentOpenCode {
+			kind := proto.NormalizePermissionAgentKind(req.AgentKind)
+			if !allowOC && kind == proto.PermissionAgentOpenCode {
 				continue
 			}
-			nonOC = append(nonOC, req)
+			if !allowACP && kind == proto.PermissionAgentAgyACP {
+				continue
+			}
+			filtered = append(filtered, req)
 		}
-		fn(ocDeniedRefs, nonOC, syncSeq)
+		fn(group, filtered, syncSeq)
 	}
 }

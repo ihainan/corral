@@ -126,7 +126,8 @@ const patchedNewAgent = readSrc('../src/terminal/newAgent.tsx')
     /^import \{[^}]+\} from 'react'\r?\n/m,
     'const useEffect = (...a) => globalThis.__r7.react.useEffect(...a), useMemo = (...a) => globalThis.__r7.react.useMemo(...a), useRef = (...a) => globalThis.__r7.react.useRef(...a), useState = (...a) => globalThis.__r7.react.useState(...a);\n',
   )
-  .replace(/^import \{[^}]+\} from 'lucide-react'\r?\n/m, 'const Bot=()=>null, Check=()=>null, ChevronDown=()=>null, Copy=()=>null, Download=()=>null, Folder=()=>null, GitFork=()=>null, History=()=>null, Plus=()=>null, RefreshCw=()=>null, RotateCw=()=>null, Search=()=>null, X=()=>null;\n')
+  .replace(/^import \{ createPortal \} from 'react-dom'\r?\n/m, 'const createPortal = (node) => node;\n')
+  .replace(/^import \{[^}]+\} from 'lucide-react'\r?\n/m, 'const ArrowLeft=()=>null, Bot=()=>null, Check=()=>null, ChevronDown=()=>null, Copy=()=>null, Download=()=>null, Folder=()=>null, Gauge=()=>null, GitBranch=()=>null, GitFork=()=>null, History=()=>null, Lightbulb=()=>null, Monitor=()=>null, MoreHorizontal=()=>null, Plus=()=>null, RefreshCw=()=>null, RotateCw=()=>null, Search=()=>null, Shield=()=>null, X=()=>null;\n')
   .replace(
     /^import \{[^}]+\} from '\.\.\/api'\r?\n/m,
     'const api = (...a) => globalThis.__r7.api(...a), ApiError = globalThis.__r7ApiError, authGen = () => globalThis.__r7.authGeneration, errorText = (e) => e?.message || String(e);\n',
@@ -137,6 +138,7 @@ const patchedNewAgent = readSrc('../src/terminal/newAgent.tsx')
     /^import \{[^}]+\} from '\.\.\/components\/ui'\r?\n/m,
     'const Confirm = (p) => React.createElement("div", { "data-confirm": true, ...p }), copyText = async () => true, Dialog = (p) => React.createElement("div", { role: "dialog", ...p }, p.children), Menu = ({ button, items }) => React.createElement("div", { "data-menu": true, "data-items": items }, button(false, () => {})), useToast = () => (m) => globalThis.__r7.toasts.push(m);\n',
   )
+  .replace(/^import \{ CorralMascot[^}]*\} from '\.\.\/components\/CorralMascot'\r?\n/m, 'const CorralMascot = () => null;\n')
   .replace(/^import \{ HerdrInstallDialog \} from '\.\.\/components\/HerdrInstallDialog'\r?\n/m, 'const HerdrInstallDialog = () => null;\n')
   .replace(/^import \{ ListboxSelect[^}]*\} from '\.\.\/components\/ListboxSelect'\r?\n/m, 'const ListboxSelect = (p) => React.createElement("div", { "data-listbox": true, ...p });\n')
   .replace(/^import \{ LlmProviderIcon \} from '\.\.\/components\/LlmProviderIcon'\r?\n/m, 'const LlmProviderIcon = () => null;\n')
@@ -144,23 +146,28 @@ const patchedNewAgent = readSrc('../src/terminal/newAgent.tsx')
   .replace(/^import \{[^}]+\} from '\.\.\/storage'\r?\n/m, 'const local = globalThis.__r7Local;\n')
   .replace(/^import \{ isDark \} from '\.\.\/prefs'\r?\n/m, 'const isDark = () => false;\n')
   .replace(/^import \{ AgentGlyph, ModelGlyph \} from '\.\/agentIcons'\r?\n/m, 'const AgentGlyph = () => null, ModelGlyph = () => null;\n')
+  .replace(/^import \{ NewAgentHarnessModelPicker[^}]*\} from '\.\/NewAgentHarnessModelPicker'\r?\n/m, 'const NewAgentHarnessModelPicker = (p) => React.createElement("button", { id: "new-agent-model-select", "data-hm-picker": true, ...p }, p.closedModelText ?? null);\n')
   .replace(/^import \{ SafeMarkdown \} from '\.\/markdown'\r?\n/m, 'const SafeMarkdown = (p) => React.createElement("div", null, p.text);\n')
   .replace(/^import \{ paneName \} from '\.\/agents'\r?\n/m, 'const paneName = () => "";\n')
-  .replace(/^import \{[^}]+\} from '\.\/muxIcons'\r?\n/m, 'const MuxBadge = () => null, SessionOptionRow = () => null;\n')
+  .replace(/^import \{[^}]+\} from '\.\/muxIcons'\r?\n/m, 'const MuxBadge = () => null, MuxIcon = () => null, SessionOptionRow = () => null;\n')
   .replace(/^import \{ sessionOptionLabel(?:,\s*sessionOptionParts)? \} from '\.\/sessionName'\r?\n/m, 'const sessionOptionParts = (s) => { const mux = s.persistence === "tmux" || s.persistence === "herdr" ? s.persistence : undefined; const host = s.host_name || ""; const name = s.display_name || s.mux_session || ""; return { mux, host, name, fullText: [host, name, mux].filter(Boolean).join(" · ") }; }; const sessionOptionLabel = (s) => sessionOptionParts(s).fullText;\n')
   .replace(/^import \{[^}]+\} from '\.\/openPickerLogic'\r?\n/m, 'const { hostMuxAvailability, resolveHostNewMuxOptions } = globalThis.__r7OpenPickerLogic;\n')
   .replace(/^import \{[^}]+\} from '\.\/sessionRenamePolicy'\r?\n/m, 'const isDuplicateMuxName = () => false, newSessionNameErrorKey = () => "", tmuxNormalizedPreview = () => null;\n')
+  .replace(/^import \{ LazyDialogSlot, lazyRetry \} from '\.\.\/components\/lazyDialog'\r?\n/m, 'const LazyDialogSlot = ({ children }) => children, lazyRetry = () => { const C = () => null; C.reset = () => {}; return C; };\n')
   .replace(/^import \{ RemoteDirPickerDialog \} from '\.\/RemoteDirPickerDialog'\r?\n/m, 'const RemoteDirPickerDialog = () => null;\n')
   .replace(/^import \{ WorktreePickerDialog \} from '\.\/WorktreePickerDialog'\r?\n/m, 'const WorktreePickerDialog = () => null;\n')
-  .replace(/^import \{[^}]+\} from '\.\/worktreeCache'\r?\n/m, 'const fetchHostWorktrees = async () => null, recordCreatedWorktree = () => {};\n')
+  .replace(/^import \{[^}]+\} from '\.\/worktreeCache'\r?\n/m, 'const fetchHostWorktrees = async () => null, getCachedWorktreeForDir = () => null, getWorktreeCacheVersion = () => 0, peekCachedWorktrees = () => null, recordCreatedWorktree = () => {}, subscribeWorktreeCache = () => () => {};\n')
   .replace(/^import \{[^}]+\} from '\.\/worktreeLogic'\r?\n/m, 'const computeScopeDirs = (dir) => [dir];\n')
   .replace(
     /^import \{[^}]*\} from '\.\/newAgentPolicy'\r?\n/m,
-    'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, canForkHistoryKind, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, computeHistoryTimeBounds, decideHistoryEnterAction, dedupeHostDirs, formatClaudeModelDisplay, formatDisplayDir, formatHistoryProjectParts, formatShortDir, historyRowKey, isAgentModelCacheStale, isBadFolderFormatError, isInteractiveEnterTarget, isPrePaneCreateStage, isPrePaneUnknownNewAgentError, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupEffort, isValidStartupModel, localDayKey, matchRunningAgentSession, mergePreflightAgents, modelRefreshErrorKey, newAgentRequestSig, normalizeLaunchDir, normalizeLaunchInfoResponse, openCodeDisplayModelName, openCodeGroupInfo, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveClaudeAliasModel, resolveEffortState, resolveHistorySearchRow, resolveHistorySelection, resolveHostAgentKinds, resolveNewAgentDraft, resolveNewAgentLaunchParams, shouldAutoFetchAgentModels, shouldPreserveNewAgentKey, splitHighlightSegments, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__r7NewAgentPolicy;\n',
+    'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, agyAcpReasonI18nKey, agyCorraldSetupActionForReason, agyCorraldSetupCtaI18nKey, buildDiscoveredShellOpenChoice, canForkHistoryKind, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, computeHistoryTimeBounds, decideHistoryEnterAction, dedupeHostDirs, discoveredShellOptionValue, extractRepoBasename, filterAttachableDiscoveredShells, findCrossHostMatchingDirs, findExistingSessionForDiscoveredShell, findMatchingDiscoveredShellForName, formatClaudeModelDisplay, formatDisplayDir, formatHistoryProjectParts, formatShortDir, historyRowKey, isAgentModelCacheStale, isBadFolderFormatError, isDiscoveredShellChoice, isHostAcpEntryEligible, isInteractiveEnterTarget, isPrePaneCreateStage, isPrePaneUnknownNewAgentError, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupEffort, isValidStartupModel, localDayKey, matchRunningAgentSession, mergePreflightAgents, modelRefreshErrorKey, newAgentRequestSig, normalizeComparableTmuxSocket, normalizeLaunchDir, normalizeLaunchInfoResponse, openCodeDisplayModelName, openCodeGroupInfo, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveAgyAcpAvailability, resolveClaudeAliasModel, resolveEffortState, resolveHistorySearchRow, resolveHistorySelection, resolveHostAgentKinds, resolveHostOptionDirHint, resolveNewAgentBrowseTarget, resolveNewAgentDraft, resolveNewAgentLaunchParams, resolveNewAgentLaunchStages, shouldAutoFetchAgentModels, shouldPreserveNewAgentKey, splitHighlightSegments, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__r7NewAgentPolicy;\n',
   )
+  .replace(/^export \{[^}]*\} from '\.\/newAgentIntent'\r?\n/m, '')
+  .replace(/^import type \{[^}]*\} from '\.\/newAgentIntent'\r?\n/m, '')
   .replace(/^import \{ pickInstallHerdrTarget \} from '\.\/accessHint'\r?\n/m, 'const { pickInstallHerdrTarget } = globalThis.__r7AccessHint;\n')
   .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')
   .replace(/^import \{ resolveInitialAgentSession \} from '\.\.\/paletteLogic'\r?\n/m, 'const { resolveInitialAgentSession } = globalThis.__r7PaletteLogic;\n')
+  .replace(/^import \{[^}]*\} from '\.\/draftTabPolicy'\r?\n/m, `import { getCliDraftCapabilities, resetHighRiskPermissionOnContextChange, resolveLaunchButtonCopyKey, resolveLaunchIntentRecoveryUi } from '${transpileDataUrl(readSrc('../src/terminal/draftTabPolicy.ts'))}';\n`)
 
 const newAgentMod = await import(transpileDataUrl(patchedNewAgent, true))
 
@@ -318,6 +325,7 @@ await test('P2-3: NewAgentDialog with no running mux preserves initialKind Codex
   env.createMuxSession = async () => madeTmux
   env.api = async (method, url, body) => {
     if (method === 'GET' && url === '/api/hosts') return hostsPromise
+    if (method === 'POST' && url === '/api/launch-intents') return { intent_id: body?.intent_id ?? 'li_test', status: 'in_progress' }
     if (method === 'GET' && url.includes('/agent-launch-info')) {
       return { preflight: { dir_ok: true, backend_ok: true, agents: { claude: 'installed', codex: 'installed' } }, models: {} }
     }
@@ -389,6 +397,7 @@ await test('P3 (recheck window): Submit stays disabled for missing Claude after 
   const agentCalls = []
   env.api = async (method, url, body) => {
     if (method === 'GET' && url === '/api/hosts') return [hostInitial]
+    if (method === 'POST' && url === '/api/launch-intents') return { intent_id: body?.intent_id ?? 'li_test', status: 'in_progress' }
     if (method === 'POST' && url === '/api/hosts/1/probe') return { ok: true, host: hostAfterProbe }
     if (method === 'GET' && url.includes('/agent-launch-info')) {
       if (url.includes('refresh=1')) {
@@ -465,7 +474,7 @@ await test('P3 (recheck window): Submit stays disabled for missing Claude after 
     models: {},
   })
   await submitP
-  await flush()
+  await flush(24)
   assert.equal(agentCalls.length, 1)
   assert.equal(agentCalls[0].body.kind, 'codex')
   dlg.unmount()

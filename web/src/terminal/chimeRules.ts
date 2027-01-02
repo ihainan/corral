@@ -81,7 +81,10 @@ export function countsOf(sessions: SessionInfo[]): Map<string, Counts> {
   const out = new Map<string, Counts>()
   for (const s of sessions) {
     const m = s.meta
-    const ok = (s.persistence === 'herdr' && m?.t === 'herdr') || (s.persistence === 'tmux' && m?.t === 'tmux')
+    const ok =
+      (s.persistence === 'herdr' && m?.t === 'herdr') ||
+      (s.persistence === 'tmux' && m?.t === 'tmux') ||
+      (s.persistence === 'acp' && m?.t === 'herdr')
     if (!ok || !m || m.lost) continue
     for (const w of m.workspaces) for (const a of w.agents) out.set(s.id + ' ' + a.pane_id, { done: a.chime_done ?? 0, needs: a.chime_needs ?? 0 })
   }
@@ -92,7 +95,11 @@ export function countsOf(sessions: SessionInfo[]): Map<string, Counts> {
 // host, herdr session and pane), not the gateway's session reading it —
 // two of them on one herdr server count apart, from when each began
 // (review585-7): one sound within a few seconds (taken), whichever.
-export function agentWho(s: Pick<SessionInfo, 'host_id' | 'mux_session'>, pane: string): string {
+export function agentWho(
+  s: Pick<SessionInfo, 'host_id' | 'mux_session'> & Partial<Pick<SessionInfo, 'id' | 'persistence'>>,
+  pane: string,
+): string {
+  if (s.persistence === 'acp' && s.id) return `${s.host_id} acp ${s.id} ${pane}`
   // (herdr's default session: '' or "default", one and the same — review588-5.)
   return `${s.host_id} ${s.mux_session || 'default'} ${pane}`
 }

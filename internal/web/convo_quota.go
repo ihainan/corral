@@ -70,18 +70,36 @@ type quotaGroup struct {
 	Weekly   *quotaWindow `json:"weekly,omitempty"`
 }
 
+type agyOtherAccountQuota struct {
+	Account      string       `json:"account"`
+	Plan         string       `json:"plan,omitempty"`
+	ActiveOnHost bool         `json:"active_on_host,omitempty"`
+	UpdatedAt    int64        `json:"updated_at,omitempty"`
+	Groups       []quotaGroup `json:"groups,omitempty"`
+}
+
 type quotaInfo struct {
-	Known        bool               `json:"known"`
-	UpdatedAt    int64              `json:"updated_at,omitempty"` // unix seconds
-	Plan         string             `json:"plan,omitempty"`
-	FiveHour     *quotaWindow       `json:"five_hour,omitempty"`
-	Daily        *quotaWindow       `json:"daily,omitempty"`
-	Weekly       *quotaWindow       `json:"weekly,omitempty"`
-	Monthly      *quotaWindow       `json:"monthly,omitempty"`
-	WeeklyScoped []quotaScopedLimit `json:"weekly_scoped,omitempty"` // per-model weekly limits (Claude)
-	Groups       []quotaGroup       `json:"groups,omitempty"`        // per-model-group quota (agy)
-	Credits      *quotaCredits      `json:"credits,omitempty"`       // credits/ACU/spend allowance (Devin)
-	ReadFailed   bool               `json:"read_failed,omitempty"`   // true on response when the latest refresh failed and cached data is served
+	Known            bool                   `json:"known"`
+	UpdatedAt        int64                  `json:"updated_at,omitempty"` // unix seconds
+	Plan             string                 `json:"plan,omitempty"`
+	Account          string                 `json:"account,omitempty"`
+	AccountState     string                 `json:"account_state,omitempty"`    // "confirmed" | "unknown" (for agy)
+	HostAccount      string                 `json:"host_account,omitempty"`     // host's current signed-in agy email
+	HostSignedOut    bool                   `json:"host_signed_out,omitempty"`  // true when host agy CLI is signed out
+	AccountMismatch  bool                   `json:"account_mismatch,omitempty"` // true ONLY when confirmed & host differs or signed out
+	PreLogin         bool                   `json:"pre_login,omitempty"`        // true when agy process started before host's current login flag mtime
+	SharedServer     bool                   `json:"shared_server,omitempty"`    // true when session is attached to shared `agy server`
+	AccountCount     int                    `json:"account_count,omitempty"`    // count of visible non-hidden agy snapshots for this user
+	OtherAccounts    []agyOtherAccountQuota `json:"other_accounts,omitempty"`   // up to 5 other visible agy snapshots for this user
+	RemainingCredits *float64               `json:"remaining_credits,omitempty"`
+	FiveHour         *quotaWindow           `json:"five_hour,omitempty"`
+	Daily            *quotaWindow           `json:"daily,omitempty"`
+	Weekly           *quotaWindow           `json:"weekly,omitempty"`
+	Monthly          *quotaWindow           `json:"monthly,omitempty"`
+	WeeklyScoped     []quotaScopedLimit     `json:"weekly_scoped,omitempty"` // per-model weekly limits (Claude)
+	Groups           []quotaGroup           `json:"groups,omitempty"`        // per-model-group quota (agy)
+	Credits          *quotaCredits          `json:"credits,omitempty"`       // credits/ACU/spend allowance (Devin)
+	ReadFailed       bool                   `json:"read_failed,omitempty"`   // true on response when the latest refresh failed and cached data is served
 }
 
 // cleanPlanName normalizes a provider-reported plan display name, dropping
@@ -321,6 +339,7 @@ func quotaRefreshCommand(pid int64) string {
 		pid = 0
 	}
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+` + agentSupplementPathBody + `
 command -v claude >/dev/null 2>&1 || exit 127
 _proc=${CORRAL_TEST_PROC_ROOT:-/proc}
 _noness_on() { case "$1" in ''|0|false|FALSE|False) return 1;; *) return 0;; esac; }
@@ -428,6 +447,7 @@ const (
 // reading credential tokens or starting a model turn. Fixed script.
 func claudeAuthStatusCommand() string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+` + agentSupplementPathBody + `
 command -v claude >/dev/null 2>&1 || exit 127
 cd "$HOME" || exit 1
 DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 exec claude auth status </dev/null 2>/dev/null`
@@ -440,6 +460,7 @@ DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_
 // Fixed script.
 func claudeLogoutCheckCommand() string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+` + agentSupplementPathBody + `
 [ -f "$HOME/.claude.json" ] || [ -d "$HOME/.claude" ] || exit 0
 command -v claude >/dev/null 2>&1 || exit 0
 cd "$HOME" || exit 0
@@ -681,9 +702,31 @@ func (s *Server) checkClaudeSignedOut(ctx context.Context, sess *term.Session) b
 }
 
 const (
-	agyQuotaEvery      = quotaEvery // 15 * time.Minute — minimum interval per account on a host (including failed attempts)
-	agyQuotaFetchLimit = 30 * time.Second
+	agyQuotaEvery                   = quotaEvery // 15 * time.Minute — minimum interval per account on a host (including failed attempts)
+	agyQuotaFetchLimit              = 30 * time.Second
+	agyMaxDistinctAccountsPerWindow = 3
 )
+
+func agyQuotaCacheKey(ownerID, hostID int64, accountKey string) string {
+	ak := strings.ToLower(strings.TrimSpace(accountKey))
+	if ak != "" && strings.HasPrefix(ak, "acct:") {
+		return fmt.Sprintf("%d\x00%d\x00%s", ownerID, hostID, ak)
+	}
+	return fmt.Sprintf("%d\x00%d", ownerID, hostID)
+}
+
+func agyCacheKeyHostPrefix(key string) (string, bool) {
+	p1 := strings.IndexByte(key, '\x00')
+	if p1 < 0 {
+		return "", false
+	}
+	rest := key[p1+1:]
+	p2 := strings.IndexByte(rest, '\x00')
+	if p2 < 0 {
+		return "", false
+	}
+	return key[:p1+1+p2+1], true
+}
 
 type agyQuotaEntry struct {
 	q  quotaInfo
@@ -748,13 +791,58 @@ func (c *agyQuotaCache) isInFlight(key string) bool {
 	return ok
 }
 
+func (c *agyQuotaCache) distinctLimitedLocked(key string, now time.Time) (bool, time.Time) {
+	pfx, hasAcct := agyCacheKeyHostPrefix(key)
+	if !hasAcct {
+		return false, time.Time{}
+	}
+	count := 0
+	var oldest time.Time
+	for k, t := range c.last {
+		if k == key || !strings.HasPrefix(k, pfx) {
+			continue
+		}
+		if now.Sub(t) < agyQuotaEvery {
+			count++
+			if oldest.IsZero() || t.Before(oldest) {
+				oldest = t
+			}
+		}
+	}
+	if count >= agyMaxDistinctAccountsPerWindow {
+		return true, oldest.Add(agyQuotaEvery)
+	}
+	return false, time.Time{}
+}
+
 func (c *agyQuotaCache) nextAllowed(key string, now time.Time) time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	var next time.Time
 	if t, ok := c.last[key]; ok && now.Sub(t) < agyQuotaEvery {
-		return t.Add(agyQuotaEvery)
+		next = t.Add(agyQuotaEvery)
 	}
-	return time.Time{}
+	if limited, capNext := c.distinctLimitedLocked(key, now); limited && capNext.After(next) {
+		next = capNext
+	}
+	return next
+}
+
+func (c *agyQuotaCache) recordResult(key string, q quotaInfo, at time.Time) {
+	if key == "" || !q.Known {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cache == nil {
+		c.cache = map[string]agyQuotaEntry{}
+	}
+	if c.last == nil {
+		c.last = map[string]time.Time{}
+	}
+	c.cache[key] = agyQuotaEntry{q: q, at: at}
+	c.last[key] = at
+	delete(c.lastErr, key)
 }
 
 // evict removes cached Antigravity quota and error state for key (e.g. after
@@ -788,6 +876,16 @@ func newerQuota(a quotaInfo, aAt time.Time, b *quotaInfo) (quotaInfo, time.Time)
 		if !best.Known || (b.UpdatedAt > 0 && bAt.After(bestAt)) {
 			best = *b
 			bestAt = bAt
+		}
+		if best.Account == "" {
+			if acc := strings.TrimSpace(b.Account); acc != "" && !strings.HasPrefix(acc, "host:") {
+				best.Account = acc
+			}
+		}
+		if best.Plan == "" {
+			if p := cleanPlanName(b.Plan); p != "" {
+				best.Plan = p
+			}
 		}
 	}
 	return best, bestAt
@@ -849,6 +947,14 @@ func (c *agyQuotaCache) startFetchLocked(
 			fl.q = quotaInfo{}
 			fl.err = err
 			fl.nextAt = c.last[key].Add(agyQuotaEvery)
+		} else if errors.Is(err, errSubscriptionAccountChanged) {
+			// The host was signed into a different account; that account's
+			// quota and cooldown were already recorded under its own key. Do
+			// not overwrite or lock out the requested account's cache entry.
+			delete(c.last, key)
+			delete(c.lastErr, key)
+			fl.q = best
+			fl.err = err
 		} else if err != nil {
 			// Failed attempts still count toward the 15-minute per-host limit on
 			// this gateway so a failing host is never probed more than once per
@@ -901,6 +1007,9 @@ func (c *agyQuotaCache) startAsync(
 	if lastRun, ok := c.last[key]; ok && now.Sub(lastRun) < agyQuotaEvery {
 		return false
 	}
+	if limited, _ := c.distinctLimitedLocked(key, now); limited {
+		return false
+	}
 	c.startFetchLocked(key, best, now, fetch)
 	return true
 }
@@ -941,6 +1050,10 @@ func (c *agyQuotaCache) getOrFetch(
 		prevErr := c.lastErr[key]
 		c.mu.Unlock()
 		return best, true, lastRun.Add(agyQuotaEvery), prevErr
+	}
+	if limited, capNext := c.distinctLimitedLocked(key, now); limited {
+		c.mu.Unlock()
+		return best, true, capNext, nil
 	}
 	fl := c.startFetchLocked(key, best, now, fetch)
 	c.mu.Unlock()
@@ -991,27 +1104,28 @@ func (c *agyQuotaCache) getOrFetch(
 // run. Fixed script.
 func agyQuotaCommand() string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+` + agentSupplementPathBody + `
 command -v agy >/dev/null 2>&1 || exit 127
 [ -d "$HOME/.gemini/antigravity-cli" ] || exit 0
+_has_tok=0
+if [ -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ] || [ -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified" ] || [ -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session" ]; then
+  _has_tok=1
+fi
 if [ -d "$HOME/.gemini/antigravity-cli/conversations" ] || [ -f "$HOME/.gemini/antigravity-cli/installation_id" ] || [ -d "$HOME/.gemini/antigravity-cli/brain" ]; then
-  if [ ! -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ] && [ ! -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified" ] && [ ! -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session" ]; then
+  if [ "$_has_tok" = 0 ]; then
     printf 'signed_out\n'
     exit 0
   fi
 fi
 [ -d "$HOME" ] && [ -O "$HOME" ] && cd "$HOME" || exit 1
 ` + quotaSafeCacheSh + `_qdir_mk .cache && _qdir_mk .cache/corral || exit 1
-s=.cache/corral/agy-usage-asked
-_qfile_ok "$s" || exit 1
-if [ -f "$s" ] && [ -n "$(find "$s" -mmin -` + strconv.Itoa(int(agyQuotaEvery/time.Minute)) + ` 2>/dev/null)" ]; then
-  mt=$(stat -c %Y "$s" 2>/dev/null || stat -f %m "$s" 2>/dev/null || true)
-  printf 'throttled %s\n' "$mt"
-  exit 0
-fi
 umask 077
 u=
 c=
 e=
+l1=
+l2=
+s=
 ok=0
 touched=0
 p1=
@@ -1065,11 +1179,70 @@ cleanup() {
     _qrm_file "$u"
     _qrm_file "$c"
     _qrm_file "$e"
+    _qrm_file "$l1"
+    _qrm_file "$l2"
     [ "$ok" = 1 ] || [ "$touched" != 1 ] || _qrm_file "$s"
   fi
 }
 trap cleanup EXIT
 trap 'exit 143' INT TERM HUP
+_acct1_raw=
+_acct1=
+if [ "$_has_tok" = 1 ]; then
+  l1=$(mktemp .cache/corral/agy-login.XXXXXX) || exit 1
+  _qfile_ok "$l1" && [ -f "$l1" ] || exit 1
+  AGY_CLI_DISABLE_AUTO_UPDATE=true agy login --status </dev/null >"$l1" 2>&1 || true
+  _acct1_raw=$(sed -n 's/.*[Ss]igned in as:*[ 	]*\([A-Za-z0-9._%+-][A-Za-z0-9._%+-]*@[A-Za-z0-9.-][A-Za-z0-9.-]*\.[A-Za-z][A-Za-z]*\).*/\1/p' "$l1" 2>/dev/null | head -n 1)
+  if [ -z "$_acct1_raw" ] && grep -qi 'not signed in' "$l1" 2>/dev/null; then
+    printf 'signed_out\n'
+    exit 0
+  fi
+  if [ -n "$_acct1_raw" ]; then
+    _acct1=$(printf '%s' "$_acct1_raw" | tr 'A-Z' 'a-z')
+  fi
+fi
+if [ -n "$_acct1" ]; then
+  _h=
+  if command -v sha256sum >/dev/null 2>&1; then
+    _h=$(printf '%s' "$_acct1" | sha256sum 2>/dev/null | awk '{print substr($1,1,16)}')
+  elif command -v shasum >/dev/null 2>&1; then
+    _h=$(printf '%s' "$_acct1" | shasum -a 256 2>/dev/null | awk '{print substr($1,1,16)}')
+  elif command -v python3 >/dev/null 2>&1; then
+    _h=$(python3 -I -c 'import hashlib,sys; sys.stdout.write(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:16])' "$_acct1" 2>/dev/null)
+  else
+    _h=$(printf '%s' "$_acct1" | cksum 2>/dev/null | awk '{print $1}')
+  fi
+  _h=$(printf '%s' "$_h" | tr -cd '0-9a-f')
+  [ -n "$_h" ] || exit 1
+  s=".cache/corral/agy-usage-asked.$_h"
+else
+  s=.cache/corral/agy-usage-asked
+fi
+_qfile_ok "$s" || exit 1
+if [ -f "$s" ] && [ -n "$(find "$s" -mmin -` + strconv.Itoa(int(agyQuotaEvery/time.Minute)) + ` 2>/dev/null)" ]; then
+  mt=$(stat -c %Y "$s" 2>/dev/null || stat -f %m "$s" 2>/dev/null || true)
+  printf 'throttled %s\n' "$mt"
+  exit 0
+fi
+if [ -n "$_acct1" ]; then
+  _fc=0
+  _fmax=0
+  for _mf in .cache/corral/agy-usage-asked*; do
+    [ "$_mf" != "$s" ] || continue
+    [ ! -L "$_mf" ] && [ -f "$_mf" ] && [ -O "$_mf" ] || continue
+    [ -n "$(find "$_mf" -mmin -` + strconv.Itoa(int(agyQuotaEvery/time.Minute)) + ` 2>/dev/null)" ] || continue
+    _fc=$((_fc + 1))
+    _fmt=$(stat -c %Y "$_mf" 2>/dev/null || stat -f %m "$_mf" 2>/dev/null || echo 0)
+    case "$_fmt" in ''|*[!0-9]*) _fmt=0;; esac
+    if [ "$_fmt" -gt "$_fmax" ]; then
+      _fmax=$_fmt
+    fi
+  done
+  if [ "$_fc" -ge ` + strconv.Itoa(agyMaxDistinctAccountsPerWindow) + ` ]; then
+    printf 'throttled %s\n' "$_fmax"
+    exit 0
+  fi
+fi
 u=$(mktemp .cache/corral/agy-usage.XXXXXX) || exit 1
 c=$(mktemp .cache/corral/agy-credits.XXXXXX) || exit 1
 e=$(mktemp .cache/corral/agy-err.XXXXXX) || exit 1
@@ -1112,10 +1285,22 @@ p2=
 if ! grep -q '"groups"' "$u" 2>/dev/null; then
   exit 1
 fi
+if [ -n "$_acct1" ]; then
+  l2=$(mktemp .cache/corral/agy-login.XXXXXX) || exit 1
+  _qfile_ok "$l2" && [ -f "$l2" ] || exit 1
+  AGY_CLI_DISABLE_AUTO_UPDATE=true agy login --status </dev/null >"$l2" 2>&1 || true
+  _acct2=$(sed -n 's/.*[Ss]igned in as:*[ 	]*\([A-Za-z0-9._%+-][A-Za-z0-9._%+-]*@[A-Za-z0-9.-][A-Za-z0-9.-]*\.[A-Za-z][A-Za-z]*\).*/\1/p' "$l2" 2>/dev/null | head -n 1 | tr 'A-Z' 'a-z')
+  if [ "$_acct2" != "$_acct1" ]; then
+    exit 1
+  fi
+fi
 ok=1
 cat "$u"
 printf '\n'
-[ -s "$c" ] && cat "$c" || true`
+[ -s "$c" ] && cat "$c" || true
+if [ -n "$_acct1_raw" ]; then
+  printf '\n{"status":"SUCCESS","command":{"name":"account","data":{"email":"%s"}}}\n' "$_acct1_raw"
+fi`
 	return "sh -c " + sshx.QuoteShell(script)
 }
 
@@ -1129,6 +1314,20 @@ func agyQuotaClearMarkerCommand() string {
 s=.cache/corral/agy-usage-asked
 [ ! -L "$s" ] && [ -f "$s" ] && [ -O "$s" ] && rm -f "$s" 2>/dev/null || true`
 	return "sh -c " + sshx.QuoteShell(script)
+}
+
+// agyQuotaClearMarkerForHashCommand removes only Corral's per-account marker
+// .cache/corral/agy-usage-asked.<hexHash> after validating hexHash strictly.
+func agyQuotaClearMarkerForHashCommand(hexHash string) string {
+	if !agyHexHash16RE.MatchString(hexHash) {
+		return agyQuotaClearMarkerCommand()
+	}
+	script := `[ -d "$HOME" ] && [ -O "$HOME" ] && cd "$HOME" || exit 0
+[ ! -L .cache ] && [ -d .cache ] && [ -O .cache ] || exit 0
+[ ! -L .cache/corral ] && [ -d .cache/corral ] && [ -O .cache/corral ] || exit 0
+s=".cache/corral/agy-usage-asked.$1"
+[ ! -L "$s" ] && [ -f "$s" ] && [ -O "$s" ] && rm -f "$s" 2>/dev/null || true`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(hexHash)
 }
 
 func parseAgyThrottled(raw []byte, now time.Time) (time.Time, bool) {
@@ -1179,9 +1378,11 @@ func quotaOfAgyUsage(raw []byte, now time.Time) (quotaInfo, bool) {
 		Command *struct {
 			Name string `json:"name"`
 			Data *struct {
-				PlanName        string `json:"plan_name"`
-				TierDisplayName string `json:"tier_display_name"`
-				Groups          []struct {
+				Email            string   `json:"email"`
+				PlanName         string   `json:"plan_name"`
+				TierDisplayName  string   `json:"tier_display_name"`
+				RemainingCredits *float64 `json:"remaining_credits"`
+				Groups           []struct {
 					Name    string           `json:"name"`
 					Buckets []agyQuotaBucket `json:"buckets"`
 				} `json:"groups"`
@@ -1212,9 +1413,20 @@ func quotaOfAgyUsage(raw []byte, now time.Time) (quotaInfo, bool) {
 			continue
 		}
 		switch doc.Command.Name {
+		case "account":
+			if e := cleanAgyEmail(doc.Command.Data.Email); e != "" {
+				q.Account = e
+			}
 		case "credits":
 			if p := planOf(doc.Command.Data.PlanName, doc.Command.Data.TierDisplayName); p != "" {
 				q.Plan = p
+			}
+			if doc.Command.Data.RemainingCredits != nil &&
+				!math.IsNaN(*doc.Command.Data.RemainingCredits) &&
+				!math.IsInf(*doc.Command.Data.RemainingCredits, 0) &&
+				*doc.Command.Data.RemainingCredits > 0 {
+				rc := *doc.Command.Data.RemainingCredits
+				q.RemainingCredits = &rc
 			}
 		case "usage", "":
 			gotUsage = true
@@ -1288,11 +1500,18 @@ func quotaOfAgyUsage(raw []byte, now time.Time) (quotaInfo, bool) {
 	return q, true
 }
 
-func (s *Server) loadPersistedAgyQuota(ctx context.Context, ownerID, hostID int64) *quotaInfo {
-	if s.store == nil || ownerID <= 0 || hostID <= 0 {
+func (s *Server) loadPersistedAgyQuotaForAccount(ctx context.Context, ownerID, hostID int64, accountKey string) *quotaInfo {
+	if s.store == nil || ownerID <= 0 {
 		return nil
 	}
-	sn, err := s.store.GetSubscriptionSnapshot(ctx, ownerID, "agy", fmt.Sprintf("host:%d", hostID))
+	ak := strings.TrimSpace(accountKey)
+	if ak == "" {
+		if hostID <= 0 {
+			return nil
+		}
+		ak = fmt.Sprintf("host:%d", hostID)
+	}
+	sn, err := s.store.GetSubscriptionSnapshot(ctx, ownerID, "agy", ak)
 	if err != nil {
 		return nil
 	}
@@ -1303,6 +1522,13 @@ func (s *Server) loadPersistedAgyQuota(ctx context.Context, ownerID, hostID int6
 	if q.Plan == "" {
 		q.Plan = sn.Plan
 	}
+	if q.Account == "" {
+		if lbl := strings.TrimSpace(sn.AccountLabel); lbl != "" && lbl != fmt.Sprintf("host:%d", hostID) {
+			q.Account = lbl
+		} else if e := agyEmailFromAccountKey(ak); e != "" {
+			q.Account = e
+		}
+	}
 	if q.UpdatedAt == 0 {
 		q.UpdatedAt = sn.UpdatedAt
 	}
@@ -1312,33 +1538,44 @@ func (s *Server) loadPersistedAgyQuota(ctx context.Context, ownerID, hostID int6
 	return &q
 }
 
-// cachedAgyQuota returns the newest known Antigravity quota from gateway memory
-// or SQLite without ever executing a remote command on the host.
-func (s *Server) cachedAgyQuota(ctx context.Context, ownerID, hostID int64) quotaInfo {
-	key := fmt.Sprintf("%d\x00%d", ownerID, hostID)
+func (s *Server) cachedAgyQuotaForAccount(ctx context.Context, ownerID, hostID int64, accountKey string) quotaInfo {
+	key := agyQuotaCacheKey(ownerID, hostID, accountKey)
 	ent, hasMem := s.agyQuota.getCached(key)
 	var memQ quotaInfo
 	if hasMem {
 		memQ = ent.q
 	}
-	best, _ := newerQuota(memQ, ent.at, s.loadPersistedAgyQuota(ctx, ownerID, hostID))
+	best, _ := newerQuota(memQ, ent.at, s.loadPersistedAgyQuotaForAccount(ctx, ownerID, hostID, accountKey))
 	return best
 }
 
-func (s *Server) clearAgyQuotaHostMarker(sess *term.Session) {
+func (s *Server) clearAgyQuotaHostMarker(sess *term.Session, accountEmail string) {
 	if sess == nil || sess.State() != term.StateRunning {
 		return
 	}
 	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, _ = sshx.Exec(cctx, sess.Client(), agyQuotaClearMarkerCommand(), 256, sshx.ExecOptions{})
+	client := s.sshClientForAgySession(cctx, sess)
+	if client == nil {
+		return
+	}
+	if h := agyMarkerHash(accountEmail); h != "" {
+		_, _ = sshx.Exec(cctx, client, agyQuotaClearMarkerForHashCommand(h), 256, sshx.ExecOptions{})
+		return
+	}
+	_, _ = sshx.Exec(cctx, client, agyQuotaClearMarkerCommand(), 256, sshx.ExecOptions{})
 }
 
-func (s *Server) fetchAgyQuotaHost(ctx context.Context, sess *term.Session) (quotaInfo, bool, time.Time, error) {
+func (s *Server) fetchAgyQuotaHost(ctx context.Context, sess *term.Session, expectedAccountKey string) (quotaInfo, bool, time.Time, error) {
 	if sess == nil || sess.State() != term.StateRunning {
 		return quotaInfo{}, false, time.Time{}, errors.New("session not running")
 	}
-	res, err := sshx.Exec(ctx, sess.Client(), agyQuotaCommand(), quotaReadMax, sshx.ExecOptions{})
+	client := s.sshClientForAgySession(ctx, sess)
+	if client == nil {
+		return quotaInfo{}, false, time.Time{}, errors.New("ssh client unavailable")
+	}
+	expectedEmail := agyEmailFromAccountKey(expectedAccountKey)
+	res, err := sshx.Exec(ctx, client, agyQuotaCommand(), quotaReadMax, sshx.ExecOptions{})
 	if err != nil {
 		var exitErr *sshx.ExitError
 		if errors.As(err, &exitErr) && exitErr.Status == 127 {
@@ -1347,7 +1584,7 @@ func (s *Server) fetchAgyQuotaHost(ctx context.Context, sess *term.Session) (quo
 		}
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			// If SSH timed out before the remote trap cleaned up the marker, remove it best-effort.
-			s.clearAgyQuotaHostMarker(sess)
+			s.clearAgyQuotaHostMarker(sess, expectedEmail)
 		}
 		return quotaInfo{}, false, time.Time{}, err
 	}
@@ -1358,7 +1595,9 @@ func (s *Server) fetchAgyQuotaHost(ctx context.Context, sess *term.Session) (quo
 	if bytes.Equal(bytes.TrimSpace(res.Out), []byte("signed_out")) {
 		if s.store != nil && sess.OwnerID > 0 && sess.HostID > 0 {
 			pctx, pcancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_, _ = s.store.PruneSubscriptionHost(pctx, sess.OwnerID, "agy", sess.HostID)
+			_, _ = s.store.UpsertAgyHostAuthState(pctx, sess.OwnerID, sess.HostID, "", true, "signed_out")
+			// Preserve all email-keyed acct:<email> snapshots; only prune legacy host:<id> placeholders.
+			_, _ = s.store.PruneAgyHostPlaceholder(pctx, sess.OwnerID, sess.HostID)
 			pcancel()
 		}
 		s.agyQuota.evict(fmt.Sprintf("%d\x00%d", sess.OwnerID, sess.HostID))
@@ -1370,42 +1609,94 @@ func (s *Server) fetchAgyQuotaHost(ctx context.Context, sess *term.Session) (quo
 	}
 	q, ok := quotaOfAgyUsage(res.Out, now)
 	if !ok {
-		s.clearAgyQuotaHostMarker(sess)
+		s.clearAgyQuotaHostMarker(sess, expectedEmail)
 		return quotaInfo{}, false, time.Time{}, errors.New("quota parse failed")
 	}
 	if q.Known {
-		s.recordSubscriptionSnapshot(sess.OwnerID, "agy", fmt.Sprintf("host:%d", sess.HostID), "", sess.HostID, sess.HostName, q)
-		if s.store != nil && sess.OwnerID > 0 && sess.HostID > 0 {
-			rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_, _, _, _ = s.store.TryClaimSubscriptionHostRefresh(rctx, sess.OwnerID, sess.HostID, "agy", int64(agyQuotaEvery/time.Second))
-			rcancel()
+		if email := cleanAgyEmail(q.Account); email != "" {
+			q.Account = email
+			actualKey := agyAccountKey(email)
+			// CRITICAL: persist the verified fresh snapshot FIRST; only after it
+			// succeeds promote any legacy host:<hostID> placeholder onto actualKey.
+			if err := s.recordSubscriptionSnapshot(sess.OwnerID, "agy", actualKey, email, sess.HostID, sess.HostName, q); err == nil && s.store != nil && sess.OwnerID > 0 && sess.HostID > 0 {
+				pctx, pcancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_ = s.store.PromoteSubscriptionPlaceholder(pctx, sess.OwnerID, "agy", fmt.Sprintf("host:%d", sess.HostID), actualKey)
+				pcancel()
+			}
+			if s.store != nil && sess.OwnerID > 0 && sess.HostID > 0 {
+				rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_, _ = s.store.UpsertAgyHostAuthState(rctx, sess.OwnerID, sess.HostID, email, false, "")
+				_ = s.store.RecordAgyAccountRefresh(rctx, sess.OwnerID, sess.HostID, actualKey, now.Unix())
+				rcancel()
+			}
+			s.agyQuota.recordResult(agyQuotaCacheKey(sess.OwnerID, sess.HostID, actualKey), q, now)
+			s.subRefreshErrors.clear(sess.OwnerID, "agy", actualKey)
+			if expectedAccountKey != "" && strings.HasPrefix(expectedAccountKey, "acct:") && !strings.EqualFold(actualKey, expectedAccountKey) {
+				return quotaInfo{}, false, time.Time{}, errSubscriptionAccountChanged
+			}
+		} else {
+			if expectedAccountKey != "" && strings.HasPrefix(expectedAccountKey, "acct:") {
+				s.clearAgyQuotaHostMarker(sess, expectedEmail)
+				return quotaInfo{}, false, time.Time{}, errors.New("could not verify Antigravity account for quota response")
+			}
+			s.recordSubscriptionSnapshot(sess.OwnerID, "agy", fmt.Sprintf("host:%d", sess.HostID), "", sess.HostID, sess.HostName, q)
+			if s.store != nil && sess.OwnerID > 0 && sess.HostID > 0 {
+				rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_, _, _, _ = s.store.TryClaimSubscriptionHostRefresh(rctx, sess.OwnerID, sess.HostID, "agy", int64(agyQuotaEvery/time.Second))
+				rcancel()
+			}
 		}
 	}
 	return q, false, time.Time{}, nil
 }
 
-// startAgyQuotaAsync triggers an on-demand background singleflight fetch for
-// sess if cached quota is stale/missing and limits allow, returning true when
-// a fetch is currently in flight (newly started or already running).
-func (s *Server) startAgyQuotaAsync(ctx context.Context, sess *term.Session) bool {
+// startAgyQuotaAsyncForAccount triggers an on-demand background singleflight
+// fetch for (sess, accountKey) if cached quota is stale/missing and limits allow.
+func (s *Server) startAgyQuotaAsyncForAccount(ctx context.Context, sess *term.Session, accountKey string) bool {
 	if sess == nil || sess.State() != term.StateRunning {
 		return false
 	}
-	cacheKey := fmt.Sprintf("%d\x00%d", sess.OwnerID, sess.HostID)
-	persisted := s.loadPersistedAgyQuota(ctx, sess.OwnerID, sess.HostID)
+	ak := strings.TrimSpace(accountKey)
+	if ak == "" {
+		ak = fmt.Sprintf("host:%d", sess.HostID)
+	}
+	cacheKey := agyQuotaCacheKey(sess.OwnerID, sess.HostID, ak)
+	persisted := s.loadPersistedAgyQuotaForAccount(ctx, sess.OwnerID, sess.HostID, ak)
 	return s.agyQuota.startAsync(cacheKey, persisted, func(fctx context.Context) (quotaInfo, bool, time.Time, error) {
-		q, throttled, hostLastRun, err := s.fetchAgyQuotaHost(fctx, sess)
-		accKey := fmt.Sprintf("host:%d", sess.HostID)
+		q, throttled, hostLastRun, err := s.fetchAgyQuotaHost(fctx, sess, ak)
 		if err != nil {
-			if errors.Is(err, errSubscriptionSignedOut) {
-				s.subRefreshErrors.clear(sess.OwnerID, "agy", accKey)
+			if errors.Is(err, errSubscriptionSignedOut) || errors.Is(err, errSubscriptionAccountChanged) {
+				s.subRefreshErrors.clear(sess.OwnerID, "agy", ak)
 			} else if !errors.Is(err, context.Canceled) {
-				s.subRefreshErrors.set(sess.OwnerID, "agy", accKey, "refresh_failed", s.subscriptionNow().Unix())
+				s.subRefreshErrors.set(sess.OwnerID, "agy", ak, "refresh_failed", s.subscriptionNow().Unix())
 			}
 		} else if q.Known {
-			s.subRefreshErrors.clear(sess.OwnerID, "agy", accKey)
+			s.subRefreshErrors.clear(sess.OwnerID, "agy", ak)
 		}
 		return q, throttled, hostLastRun, err
+	})
+}
+
+// readAgyQuotaOnDemandForAccount serves cached Antigravity quota for accountKey
+// when within 15 minutes, or fetches once on demand subject to both gateway
+// memory and on-host marker rate limits.
+func (s *Server) readAgyQuotaOnDemandForAccount(ctx context.Context, sess *term.Session, accountKey string, auditReq *http.Request) (quotaInfo, bool, time.Time, error) {
+	if sess == nil || sess.State() != term.StateRunning {
+		return quotaInfo{}, false, time.Time{}, errors.New("session not running")
+	}
+	ak := strings.TrimSpace(accountKey)
+	if ak == "" {
+		ak = fmt.Sprintf("host:%d", sess.HostID)
+	}
+	cacheKey := agyQuotaCacheKey(sess.OwnerID, sess.HostID, ak)
+	persisted := s.loadPersistedAgyQuotaForAccount(ctx, sess.OwnerID, sess.HostID, ak)
+	return s.agyQuota.getOrFetch(ctx, cacheKey, persisted, func(fctx context.Context) (quotaInfo, bool, time.Time, error) {
+		if auditReq != nil {
+			actx, acancel := context.WithTimeout(context.WithoutCancel(auditReq.Context()), 5*time.Second)
+			s.audit(auditReq.WithContext(actx), "convo.quota_refresh", sess.HostName, map[string]any{"session": sess.ID, "provider": "agy"})
+			acancel()
+		}
+		return s.fetchAgyQuotaHost(fctx, sess, ak)
 	})
 }
 
@@ -1413,19 +1704,7 @@ func (s *Server) startAgyQuotaAsync(ctx context.Context, sess *term.Session) boo
 // or fetches once on demand subject to both gateway memory and on-host marker
 // rate limits.
 func (s *Server) readAgyQuotaOnDemand(ctx context.Context, sess *term.Session, auditReq *http.Request) (quotaInfo, bool, time.Time, error) {
-	if sess == nil || sess.State() != term.StateRunning {
-		return quotaInfo{}, false, time.Time{}, errors.New("session not running")
-	}
-	cacheKey := fmt.Sprintf("%d\x00%d", sess.OwnerID, sess.HostID)
-	persisted := s.loadPersistedAgyQuota(ctx, sess.OwnerID, sess.HostID)
-	return s.agyQuota.getOrFetch(ctx, cacheKey, persisted, func(fctx context.Context) (quotaInfo, bool, time.Time, error) {
-		if auditReq != nil {
-			actx, acancel := context.WithTimeout(context.WithoutCancel(auditReq.Context()), 5*time.Second)
-			s.audit(auditReq.WithContext(actx), "convo.quota_refresh", sess.HostName, map[string]any{"session": sess.ID, "provider": "agy"})
-			acancel()
-		}
-		return s.fetchAgyQuotaHost(fctx, sess)
-	})
+	return s.readAgyQuotaOnDemandForAccount(ctx, sess, fmt.Sprintf("host:%d", sess.HostID), auditReq)
 }
 
 // GET /api/sessions/{id}/conversation/quota?session=<session id>[&agent=agy[&cached=1]]
@@ -1441,30 +1720,7 @@ func (s *Server) apiConversationQuota(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Query().Get("agent") == "agy" {
-		if r.URL.Query().Get("cached") == "1" {
-			writeJSON(w, http.StatusOK, s.cachedAgyQuota(r.Context(), sess.OwnerID, sess.HostID))
-			return
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), s.agyQuota.limit()+5*time.Second)
-		defer cancel()
-		q, _, _, err := s.readAgyQuotaOnDemand(ctx, sess, r)
-		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				return
-			}
-			if errors.Is(err, errSubscriptionSignedOut) {
-				writeJSON(w, http.StatusOK, quotaInfo{})
-				return
-			}
-			if q.Known {
-				q.ReadFailed = true
-				writeJSON(w, http.StatusOK, q)
-				return
-			}
-			writeError(w, http.StatusBadGateway, "no_quota", "Antigravity's quota could not be read")
-			return
-		}
-		writeJSON(w, http.StatusOK, q)
+		s.apiConversationQuotaAgy(w, r, sess, sid)
 		return
 	}
 	now := time.Now()
@@ -1491,6 +1747,9 @@ func (s *Server) apiConversationQuota(w http.ResponseWriter, r *http.Request) {
 		q.Plan, email = s.claudePlan.getInfo(r.Context(), planKey, func(fctx context.Context) (string, string, error) {
 			return s.fetchClaudeAuthInfo(fctx, sess)
 		})
+		if acc := strings.TrimSpace(email); acc != "" {
+			q.Account = acc
+		}
 	}
 	if q.Known {
 		accKey := accUUID

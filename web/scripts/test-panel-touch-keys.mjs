@@ -179,7 +179,7 @@ function findAll(node, pred, out = []) {
   assert.match(paneSrc, /chromeStyle=\{mainScheme \? \(chromeVars\(mainScheme\) as CSSProperties\) : undefined\}/, 'PaneTerminal must pass chromeVars for main terminal scheme')
 
   const panelSrc = readSrc('../src/terminal/PanelWindow.tsx')
-  assert.match(panelSrc, /const keyBar = isCoarse\(\) \|\| !!live/, 'PanelWindow must preserve existing keyBar visibility rule')
+  assert.match(panelSrc, /const keyBar = isCoarse\(\) \|\| \(!!live && !live\.bare\)/, 'PanelWindow must hide desktop virtual keyBar in bare Right Dock terminal while keeping touch/inline live keyBar')
   assert.match(panelSrc, /<PanelTouchKeys[\s\S]*compact=\{!isCoarse\(\)\}/, 'PanelWindow must pass compact={!isCoarse()} to PanelTouchKeys')
 
   const i18nSrc = readSrc('../src/i18n.ts')

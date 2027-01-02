@@ -13,10 +13,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { AppLink } from '../components/AppLink'
-import { Activity, Bot, Check, ChevronDown, ChevronRight, Copy, Cpu, Eye, EyeOff, FolderOpen, Gauge, GitBranch, GitCommitHorizontal, GitFork, GitPullRequest, KeyRound, ListTodo, Maximize2, MessageSquareText, Search, SquareTerminal, Terminal, X } from 'lucide-react'
+import { Activity, Bot, Check, ChevronDown, ChevronRight, Copy, Cpu, Eye, EyeOff, FolderOpen, Gauge, GitBranch, GitCommitHorizontal, GitCompareArrows, GitFork, GitPullRequest, KeyRound, ListTodo, Maximize2, MessageSquareText, Search, SquareTerminal, Terminal, X } from 'lucide-react'
 import { api, ApiError, authGen } from '../api'
 import { t } from '../i18n'
-import { copyText, Dialog, DialogHead, useToast } from '../components/ui'
+import { copyText, Dialog, DialogHead, MenuLayer, useToast, type MenuItem } from '../components/ui'
 import { placePopoverLeft, type PopoverSide } from '../components/popoverScroll'
 import { recordGitInfoWorktree } from './worktreeCache'
 import { formatSwrKey, GIT_SWR_FRESH_MS, gitSwrCache } from './swrCache'
@@ -205,7 +205,7 @@ function useGit(
           resolved = latest.value as GitInfo
         }
         setGitState({ key: swrKey, git: resolved })
-        recordGitInfoWorktree(hostId, resolved)
+        recordGitInfoWorktree(hostId, resolved, sid)
         fetchPR(resolved)
       },
       (e) => !ctl.signal.aborted && setError(e instanceof ApiError && e.code === 'busy' ? t('card.gitBusy') : t('card.gitFailed')),
@@ -372,6 +372,48 @@ function endedTaskSub(x: RowTask): string {
 // Read-only list of an agent's background commands and background agents:
 // live items first, ended items after folded with the same IDLE_CHILDREN_KEEP
 // rule as AgentList. Reused by Dock Info / SessionCard and the phone bottom sheet.
+export function BgTasksSheetDialog({
+  title,
+  listKey,
+  live,
+  ended,
+  overflowCount = 0,
+  openTaskIds,
+  parentAgent,
+  onOpen,
+  onClose,
+}: {
+  title: string
+  listKey: string
+  live: readonly RowTask[]
+  ended: readonly RowTask[]
+  overflowCount?: number
+  openTaskIds?: ReadonlySet<string>
+  parentAgent?: string
+  onOpen: (task: RowTask) => void
+  onClose: () => void
+}) {
+  return (
+    <Dialog title={title} onClose={onClose} hideTitle className="dlg scard-dialog">
+      <DialogHead title={title} onClose={onClose} />
+      <div className="dlg-body scard" data-sec="running">
+        <section className="scard-sec">
+          <BgTasksList
+            key={listKey}
+            live={live}
+            ended={ended}
+            overflowCount={overflowCount}
+            openTaskIds={openTaskIds}
+            parentAgent={parentAgent}
+            onOpen={onOpen}
+            close={onClose}
+          />
+        </section>
+      </div>
+    </Dialog>
+  )
+}
+
 export function BgTasksList({
   live,
   ended,
@@ -501,7 +543,7 @@ function Counts({ add, del }: { add: number; del: number }) {
   )
 }
 
-export function CardBody({ data, acts, quota, close }: { data: CardData; acts: CardActs; quota?: ReactNode; close: () => void }) {
+export function CardBody({ data, acts, quota, close, docked = false }: { data: CardData; acts: CardActs; quota?: ReactNode; close: () => void; docked?: boolean }) {
   const toast = useToast()
   const { git, pr, error, retry } = useGit(data.sid, data.pane, data.hostId, {
     pid: data.pid,
@@ -511,6 +553,7 @@ export function CardBody({ data, acts, quota, close }: { data: CardData; acts: C
   })
   const [copiedWtPath, setCopiedWtPath] = useState(false)
   const [copiedId, setCopiedId] = useState<'session' | 'name' | ''>('')
+  const [fileMenu, setFileMenu] = useState<{ file: CardFile; anchor: DOMRect; trigger: HTMLElement | null } | null>(null)
   const sessionIdentity = useMemo(
     () => resolveCardSessionIdentity({ sessionId: data.sessionId, agent: data.agent, sessionName: data.sessionName }),
     [data.sessionId, data.agent, data.sessionName],
@@ -697,31 +740,51 @@ export function CardBody({ data, acts, quota, close }: { data: CardData; acts: C
                   </span>
                   {acts.onGitChanges && <ChevronRight size={16} className="scard-chev" aria-hidden="true" />}
                 </span>
-                <span className="scard-hint">{t('card.vsBaseHint')}</span>
+                {!docked && <span className="scard-hint">{t('card.vsBaseHint')}</span>}
               </>
             )
             // (Its counts open the Changes view, against the base.)
             return acts.onGitChanges ? (
-              <button type="button" className="scard-kv is-act" onClick={act(() => acts.onGitChanges!('base', git.base))} title={t('card.seeChanges')}>
+              <button
+                type="button"
+                className="scard-kv is-act"
+                onClick={act(() => acts.onGitChanges!('base', git.base))}
+                title={docked ? `${t('card.seeChanges')} — ${t('card.vsBaseHint')}` : t('card.seeChanges')}
+              >
                 {body}
               </button>
             ) : (
-              <div className="scard-kv">{body}</div>
+              <div className="scard-kv" title={docked ? t('card.vsBaseHint') : undefined}>{body}</div>
             )
           })()}
           {data.edits && files.length > 0 && (
             <>
-              <div className="scard-kv">
+              <div className="scard-kv" title={docked ? t('card.byLogHint') : undefined}>
                 <span>{t('card.byLog')}</span>
                 <span>
                   {t('card.filesN', { n: files.length })} <Counts add={data.edits.add} del={data.edits.del} />
                 </span>
-                <span className="scard-hint">{t('card.byLogHint')}</span>
+                {!docked && <span className="scard-hint">{t('card.byLogHint')}</span>}
               </div>
               <ul className="scard-files">
                 {files.slice(0, FILES_SHOWN).map((f) => (
                   <li key={f.path}>
-                    <button type="button" className="scard-file" onClick={act(() => acts.onChanges(f.key, f.path))} title={f.path}>
+                    <button
+                      type="button"
+                      className="scard-file"
+                      onClick={act(() => acts.onChanges(f.key, f.path))}
+                      onContextMenu={(e) => {
+                        if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                        e.preventDefault()
+                        e.stopPropagation()
+                        setFileMenu({
+                          file: f,
+                          anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                          trigger: e.currentTarget,
+                        })
+                      }}
+                      title={f.path}
+                    >
                       <span className="scard-file-name">{baseName(f.path)}</span>
                       <Counts add={f.add} del={f.del} />
                     </button>
@@ -1043,6 +1106,34 @@ export function CardBody({ data, acts, quota, close }: { data: CardData; acts: C
           )}
           <p className="scard-hint">{t('card.draftHint')}</p>
         </section>
+      )}
+      {fileMenu && (
+        <MenuLayer
+          label={fileMenu.file.path}
+          heading={fileMenu.file.path}
+          anchor={fileMenu.anchor}
+          at="point"
+          sheet={false}
+          trigger={() => fileMenu.trigger}
+          items={([
+            {
+              label: t('card.seeChanges'),
+              icon: <GitCompareArrows size={16} />,
+              onSelect: act(() => acts.onChanges(fileMenu.file.key, fileMenu.file.path)),
+            },
+            {
+              label: t('convo.path.copy'),
+              icon: <Copy size={16} />,
+              separator: true,
+              onSelect: () => {
+                void copyText(fileMenu.file.path).then((ok) => {
+                  if (ok) toast(t('common.copied'))
+                })
+              },
+            },
+          ]) as MenuItem[]}
+          onClose={() => setFileMenu(null)}
+        />
       )}
     </>
   )

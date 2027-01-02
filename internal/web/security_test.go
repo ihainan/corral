@@ -25,6 +25,7 @@ import (
 
 	"github.com/ihainan/corral/internal/config"
 	"github.com/ihainan/corral/internal/sshx"
+	"github.com/ihainan/corral/internal/store"
 )
 
 // 0. Every API route declares an access level, and the public surface is exactly what we expect.
@@ -56,38 +57,50 @@ func TestRouteTableIsExplicit(t *testing.T) {
 	}
 	// Host-scoped routes added later are signed-in (and owner-checked by ownedHost).
 	signedIn := map[string]bool{
-		"GET /api/hosts/{id}/code":                        false,
-		"POST /api/hosts/{id}/code":                       false,
-		"POST /api/hosts/{id}/code/stop":                  false,
-		"GET /api/hosts/{id}/install-herdr":               false,
-		"POST /api/hosts/{id}/install-herdr":              false,
-		"GET /api/changelog":                              false,
-		"GET /api/corrald/readme":                         false,
-		"GET /api/corrald/changelog":                      false,
-		"POST /api/corrald/changelog/seen":                false,
-		"GET /api/corrald/notices":                        false,
-		"POST /api/corrald/notices/seen":                  false,
-		"GET /api/corrald/hints":                          false,
-		"GET /api/events/ws":                              false,
-		"GET /api/hosts/{id}/corrald":                     false,
-		"POST /api/hosts/{id}/corrald/hint/shown":         false,
-		"POST /api/hosts/{id}/corrald/hint/dismiss":       false,
-		"POST /api/hosts/{id}/corrald/install":            false,
-		"POST /api/hosts/{id}/corrald/cancel":             false,
-		"POST /api/hosts/{id}/corrald/pause":              false,
-		"POST /api/hosts/{id}/corrald/resume":             false,
-		"POST /api/hosts/{id}/corrald/remove":             false,
-		"POST /api/hosts/{id}/corrald/update":             false,
-		"POST /api/hosts/{id}/corrald/retry":              false,
-		"GET /api/sessions/{id}/files/html":               false,
-		"GET /api/sessions/{id}/files/svg":                false,
-		"GET /api/sessions/{id}/pane-env":                 false,
-		"POST /api/sessions/{id}/pane-env/reveal":         false,
-		"GET /api/subscriptions":                          false,
-		"POST /api/subscriptions/refresh":                 false,
-		"POST /api/subscriptions/hidden":                  false,
-		"POST /api/sessions/{id}/conversation/permission": false,
-		"GET /api/sessions/{id}/git/worktrees":            false,
+		"GET /api/hosts/{id}/code":                             false,
+		"POST /api/hosts/{id}/code":                            false,
+		"POST /api/hosts/{id}/code/stop":                       false,
+		"GET /api/hosts/{id}/install-herdr":                    false,
+		"POST /api/hosts/{id}/install-herdr":                   false,
+		"GET /api/hosts/{id}/agy-switch/preview":               false,
+		"POST /api/hosts/{id}/agy-switch/start":                false,
+		"GET /api/hosts/{id}/agy-switch/status":                false,
+		"POST /api/hosts/{id}/agy-switch/submit":               false,
+		"POST /api/hosts/{id}/agy-switch/cancel":               false,
+		"POST /api/hosts/{id}/agy-switch/batch-restart":        false,
+		"GET /api/changelog":                                   false,
+		"GET /api/corrald/readme":                              false,
+		"GET /api/corrald/changelog":                           false,
+		"POST /api/corrald/changelog/seen":                     false,
+		"GET /api/corrald/notices":                             false,
+		"POST /api/corrald/notices/seen":                       false,
+		"GET /api/corrald/hints":                               false,
+		"GET /api/events/ws":                                   false,
+		"GET /api/hosts/{id}/corrald":                          false,
+		"POST /api/hosts/{id}/corrald/hint/shown":              false,
+		"POST /api/hosts/{id}/corrald/hint/dismiss":            false,
+		"POST /api/hosts/{id}/corrald/install":                 false,
+		"POST /api/hosts/{id}/corrald/cancel":                  false,
+		"POST /api/hosts/{id}/corrald/pause":                   false,
+		"POST /api/hosts/{id}/corrald/resume":                  false,
+		"POST /api/hosts/{id}/corrald/remove":                  false,
+		"POST /api/hosts/{id}/corrald/update":                  false,
+		"POST /api/hosts/{id}/corrald/retry":                   false,
+		"GET /api/sessions/{id}/files/html":                    false,
+		"GET /api/sessions/{id}/files/svg":                     false,
+		"GET /api/sessions/{id}/pane-env":                      false,
+		"POST /api/sessions/{id}/pane-env/reveal":              false,
+		"GET /api/subscriptions":                               false,
+		"POST /api/subscriptions/refresh":                      false,
+		"POST /api/subscriptions/hidden":                       false,
+		"POST /api/sessions/{id}/conversation/permission":      false,
+		"POST /api/sessions/{id}/conversation/skip-update":     false,
+		"POST /api/sessions/{id}/conversation/agy-account-ack": false,
+		"GET /api/sessions/{id}/git/worktrees":                 false,
+		"POST /api/sessions/{id}/agents/restart":               false,
+		"GET /api/hosts/{id}/files":                            false,
+		"POST /api/hosts/{id}/files/mkdir":                     false,
+		"GET /api/hosts/{id}/git/worktrees":                    false,
 	}
 	for _, r := range h.srv.Routes() {
 		if _, ok := signedIn[r.Method+" "+r.Pattern]; ok {
@@ -148,7 +161,16 @@ func TestCrossUserAccessIsNotFound(t *testing.T) {
 		{"DELETE", hostPath + "/hostkey", nil},
 		{"GET", hostPath + "/install-herdr", nil},
 		{"POST", hostPath + "/install-herdr", nil},
+		{"GET", hostPath + "/agy-switch/preview", nil},
+		{"POST", hostPath + "/agy-switch/start", nil},
+		{"GET", hostPath + "/agy-switch/status?flow_id=0123456789abcdef0123456789abcdef", nil},
+		{"POST", hostPath + "/agy-switch/submit", map[string]any{"flow_id": "0123456789abcdef0123456789abcdef", "code": "abc"}},
+		{"POST", hostPath + "/agy-switch/cancel", map[string]any{"flow_id": "0123456789abcdef0123456789abcdef"}},
+		{"POST", hostPath + "/agy-switch/batch-restart", map[string]any{"targets": []map[string]any{{"work_session_id": sessID, "pane": "w1:p1", "agy_sid": "11111111-1111-4111-8111-111111111111"}}}},
 		{"GET", hostPath + "/corrald", nil},
+		{"GET", hostPath + "/files", nil},
+		{"POST", hostPath + "/files/mkdir", map[string]any{"dir": "/tmp", "name": "x"}},
+		{"GET", hostPath + "/git/worktrees?dir=/tmp", nil},
 		{"POST", hostPath + "/corrald/hint/shown", nil},
 		{"POST", hostPath + "/corrald/hint/dismiss", nil},
 		{"POST", hostPath + "/corrald/install", nil},
@@ -165,7 +187,10 @@ func TestCrossUserAccessIsNotFound(t *testing.T) {
 		{"GET", "/api/sessions/" + sessID + "/ws", nil},
 		{"POST", "/api/sessions/" + sessID + "/herdr/panes/%250/seen", map[string]any{"round": 1, "session": "s1"}},
 		{"POST", "/api/sessions/" + sessID + "/conversation/permission", map[string]any{"request_id": "req-1", "behavior": "allow"}},
+		{"POST", "/api/sessions/" + sessID + "/conversation/skip-update", map[string]any{"pane": "w1:p1", "pid": 1, "start": 1, "update_digest": "0123456789abcdef"}},
+		{"POST", "/api/sessions/" + sessID + "/conversation/agy-account-ack", map[string]any{"session": "11111111-1111-4111-8111-111111111111", "action": "sync_to_host"}},
 		{"GET", "/api/sessions/" + sessID + "/git/worktrees?dir=/tmp", nil},
+		{"POST", "/api/sessions/" + sessID + "/agents/restart", map[string]any{"pane": "w1:p1"}},
 		{"POST", "/api/subscriptions/hidden", map[string]any{"provider": "claude", "account_key": "alice-sub-1", "hidden": true}},
 	}
 	for _, c := range checks {
@@ -235,14 +260,37 @@ func TestTargetsOutsideAllowedNetworksAreRefused(t *testing.T) {
 	admin := h.admin()
 	srv := h.sshServer(t.TempDir())
 	for _, addr := range []string{"127.0.0.1", "localhost", "169.254.169.254", "::ffff:169.254.169.254", "0.0.0.0"} {
-		r := admin.do("POST", "/api/hosts", map[string]any{"name": addr, "address": addr, "port": srv.Addr.Port, "username": "alice", "auth": "ask"})
+		r := admin.do("POST", "/api/hosts", map[string]any{"name": addr, "address": addr, "port": srv.Addr.Port, "username": "alice", "auth": "password", "password": "alice-pass"})
 		if r.Status != 201 {
 			t.Fatalf("create host %s: %d %s", addr, r.Status, r.Body)
 		}
 		id := int64(r.json()["id"].(float64))
-		r = admin.do("POST", "/api/sessions", map[string]any{"host_id": id, "password": "alice-pass"})
+		r = admin.do("POST", "/api/sessions", map[string]any{"host_id": id})
 		if r.Status != http.StatusForbidden || r.code() != "target_forbidden" {
 			t.Errorf("connect to %s: status %d %s, want 403 target_forbidden", addr, r.Status, r.Body)
+		}
+		if addr == "127.0.0.1" {
+			adminID := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+			if err := h.store.PinHostKey(context.Background(), adminID, id, &store.HostKey{
+				KeyType:     srv.HostKey.Type(),
+				KeyData:     srv.HostKey.Marshal(),
+				Fingerprint: "SHA256:netguard-test",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				method, path string
+				body         any
+			}{
+				{"GET", fmt.Sprintf("/api/hosts/%d/files", id), nil},
+				{"POST", fmt.Sprintf("/api/hosts/%d/files/mkdir", id), map[string]any{"dir": "/tmp", "name": "x"}},
+				{"GET", fmt.Sprintf("/api/hosts/%d/git/worktrees?dir=/tmp", id), nil},
+			} {
+				hr := admin.do(tc.method, tc.path, tc.body)
+				if hr.Status != http.StatusForbidden || hr.code() != "target_forbidden" {
+					t.Errorf("host endpoint %s %s to %s: status %d %s, want 403 target_forbidden", tc.method, tc.path, addr, hr.Status, hr.Body)
+				}
+			}
 		}
 	}
 
@@ -252,11 +300,11 @@ func TestTargetsOutsideAllowedNetworksAreRefused(t *testing.T) {
 	})
 	oadmin := open.admin()
 	for _, addr := range []string{"169.254.169.254", "::ffff:169.254.169.254", "::ffff:a9fe:a9fe"} {
-		r := oadmin.do("POST", "/api/hosts", map[string]any{"name": addr, "address": addr, "username": "alice", "auth": "ask"})
+		r := oadmin.do("POST", "/api/hosts", map[string]any{"name": addr, "address": addr, "username": "alice", "auth": "password", "password": "x"})
 		if r.Status != 201 {
 			t.Fatalf("create host %s: %d %s", addr, r.Status, r.Body)
 		}
-		r = oadmin.do("POST", "/api/sessions", map[string]any{"host_id": int64(r.json()["id"].(float64)), "password": "x"})
+		r = oadmin.do("POST", "/api/sessions", map[string]any{"host_id": int64(r.json()["id"].(float64))})
 		if r.Status != http.StatusForbidden {
 			t.Errorf("allow-all install reached denied %s: %d %s", addr, r.Status, r.Body)
 		}
@@ -310,7 +358,8 @@ func TestDisablingUserEndsAllAccess(t *testing.T) {
 	srv := h.sshServer(t.TempDir())
 	r := a.do("POST", "/api/hosts", map[string]any{"name": "box", "address": "127.0.0.1", "port": srv.Addr.Port, "username": "alice", "auth": "password", "password": "alice-pass"})
 	mustStatus(t, r, 201, "create host")
-	r = a.do("POST", "/api/sessions", map[string]any{"host_id": int64(r.json()["id"].(float64))})
+	hostID := int64(r.json()["id"].(float64))
+	r = a.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
 	mustStatus(t, r, 201, "open session")
 	sessID := r.json()["id"].(string)
 
@@ -348,6 +397,9 @@ func TestDisablingUserEndsAllAccess(t *testing.T) {
 		t.Fatal("terminal socket stayed open after the user was disabled")
 	}
 	mustStatus(t, a.do("GET", "/api/me", nil), http.StatusUnauthorized, "disabled user's cookie")
+	mustStatus(t, a.do("GET", fmt.Sprintf("/api/hosts/%d/files", hostID), nil), http.StatusUnauthorized, "disabled user's host files")
+	mustStatus(t, a.do("POST", fmt.Sprintf("/api/hosts/%d/files/mkdir", hostID), map[string]any{"dir": "/tmp", "name": "x"}), http.StatusUnauthorized, "disabled user's host mkdir")
+	mustStatus(t, a.do("GET", fmt.Sprintf("/api/hosts/%d/git/worktrees?dir=/tmp", hostID), nil), http.StatusUnauthorized, "disabled user's host worktrees")
 	for _, s := range h.terms.List(aliceID) {
 		if s.State == "running" {
 			t.Fatal("disabled user still has a running session")
@@ -383,21 +435,30 @@ func TestShellQuotingRoundTrips(t *testing.T) {
 // 6b. Only reviewed call sites start remote processes.
 func TestRemoteExecCallSitesAreReviewed(t *testing.T) {
 	allowed := map[string]bool{
-		"term/manager.go: err = sess.Start(tmuxStartCommand(opt.TmuxSession, opt.TmuxSessionID, fallbackNonce, opt.TmuxSocket))":                                         true, // fixed script, validated session name/id/socket and gateway hex nonce shell-quoted
-		"term/manager.go: err = sess.Start(tmuxAutoNewStartCommand(opt.TmuxSession, fallbackNonce, opt.TmuxSocket))":                                                     true, // auto_new: fixed script starting a new tmux session with startup-failure fallback to plain login shell; validated session name/socket and gateway hex nonce shell-quoted
-		"term/manager.go: err = sess.Start(tmuxNewStartCommand(opt.TmuxSession, fallbackNonce, opt.TmuxSocket))":                                                         true, // fixed script, validated session name/socket and gateway hex nonce shell-quoted
-		"term/manager.go: err = sess.Start(herdrAutoStartCommand(opt.HerdrSession, opt.FallbackTmuxSession, fallbackNonce, opt.FallbackTmuxSocket))":                     true, // auto_new: fixed script starting a new herdr session with startup-failure fallback to tmux and plain login shell; validated session names/socket and gateway hex nonce shell-quoted
-		"term/manager.go: err = sess.Start(herdrStartCommand(opt.HerdrSession, fallbackNonce))":                                                                          true, // fixed script, validated session name and gateway hex nonce shell-quoted
-		"term/manager.go: err = sess.Start(tmuxAttachStartCommand(opt.TmuxSession, opt.TmuxSessionID, opt.TmuxSocket))":                                                  true, // fixed script, validated session name/id/socket quoted; attaches only (no new session, no shell)
-		"term/manager.go: err = sess.Start(HerdrAttachCommand(opt.HerdrSession))":                                                                                        true, // fixed script, the validated session name quoted; no shell where herdr is missing
-		"term/manager.go: err = sess.Start(TmuxAttachByIDCommand(boundID, boundPID, boundSock, tmuxSocket))":                                                             true, // Reattach: fixed script verifying immutable tmux #{session_id} (validated $N) and optional #{pid}/socket_path on the host's validated tmux socket before exec'ing tmux attach-session by ID; all args shell-quoted; attaches only (no new session, no shell)
-		"term/manager.go: err = sess.Start(HerdrAttachByIdentityCommand(muxName, herdrSock, herdrDir))":                                                                  true, // Reattach: fixed script verifying discovered herdr socket and optional session_dir are live before exec'ing herdr bound to HERDR_SOCKET_PATH; exits 11 instead of starting a new session if original instance exited; all args shell-quoted
-		"web/reconnect.go: idRes, ierr := sshx.Exec(rctx, probeClient, tmuxResolveSessionByIDCommandWithSocket(boundID, tmuxSocketOf(e.sess)), 256, sshx.ExecOptions{})": true, // Reconnect probe: fixed read-only tmux display-message confirming the bound #{session_id} (validated $N) on the host's validated tmux socket when list-sessions output lacked IDs; args shell-quoted; output capped at 256 bytes
-		"web/api_sessions.go: sess, err := s.terms.Start(ctx, res, u.ID, h.ID, h.Name, client, opts)":                                                                    true,
-		`web/api_pane_ws.go: execOK, serr := ch.SendRequest("exec", true, ssh.Marshal(&struct{ Command string }{herdrTerminalAttachCommand(socket, hp.TerminalID)}))`:    true, // fixed script, discovered herdr socket and validated terminal_id (herdrTermID) quoted; direct single-pane attach only
-		"web/restore.go: sess, err := s.terms.Start(ctx, res, t.OwnerID, t.HostID, h.Name, client, opts)":                                                                true, // attach only; the recorded name checked as an open's
-		"herdr/client.go: out, err := sshx.Output(ctx, c, DiscoverCommand, sshx.MaxOutput)":                                                                              true,
-		"herdr/keys.go: out, err := sshx.Output(ctx, c, KeysCommand, keysLimit)":                                                                                         true, // fixed text, no input
+		"term/manager.go: err = sess.Start(tmuxStartCommand(opt.TmuxSession, opt.TmuxSessionID, fallbackNonce, opt.TmuxSocket))":                                                                                                          true, // fixed script, validated session name/id/socket and gateway hex nonce shell-quoted
+		"term/manager.go: err = sess.Start(tmuxAutoNewStartCommand(opt.TmuxSession, fallbackNonce, opt.TmuxSocket))":                                                                                                                      true, // auto_new: fixed script starting a new tmux session with startup-failure fallback to plain login shell; validated session name/socket and gateway hex nonce shell-quoted
+		"term/manager.go: err = sess.Start(tmuxNewStartCommand(opt.TmuxSession, fallbackNonce, opt.TmuxSocket))":                                                                                                                          true, // fixed script, validated session name/socket and gateway hex nonce shell-quoted
+		"term/manager.go: err = sess.Start(herdrAutoStartCommand(opt.HerdrSession, opt.FallbackTmuxSession, fallbackNonce, opt.FallbackTmuxSocket))":                                                                                      true, // auto_new: fixed script starting a new herdr session with startup-failure fallback to tmux and plain login shell; validated session names/socket and gateway hex nonce shell-quoted
+		"term/manager.go: err = sess.Start(herdrStartCommand(opt.HerdrSession, fallbackNonce))":                                                                                                                                           true, // fixed script, validated session name and gateway hex nonce shell-quoted
+		"term/manager.go: err = sess.Start(tmuxAttachStartCommand(opt.TmuxSession, opt.TmuxSessionID, opt.TmuxSocket))":                                                                                                                   true, // fixed script, validated session name/id/socket quoted; attaches only (no new session, no shell)
+		"term/manager.go: err = sess.Start(HerdrAttachCommand(opt.HerdrSession))":                                                                                                                                                         true, // fixed script, the validated session name quoted; no shell where herdr is missing
+		"term/manager.go: err = sess.Start(TmuxAttachByIDCommand(boundID, boundPID, boundSock, tmuxSocket))":                                                                                                                              true, // Reattach: fixed script verifying immutable tmux #{session_id} (validated $N) and optional #{pid}/socket_path on the host's validated tmux socket before exec'ing tmux attach-session by ID; all args shell-quoted; attaches only (no new session, no shell)
+		"term/manager.go: err = sess.Start(TmuxAttachByIDCommand(opt.TmuxSessionID, opt.TmuxServerPID, opt.TmuxSocketPath, opt.TmuxSocket))":                                                                                              true, // AttachByIdentity: same fixed script verifying immutable tmux #{session_id} and optional #{pid}/socket_path on validated socket before exec'ing tmux attach-session by ID for on-demand attach of observed sessions; attaches only
+		"term/manager.go: err = sess.Start(HerdrAttachByIdentityCommand(muxName, herdrSock, herdrDir))":                                                                                                                                   true, // Reattach: fixed script verifying discovered herdr socket and optional session_dir are live before exec'ing herdr bound to HERDR_SOCKET_PATH; exits 11 instead of starting a new session if original instance exited; all args shell-quoted
+		"term/manager.go: err = sess.Start(HerdrAttachByIdentityCommand(opt.HerdrSession, opt.HerdrSocketPath, opt.HerdrSessionDir))":                                                                                                     true, // AttachByIdentity: same fixed script verifying discovered herdr socket and optional session_dir are live before exec'ing herdr bound to HERDR_SOCKET_PATH for on-demand attach of observed sessions
+		"web/host_observer.go: res, err := sshx.Exec(ctx, client, hostObserveProbeCommand(configuredTmuxSocket), tmuxWatchMaxOutput+65536, sshx.ExecOptions{Interactive: false, AwaitSlot: 0})":                                           true, // HostObserver: fixed read-only merged host probe (herdr session list --json, multi-socket tmux list-panes on default + validated host socket + active coding-agent /proc TMUX sockets, and shared /proc agent locate); validated socket quoted; non-interactive background priority
+		"web/host_observer.go: res, err := sshx.Exec(ctx, client, observedTitlesCommand(agySIDs, codexSIDs), observerTitleProbeOutMax, sshx.ExecOptions{Interactive: false, AwaitSlot: 0})":                                               true, // HostObserver cold-start title batch lookup: fixed read-only python3 -I reading agy conversation_summaries.db/conversation_metadata.json/transcript head and codex state_*.sqlite/session_index.jsonl (?mode=ro) for UUID-validated bare SIDs passed as quoted JSON; output capped at 128 KiB; non-interactive background priority
+		"web/agents_restart.go: res, xerr := sshx.Exec(cctx, sess.Client(), herdrPaneProcFallbackCommand(socket, pane), restartFallbackProcMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                         true, // In-place restart fallback for older herdr without pane.process_info: fixed read-only python3 -I /proc scan for validated socket and herdr pane ID, shell-quoted
+		"web/agents_restart.go: _, err := sshx.Exec(cctx, sess.Client(), killPaneFgGroupCommand(shellPID, fgPGID), 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                true, // In-place restart force-stop fallback: fixed POSIX sh script sending SIGTERM/SIGKILL to -fgPGID (dash-safe without --) only after validating numeric shellPID>1, fgPGID>1, fgPGID!=shellPID, and /proc/fgPGID owned by current SSH user
+		"web/agents_restart.go: ires, ierr := sshx.Exec(ctx, sess.Client(), tmuxInspectRestartPaneCommand(tmuxSock, tmuxSID, tmuxName, pane), restartTmuxInspectOutMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})": true, // In-place tmux restart pre-check: fixed read-only python3 -I script inspecting verified tmux pane_pid, interactive shell vs /bin/sh -c wrapper, and live foreground agent kind/argv/cwd/pgid; all args validated and shell-quoted
+		"web/agents_restart.go: res, err := sshx.Exec(ctx, sess.Client(), cmd, 16<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                  true, // In-place restart for tmux pane: fixed POSIX sh script (tmuxRestartPaneCommand) verifying tmux session_id + pane_id (%N) + expected pane_pid/fg_pgid on validated socket, stopping foreground agent process group (dash-safe kill without --) with post-stop verification or running respawn-pane -k with strictly validated and shell-quoted resume args
+		"web/git_landed.go: res, err := sshx.Exec(ectx, client, gitLandedBatchCommand(dirs), gitLandedOutMax, sshx.ExecOptions{Interactive: false, AwaitSlot: 0})":                                                                        true, // HostObserver local-only git landed probe: fixed read-only batched git status/rev-list/merge-base script with GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 (zero network fetch); validated normalized dirs passed as positional args "$@"; output capped at 64 KiB; non-interactive background priority
+		"web/reconnect.go: idRes, ierr := sshx.Exec(rctx, probeClient, tmuxResolveSessionByIDCommandWithSocket(boundID, tmuxSocketOf(e.sess)), 256, sshx.ExecOptions{})":                                                                  true, // Reconnect probe: fixed read-only tmux display-message confirming the bound #{session_id} (validated $N) on the host's validated tmux socket when list-sessions output lacked IDs; args shell-quoted; output capped at 256 bytes
+		"web/api_sessions.go: sess, err := s.terms.Start(ctx, res, u.ID, h.ID, h.Name, client, opts)":                                                                                                                                     true,
+		`web/api_pane_ws.go: execOK, serr := ch.SendRequest("exec", true, ssh.Marshal(&struct{ Command string }{herdrTerminalAttachCommand(socket, hp.TerminalID)}))`:                                                                     true, // fixed script, discovered herdr socket and validated terminal_id (herdrTermID) quoted; direct single-pane attach only
+		"web/restore.go: sess, err := s.terms.Start(ctx, res, t.OwnerID, t.HostID, h.Name, client, opts)":                                                                                                                                 true, // attach only; the recorded name checked as an open's
+		"herdr/client.go: out, err := sshx.Output(ctx, c, DiscoverCommand, sshx.MaxOutput)":                                                                                                                                               true,
+		"herdr/keys.go: out, err := sshx.Output(ctx, c, KeysCommand, keysLimit)":                                                                                                                                                          true, // fixed text, no input
 		"web/herdr.go: w.Run(ctx)": true, // watcher loop, runs no remote command itself
 		"web/herdr.go: out, err := sshx.Output(ctx, sess.Client(), cmdScanCommand(watched...), cmdScanMax)":                                                                                                                                                                                      true, // fixed script; its arguments the agent sessions watched, "w:"/"s:" and a UUID each (checked by cmdScanCommand), quoted: the SSH account's Claude Code processes' children whose output goes to a task file, those sessions' subagents out and background task ids
 		"web/herdr.go: out, err := sshx.Output(ctx, sess.Client(), bgTailCommand(sids, tail), len(sids)*(tail+256))":                                                                                                                                                                             true, // fixed script; its arguments a size (a constant) and Claude Code session ids, validated (convoUUID) and quoted
@@ -414,13 +475,14 @@ func TestRemoteExecCallSitesAreReviewed(t *testing.T) {
 		"web/picker.go: out, err := sshx.Output(ctx, c, tmuxListCommandForSocket(sock), 512<<10)":                                                                                                                                                                                                true, // fixed script, validated tmux socket (-L name or -S /abs/path) shell-quoted
 		"web/complete.go: res, err := sshx.Exec(ctx, sess.Client(), completeCommand(cwd), completeOutMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                                      true, // fixed script, the folder quoted as its only argument
 		"web/git_info.go: res, err := sshx.Exec(ctx, sess.Client(), gitCommand(pr, cwd, root, branch), gitOutMax, sshx.ExecOptions{Interactive: pr, AwaitSlot: await})":                                                                                                                          true, // fixed scripts (git state; gh pr view), read only; the pane's own folder, and for the PR a checked path and branch name, quoted as arguments
-		"web/git_worktrees.go: res, err := sshx.Exec(ctx, sess.Client(), gitWorktreesCommand(dir), gitWorktreesOutMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                         true, // fixed read-only git worktree list script; validated absolute or ~/ dir quoted as $1
+		"web/git_worktrees.go: res, err := sshx.Exec(ctx, client, gitWorktreesCommand(dir), gitWorktreesOutMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                                true, // fixed read-only git worktree list script shared by session- and host-scoped worktree endpoints; validated absolute or ~/ dir quoted as $1
 		"web/agent_worktree.go: res, err = sshx.Exec(ctx, client, agentWorktreeBatchCommand(batch), agentWorktreeOutMax, sshx.ExecOptions{Interactive: false, AwaitSlot: 0})":                                                                                                                    true, // fixed read-only batch git rev-parse worktree probe; validated absolute or ~/ dirs (max 32) quoted as positional args "$@"; output capped at 64 KiB; non-interactive background priority
 		"web/git_changes.go: res, err := sshx.Exec(ctx, sess.Client(), gitChangesCommand(cwd, against, file, from, nonce), gitChangesOut, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                      true, // fixed read-only git diff/ls-files script, output cut on the host; the pane's own folder, "work" or "base" (checked), a path and a renamed one's old path each checked by cleanRepoPath (relative, no "..", no control), quoted, after "--", literal pathspecs; a hex nonce of the gateway's
 		"web/host_check.go: out, err := sshx.Exec(ectx, res.Client, installKeyCommand(nonce), 64<<10, sshx.ExecOptions{Stdin: strings.NewReader(line + \"\\n\"), Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                true, // install-key: the fixed installKeyScript (no quote nor backslash in it: the same under any login shell) run by sh on a connection signed in with the password typed once (never stored or logged), after the form was validated as save validates it and the host key decided as a connection decides it; its one argument a hex nonce of the gateway's, quoted; the key line, from the user's own credential re-marshalled by ssh.MarshalAuthorizedKey with its comment cut to [A-Za-z0-9@._:+=-], only on stdin; it makes ~/.ssh (700) and authorized_keys (600) where missing, appends only a key not there, refuses links and what is not a file; output cut at 64 KiB, read only for its nonce's line; rate-limited per user and audited (host.install_key) without the password
 		"web/side_question.go: lr, err := sshx.Exec(lctx, sess.Client(), cmd, convoLocateMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                                                  true, // the locating script (convoLocatePidsCommand fast path or convoLocateCommand fallback), fixed, mode/session/pane/pids validated and quoted
 		"web/side_question.go: res, err := sshx.Exec(ctx, sess.Client(), sideQuestionCommand(b.PID, b.Start, b.Session, b.Model, nonce), sideAnswerCap+256, sshx.ExecOptions{Stdin: strings.NewReader(q), Interactive: true, AwaitSlot: 2 * time.Second})":                                       true, // fixed script running claude -p --resume --fork-session --no-session-persistence with no tools, no MCP servers and no hooks, under timeout, output cut on the host; only after the pane's process was checked to be that Claude Code at that session; pid and start numbers (re-checked against /proc on the host), the session a UUID, the model sideModel's, the nonce hex, each quoted; the question (sideQuestionText: capped, no control characters but \n \t) only on stdin, never in a command line; the process's start time and its session file's sessionId re-checked on the host before and after cwd and the environment of sideEnvNames are read from /proc (each variable read as one record, its own line breaks made \\001: none can pass for another; one with a line break or \\001 is not taken); run under setsid in a process group of its own, the whole group killed at its time (90s) and after it ends, the watch a group of its own killed too; marked CORRAL_SIDE_COPY=1 so the locating scan skips it; one at a time per session, held where it was not seen to end until its host timeout has surely ended it
 		"web/agents_new.go: execRes, err := sshx.Exec(ctx, sess.Client(), cmd, 64<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                                                         true, // startAgent: herdr's own agent start; the socket, name, kind, pane and session id each quoted (QuoteShell), the name made of letters, digits and dashes, the kind of agentKinds, the pane of herdrPaneID's form, the id a UUID; --settings merges fixed askhook.Inline JSON and/or shell-quoted host corrald hook permission-request binary+socket paths when corrald advertises permission_hook, quoted
+		"web/agents_new.go: res, err := sshx.Exec(pctx, sess.Client(), herdrSpawnPathCommand, 32<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                                          true, // resolveHerdrSpawnPath: fixed zero-argument read-only command evaluating agentExtraPathSh to resolve supplemental PATH for herdr agent launches; no user input
 		"web/agents_new.go: res, err := sshx.Exec(pctx, sess.Client(), devinPaneProcCmd(mode, pane, socket, tgt), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                         true, // devinSendInitialPrompt: fixed read-only /proc scan locating the newly started foreground interactive Devin in its pane; validated mode/pane/socket/tmux target quoted
 		"web/agents_new.go: res, err := sshx.Exec(pctx, sess.Client(), devinColorScreenCommandWithTmux(mode, pane, socket, tgt), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                      true, // devinSendInitialPrompt: fixed read-only screen capture checking Devin reached an idle input box before gated paste; validated mode/pane/socket/tmux target quoted
 		"web/agents_new_check.go: res, err := sshx.Exec(cctx, sess.Client(), cmd, 512, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                                                         true, // checkTmuxSessionLive: fixed read-only tmuxResolveSessionByIDCommandWithSocket or tmuxResolveSessionIDCommandWithSocket verifying a launched tmux session still exists; session ID/name and socket validated and shell-quoted
@@ -526,12 +588,18 @@ func TestRemoteExecCallSitesAreReviewed(t *testing.T) {
 		"web/convo_agy_model.go: _, werr := sshx.Exec(ctx2, sess.Client(), agySettingsWriteCommand(now, fixed), 4096, sshx.ExecOptions{Stdin: bytes.NewReader(fixed), Interactive: true, AwaitSlot: 2 * time.Second})":                                                                           true, // fixed CAS restore of ~/.gemini/antigravity-cli/settings.json top-level model key; arguments are hex sha256 digests and byte length
 		"web/convo_agy_model.go: _, err = sshx.Exec(ctx, sess.Client(), cmd, sendOut, sshx.ExecOptions{Stdin: strings.NewReader(slashCmd), Interactive: true, AwaitSlot: pressSlotWait(\"model\")})":                                                                                             true, // convoGatedCommand with afree:<digest> gate sending validated /model <id> or /effort <level> on stdin
 		"web/convo_agy_model.go: scrRes, serr := sshx.Exec(pctx, sess.Client(), agyScreenForSession(sess, pane, socket), 512<<10, sshx.ExecOptions{Interactive: true})":                                                                                                                          true, // fixed script polling live agy status bar after /model or /effort verifying tmux #{pid}+#{session_id}+#{pane_id} atomically before/after capture-pane
-		"web/convo_quota.go: res, err := sshx.Exec(ctx, sess.Client(), agyQuotaCommand(), quotaReadMax, sshx.ExecOptions{})":                                                                                                                                                                     true, // fixed read-only command running unmodified agy -p /usage and /credits --output-format json in parallel on demand, gated by 15-min gateway memory and ~/.cache/corral/agy-usage-asked host marker; nothing of the request in it
-		"web/convo_quota.go: _, _ = sshx.Exec(cctx, sess.Client(), agyQuotaClearMarkerCommand(), 256, sshx.ExecOptions{})":                                                                                                                                                                       true, // fixed cleanup removing only Corral's own ~/.cache/corral/agy-usage-asked marker after a timed-out or unparseable fetch; nothing of the request in it
+		"web/convo_quota.go: res, err := sshx.Exec(ctx, client, agyQuotaCommand(), quotaReadMax, sshx.ExecOptions{})":                                                                                                                                                                            true, // fixed read-only command running unmodified agy login --status (when oauth token file exists), agy usage / -p /usage and -p /credits --output-format json in parallel on demand, gated by 15-min per-account gateway memory and ~/.cache/corral/agy-usage-asked* host markers (max 3 distinct accounts/host/15m); never reads token contents; nothing of the request in it
+		"web/convo_quota.go: _, _ = sshx.Exec(cctx, client, agyQuotaClearMarkerForHashCommand(h), 256, sshx.ExecOptions{})":                                                                                                                                                                      true, // fixed cleanup removing only Corral's own ~/.cache/corral/agy-usage-asked.<hexHash> marker (strictly validated 16-hex SHA-256 prefix) after a timed-out or unparseable fetch; refuses symlinks and non-owned dirs
+		"web/convo_quota.go: _, _ = sshx.Exec(cctx, client, agyQuotaClearMarkerCommand(), 256, sshx.ExecOptions{})":                                                                                                                                                                              true, // fixed cleanup removing only Corral's own ~/.cache/corral/agy-usage-asked marker after a timed-out or unparseable fetch; nothing of the request in it
+		"web/convo_agy_account.go: res, err := sshx.Exec(pctx, client, agyHostAuthProbeCommand(sid, hintPID), agyAuthProbeOutMax, sshx.ExecOptions{})":                                                                                                                                           true, // fixed read-only python3 -I (with POSIX sh fallback) metadata probe: calls ONLY os.lstat (size+mtime, never opens or reads contents) on ~/.gemini/antigravity-cli/antigravity-oauth-token* and inspects current user's /proc for agy session/shared-server PID + start_ticks; validated UUID sid and numeric hintPID shell-quoted; output capped at 4 KiB
+		"web/convo_agy_account.go: lres, lerr := sshx.Exec(lctx, client, agyLoginStatusCommand(), agyLoginStatusOutMax, sshx.ExecOptions{})":                                                                                                                                                     true, // fixed read-only command running Antigravity CLI's public `AGY_CLI_DISABLE_AUTO_UPDATE=true agy login --status` when token_sig changes (debounced 15s) or on explicit agy-account-ack; never reads credential files directly; output capped at 4 KiB
+		"web/convo_agy_account.go: _, err := sshx.Exec(rctx, client, agyServerRestartCommand(), 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                                          true, // fixed allowlisted command `AGY_CLI_DISABLE_AUTO_UPDATE=true agy server restart --force` invoked ONLY when the user explicitly confirms restart_shared_server=true on POST /api/sessions/{id}/agents/restart; zero user input
+		"web/agy_account_switch.go: _, err := sshx.Exec(runCtx, client, agySwitchDriverCommand(), agySwitchDriverOutMax, sshx.ExecOptions{":                                                                                                                                                      true, // fixed zero-user-arg python3 -I driver running ONLY `AGY_CLI_DISABLE_AUTO_UPDATE=true agy logout` and `agy login --no-browser` inside pty.openpty()+os.setsid() with sys.stdin EOF process-group cleanup watchdog; OAuth code passed exclusively on stdin JSON pipe (never argv/logs), auth_url strictly validated to https://*.google.com, never touches antigravity-oauth-token* files
 		"web/convo_quota.go: res, err := sshx.Exec(ctx, sess.Client(), claudeAuthStatusCommand(), claudeAuthStatusMax, sshx.ExecOptions{})":                                                                                                                                                      true, // fixed read-only command running Claude Code's public `claude auth status`; prints non-secret subscription status JSON, nothing of the request in it
 		"web/convo_quota.go: res, err := sshx.Exec(ctx, sess.Client(), claudeLogoutCheckCommand(), claudeAuthStatusMax, sshx.ExecOptions{})":                                                                                                                                                     true, // fixed read-only command running Claude Code's public `claude auth status` only when ~/.claude.json or ~/.claude exists; prints non-secret subscription status JSON to prune explicitly logged-out hosts, nothing of the request in it
 		"web/convo_agy_input.go: res, serr := sshx.Exec(ctx, sess.Client(), agyColorScreenForSession(sess, pane, socket), opts.MaxBytes, sshx.ExecOptions{":                                                                                                                                      true, // unified readAgyColorScreenWithColsOpts fallback: fixed read-only agyColorScreenForSession verifying tmux #{pid}+#{session_id}+#{pane_id} atomically before/after capture-pane (or herdr recent/visible ANSI); mode, validated pane id and discovery socket quoted; nothing typed
-		"web/convo_agy_actions.go: lr, lerr := sshx.Exec(ctx, sess.Client(), locCmd, convoLocateMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                                           true, // fixed read-only convoLocateCommand / convoLocateTmuxWithIdentity probe for agy-dismiss-survey and agy-trust foreground verification; validated tmux name, id, socket and pane quoted; output capped at convoLocateMax
+		"web/convo_agy_actions.go: lr, lerr := sshx.Exec(ctx, sess.Client(), locCmd, convoLocateMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                                           true, // fixed read-only convoLocateCommand / convoLocateTmuxWithIdentity probe for agy-dismiss-survey, agy-trust, and skip-update foreground verification; validated tmux name, id, socket and pane quoted; output capped at convoLocateMax
+		"web/convo_agy_actions.go: _, err := sshx.Exec(ctx, sess.Client(), tmuxStartupKeyCommand(sess, pane, tmuxKey), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                    true, // fixed tmux send-keys script for verified startup workspace-trust and update-skip dialogs (claude/codex only); checks bound tmux #{pid}+#{session_id}+#{pane_id} atomically before sending allowlisted Escape/Up/Down/Enter after foreground (pid, start), digest, and cursor verification
 		"web/convo_agy_input.go: res, err = sshx.Exec(rctx, sess.Client(), agyColorScreenForSession(sess, b.Pane, \"\"), 256<<10, sshx.ExecOptions{})":                                                                                                                                           true, // fixed read-only tmux capture-pane -e for agy waiting/mode detection verifying #{pid}+#{session_id}+#{pane_id} atomically before/after capture-pane; nothing typed
 		"web/convo_devin_input.go: res, err = sshx.Exec(rctx, sess.Client(), devinScreenForSession(sess, b.Pane, \"\"), 256<<10, sshx.ExecOptions{})":                                                                                                                                            true, // fixed read-only tmux capture-pane for Devin waiting detection verifying #{pid}+#{session_id}+#{pane_id} atomically before/after capture-pane; nothing typed
 		"web/convo_opencode_input.go: res, err := sshx.Exec(rctx, sess.Client(), convoScreenForSession(sess, b.Pane, \"\"), 256<<10, sshx.ExecOptions{})":                                                                                                                                        true, // the same fixed read-only screen capture as the conversation's (convoScreenCommandWithTmux: the bound tmux #{session_id}/socket checked, then capture-pane of a validated pane id, quoted), for OpenCode 2's waiting detection on plain tmux; output capped at 256 KiB; nothing typed
@@ -540,6 +608,8 @@ func TestRemoteExecCallSitesAreReviewed(t *testing.T) {
 		"web/convo_devin_model.go: res, err := sshx.Exec(cctx, sess.Client(), devinModelsCacheCommand(), devinModelCacheOutMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                true, // fixed read-only python3 -I script from cd / reading only $HOME/.cache/devin/cli/model_configs_v7.*.bin via dir_fd O_DIRECTORY|O_NOFOLLOW + uid/nlink/size checks; emits only non-secret model group metadata
 		"web/convo_devin_model.go: res, err := sshx.Exec(rctx, sess.Client(), convoColorScreenForSession(sess, pane, socket), 512<<10, sshx.ExecOptions{Release: running.Done, Interactive: true, AwaitSlot: 2 * time.Second})":                                                                  true, // fixed read-only screen capture with ANSI verifying tmux #{pid}+#{session_id}+#{pane_id} atomically before/after capture-pane for Devin /model picker; nothing typed
 		"web/convo_agy_db.go: out, err := sshx.Output(qctx, sess.Client(), agyDBErrorsCommand(dbPath, minIdx), agyDBErrorsMax)":                                                                                                                                                                  true, // fixed read-only python3 sqlite3 (?mode=ro) query reading step_type=17 ERROR_MESSAGE rows from agy's conversations/<sid>.db; path derived from st.log + validated UUID, minIdx integer
+		"web/convo_agy_db.go: res, err := sshx.Exec(qctx, sess.Client(), agyDBTurnStepsCommand(dbPath, plannerStepIdx), agyDBTurnStepsMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                     true, // fixed read-only python3 -I sqlite3 (?mode=ro) query reading step_type IN (15, 132) rows from agy's conversations/<sid>.db for multi-call approval disambiguation; path derived from st.log + validated UUID, plannerStepIdx integer
+		"web/convo_agy_db.go: out, err := sshx.Output(qctx, sess.Client(), agyWaitingSubagentsCommand(dbPath, parentSID), agyWaitSubMax)":                                                                                                                                                        true, // fixed read-only python3 -I sqlite3 (?mode=ro) query reading non-killed descendant waiting subagents from agy's conversation_summaries.db; path derived from st.log + validated UUID, parentSID UUID quoted
 		"web/approval_readonly.go: res, err := sshx.Exec(tctx, sess.Client(), agyReadonlyTailCommand(logPath, agyReadonlyTailBytes), agyReadonlyTailBytes+64, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                  true, // fixed read-only non-symlink tail -c of the Antigravity transcript_full.jsonl located by the gateway (not from request) for A+ read-only approval summary; path quoted as argument
 		"web/approval_readonly.go: res, err := sshx.Exec(qctx, sess.Client(), dvPendingToolCommand(dbPath, resolvedSID), dvPendingReadMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                     true, // fixed read-only python3 -I sqlite3 (?mode=ro) query reading ONLY the latest pending tool_calls of validated devinSessionID from discovered sessions.db for A+ read-only approval summary; all args quoted
 		"web/devinhook.go: res, err := sshx.Exec(ctx, c, devinHookRead, 4<<20, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                                                                 true, // fixed read-only inspection of $HOME/.config/devin/config.json (symlink/nlink/base64/sha256 availability) and `devin --version` with timeout 5; zero user-supplied shell text
@@ -575,7 +645,8 @@ func TestRemoteExecCallSitesAreReviewed(t *testing.T) {
 		"web/convo_fresh_model.go: res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenForSession(sess, b.Pane, \"\"), 256<<10, sshx.ExecOptions{})":                                                                                                                                       true, // fixed read-only tmux capture-pane -e verifying #{pid}+#{session_id}+#{pane_id} for fresh Codex status bar model detection; nothing typed
 		"web/convo_fresh_model.go: res, err := sshx.Exec(ctx, sess.Client(), convoScreenForSession(sess, b.Pane, \"\"), 256<<10, sshx.ExecOptions{})":                                                                                                                                            true, // fixed read-only tmux capture-pane verifying #{pid}+#{session_id}+#{pane_id} for fresh Claude Code screen model detection; nothing typed
 		"web/convo_fresh_model.go: res, err := sshx.Exec(ctx, sess.Client(), cmd, 256, sshx.ExecOptions{})":                                                                                                                                                                                      true, // freshProcModelCommand: fixed read-only python3 -I script reading ONLY /proc/<pid>/stat (start-time check) and /proc/<pid>/cmdline (--model/-m/Codex -c model=..., skipping known option values, optional --resume/-r, stopping at --); never reads /proc/<pid>/environ or any config file; outputs only ASCII known-family model (<=64 chars); validated agent and numeric pid/start shell-quoted; stdout capped at 256 bytes
-		"web/convo_opencode_model.go: mRes, err := sshx.Exec(mctx, sess.Client(), ocAPICommand(\"GET\", \"/api/model\", \"\"), 2<<20, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                          true, // fixed read-only opencode api GET /api/model listing configured models, reused by conversation model picker and new-agent dialog
+		"web/convo_opencode_model.go: mRes, err := sshx.Exec(apiCtx, sess.Client(), ocAPICommand(\"GET\", \"/api/model\", \"\"), 2<<20, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                        true, // fixed read-only opencode api GET /api/model listing configured models, reused by conversation model picker and new-agent dialog
+		"web/convo_opencode_model.go: cliRes, cliErr := sshx.Exec(mctx, sess.Client(), ocModelsCLICommand(), 1<<20, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                                            true, // fixed read-only opencode models CLI fallback when opencode api GET /api/model returns empty or times out on cold v2.5+ daemon start; zero user input
 		"web/convo_opencode_model.go: pRes, perr := sshx.Exec(mctx, sess.Client(), ocAPICommand(\"GET\", \"/api/provider\", \"\"), 256<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                    true, // fixed read-only opencode api GET /api/provider listing configured providers, reused by conversation model picker and new-agent dialog
 		"web/convo_opencode_model.go: sRes, err := sshx.Exec(sctx, sess.Client(), ocAPICommand(\"GET\", \"/api/session/\"+sid, \"\"), 256<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})":                                                                                 true, // fixed read-only opencode api GET /api/session/<validated ocSessionID>
 		"web/convo_opencode_model.go: if _, err := sshx.Exec(rctx, sess.Client(), ocAPICommand(\"POST\", \"/api/session/\"+sid+\"/agent\", string(body)), 64<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second}); err != nil {":                                                true, // fixed opencode api POST /api/session/<validated ocSessionID>/agent with validated mode (build|plan) JSON body
@@ -609,6 +680,17 @@ func TestRemoteExecCallSitesAreReviewed(t *testing.T) {
 		`web/host_caps.go: ch, reqs, err := c.OpenChannel("session", nil)`:                                                           true, // probeSFTPSubsystem: read-only session channel opened under SessionSFTP slot and 2s timeout
 		`web/host_caps.go: ok, serr := ch.SendRequest("subsystem", true, ssh.Marshal(&struct{ Name string }{"sftp"}))`:               true, // probeSFTPSubsystem: read-only SFTP subsystem availability check; transfers no files and closes immediately
 		`web/host_caps.go: ch, reqs, err := c.OpenChannel("direct-streamlocal@openssh.com", ssh.Marshal(&struct {`:                   true, // probeStreamLocalForwarding: read-only probe against fixed non-existent path "/corral-streamlocal-probe-nonexistent" under 2s timeout to detect AllowStreamLocalForwarding policy
+		// Antigravity ACP host worker & gateway conversion/launch call sites (all fixed POSIX scripts with sshx.QuoteShell positional args or allowlisted os.StartProcess):
+		`corrald/daemon/acp_worker.go: return os.StartProcess(exe, argv, &attrCopy)`:                                                                                                                           true, // detached agy-acp-worker self-exec / direct agy acp spawn (allowlisted in daemon/static_test.go)
+		`web/agents_convert_agy.go: if res, err := sshx.Exec(ctx, sess.Client(), cmd, 8<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second}); err == nil {`:                                   true, // read-only /proc/<pid>/cwd and /proc/<pid>/cmdline inspection for integer info.PID
+		`web/agents_convert_agy.go: _, _ = sshx.Exec(ctx, sess.Client(), killPaneFgGroupCommand(info.HerdrShellPID, info.HerdrFgPGID), 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})`: true, // fixed killPaneFgGroupCommand helper from agents_restart.go during intentional Terminal->ACP conversion stop
+		`web/agents_convert_agy.go: _, _ = sshx.Exec(ctx, sess.Client(), killCmd, 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})`:                                                      true, // fixed tmux C-c / TERM stop script with validated tsock, pane, and integer pid positional args
+		`web/agents_convert_agy.go: res, err := sshx.Exec(ctx, client, cmd, 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 1 * time.Second})`:                                                             true, // read-only flock -n -x probe on validated UUID presence/<sid>.lock
+		`web/agents_convert_agy.go: if err := sess.Start(cmd); err != nil {`:                                                                                                                                   true, // fixed flock -n 9 script on validated UUID <stateDir>/acp/locks/<sid>.convert.lock
+		`web/agents_convert_agy.go: _, err := sshx.Exec(ctx, sess.Client(), cmd, 4<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})`:                                                      true, // rollbackTerminalAgyStart reusing reviewed tmuxRestartPaneCommand from agents_restart.go
+		`web/agents_convert_agy.go: res, err := sshx.Exec(ctx, targetSess.Client(), "sh -c "+sshx.QuoteShell(script)+" corral-convert-tmux "+sshx.QuoteShell(sock)+" "+sshx.QuoteShell(target)+" "+sshx.QuoteShell(dir)+" "+sshx.QuoteShell("sh -c "+sshx.QuoteShell(agentCmd)), 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})`: true, // fixed tmux new-window script with validated tsock, target, dir, and shell-quoted agy --conversation args
+		`web/agy_acp_web.go: if homeRes, herr := sshx.Exec(ctx, client, ` + "`" + `sh -c 'printf "%s\n" "$HOME"'` + "`" + `, 1024, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second}); herr == nil {`:                                                                                                                                      true, // fixed read-only $HOME lookup when corrald target HomeDir is empty
+		`web/agy_acp_web.go: res, xerr := sshx.Exec(lctx, client, cmd, 16<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 3 * time.Second})`:                                                                                                                                                                                                         true, // fixed buildSpawnAgyACPWorkerCmd script launching corrald agy-acp-worker --detach with shell-quoted validated args
 	}
 	re := regexp.MustCompile(`\.(Start|Run|Output|CombinedOutput|Exec|StartProcess|OpenChannel)\(|SendRequest\("(exec|subsystem)"`)
 	root, _ := filepath.Abs("..")
@@ -689,6 +771,12 @@ func TestApprovalMenuEnterUsesSingleVerifier(t *testing.T) {
 		`corrald/agent/pane_send.go: return r.herdrSendKeys(r.ctx, []string{herdrKey})`:                     true,
 		// convo_panel.go: live terminal panel key passthrough (not approval card)
 		`web/convo_panel.go: serr = c.SendKeys(ctx, pane, []string{key})`: true,
+		// convo_agy_actions.go: verified startup workspace-trust and startup update-skip navigation/confirm (claude/codex only; allowlisted esc/up/down/enter after foreground pid+start, 16-hex digest, and cursor row verification)
+		`web/convo_agy_actions.go: serr := c.SendKeys(ctx, pane, []string{herdrKey})`: true,
+		// agents_restart.go: graceful in-place restart stop sequence (only ever sends "esc" and "ctrl+c", never approval-menu Enter)
+		`web/agents_restart.go: return c.SendKeys(cctx, pane, keys)`: true,
+		// agents_convert_agy.go: intentional Terminal->ACP stop sequence (only ever sends "ctrl+c", never approval-menu Enter)
+		`web/agents_convert_agy.go: _ = c.SendKeys(ctx, pane, []string{"ctrl+c"})`: true,
 		// low-level transport declarations themselves
 		`corrald/agent/herdr_exec.go: func (e *HerdrExecutor) SendKeys(ctx context.Context, actionCap, sockPath, paneID string, keys []string) error {`: true,
 		`corrald/agent/tmux_exec.go: func (e *TmuxExecutor) SendKey(ctx context.Context, actionCap, paneID, key string) error {`:                        true,
@@ -722,8 +810,8 @@ func TestApprovalMenuEnterUsesSingleVerifier(t *testing.T) {
 		`web/conversation.go: HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" backspace >/dev/null 2>&1 9>&- || HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "$(printf '\177')" >/dev/null 2>&1 9>&- || exit 6`: true,
 		`web/conversation.go: HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6`:                                                                                                    true,
 		`web/conversation.go: if [ "$_is_vis" = 1 ]; then HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6; fi`:                                                                    true,
-		// asurvey:<16-hex> sends single '0' (never approval-menu Enter); atrust:<16-hex>:<trust|exit> sends Esc or Up+Enter after strict WorkspaceTrustModel digest + selected_index verification (never digits '1'/'2')
-		`corrald/agent/pane_send.go: serr = r.tmuxSendKey(r.ctx, "0")`:                                               true,
+		// asurvey:<16-hex> sends single explicit choice '0'|'1'|'2'|'3' (never approval-menu Enter); atrust:<16-hex>:<trust|exit> sends Esc or Up+Enter after strict WorkspaceTrustModel digest + selected_index verification (never digits '1'/'2')
+		`corrald/agent/pane_send.go: serr = r.tmuxSendKey(r.ctx, choice)`:                                            true,
 		`web/conversation.go: HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" "$2" >/dev/null 2>&1 9>&- || exit 6`: true,
 	}
 	// (tmuxSendKey and herdrSendKeys are corrald's own wrappers: their callers are the sites to review.)

@@ -37,7 +37,7 @@ func fix3OpenTmuxSession(t *testing.T, h *harness, me *client, sshPort int, uid 
 	if err != nil {
 		t.Fatalf("get session: %v", err)
 	}
-	sess.Persistence = store.PersistTmux
+	sess.SetPersistence(store.PersistTmux)
 	sess.SetTmuxSession("dev")
 	sess.SetTmuxIdentity(tmuxSID, srvPID, sock)
 	return hid, sessID

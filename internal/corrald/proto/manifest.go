@@ -26,6 +26,7 @@ const (
 	ReadPaneScreenTmux    = "pane-screen:tmux"
 	ReadPaneScreenHerdr   = "pane-screen:herdr"
 	ReadCodexAppServer    = "codex-app-server"
+	ReadAgyACP            = "agy-acp"
 
 	// Declared environment variable reads. Only these variables are inspected
 	// from target /proc/<pid>/environ (and /proc/self/environ where needed);
@@ -37,6 +38,9 @@ const (
 	ReadEnvHerdrSocketPath              = "env:HERDR_SOCKET_PATH"
 	ReadEnvTmux                         = "env:TMUX"
 	ReadEnvTmuxPane                     = "env:TMUX_PANE"
+	ReadEnvCorralParentPane             = "env:CORRAL_PARENT_PANE"
+	ReadEnvCorralParentTerm             = "env:CORRAL_PARENT_TERM"
+	ReadEnvCorralParentSession          = "env:CORRAL_PARENT_SESSION"
 	ReadEnvCorralSideCopy               = "env:CORRAL_SIDE_COPY"
 	ReadEnvAnthropicBaseURL             = "env:ANTHROPIC_BASE_URL"
 	ReadEnvAnthropicAuthToken           = "env:ANTHROPIC_AUTH_TOKEN"
@@ -58,6 +62,7 @@ const (
 	EgressGateway        = "gateway"
 	EgressCodexAppServer = "codex-app-server"
 	EgressOpenCodeLocal  = "opencode-local"
+	EgressAgyACP         = "agy-acp"
 )
 
 // Budget declares the upper resource envelope promised by a corrald build.
@@ -96,12 +101,16 @@ func DefaultManifest() Manifest {
 			ReadPaneScreenTmux,
 			ReadPaneScreenHerdr,
 			ReadCodexAppServer,
+			ReadAgyACP,
 			ReadEnvClaudeConfigDir,
 			ReadEnvCodexHome,
 			ReadEnvHerdrPaneID,
 			ReadEnvHerdrSocketPath,
 			ReadEnvTmux,
 			ReadEnvTmuxPane,
+			ReadEnvCorralParentPane,
+			ReadEnvCorralParentTerm,
+			ReadEnvCorralParentSession,
 			ReadEnvCorralSideCopy,
 			ReadEnvAnthropicBaseURL,
 			ReadEnvAnthropicAuthToken,
@@ -126,6 +135,7 @@ func DefaultManifest() Manifest {
 			EgressGateway,
 			EgressCodexAppServer,
 			EgressOpenCodeLocal,
+			EgressAgyACP,
 		},
 		Budget: Budget{
 			RSSMB:  50,

@@ -371,7 +371,7 @@ func TestCorraldAgentLocateTailsParityAndZeroSSHExec(t *testing.T) {
 	if err != nil {
 		t.Fatalf("session not found: %v", err)
 	}
-	sess.Persistence = "herdr"
+	sess.SetPersistence("herdr")
 	h.srv.herdrSocks.set(sessID, agents.herdrSock)
 
 	ctx := context.Background()
@@ -527,7 +527,7 @@ func TestCorraldAgentFallbackScenarios(t *testing.T) {
 	if err != nil {
 		t.Fatalf("session not found: %v", err)
 	}
-	sess.Persistence = "herdr"
+	sess.SetPersistence("herdr")
 	h.srv.herdrSocks.set(sessID, agents.herdrSock)
 
 	startCorraldInstall(t, admin, hostID)
@@ -637,7 +637,7 @@ func TestCorraldAgentBusyErrorFallsBackAndDegradesSingleCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("session not found: %v", err)
 	}
-	sess.Persistence = "herdr"
+	sess.SetPersistence("herdr")
 	h.srv.herdrSocks.set(sessID, agents.herdrSock)
 
 	// Start a mock Unix socket pretending to be corrald that returns `busy` on agent.locate.
@@ -703,8 +703,8 @@ func TestCorraldAgentBusyErrorFallsBackAndDegradesSingleCap(t *testing.T) {
 
 	// Point host's corrald state to our mock socket via OnHostConnected with ProbeOverride.
 	dist, _ := gw.LoadDist(v1Dir)
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      dist,
 		GatewayID: "gw-busy-rpc.local",
@@ -722,7 +722,7 @@ func TestCorraldAgentBusyErrorFallsBackAndDegradesSingleCap(t *testing.T) {
 				StateDir:     filepath.Join(home, ".local", "state", "corral", "corrald", "0123456789ab"),
 			}, nil
 		},
-	})
+	}))
 
 	hk, err := h.store.HostKey(context.Background(), uid, hostID)
 	if err != nil {
@@ -743,7 +743,7 @@ func TestCorraldAgentBusyErrorFallsBackAndDegradesSingleCap(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	h.srv.corrald.OnHostConnected(context.Background(), uid, hostID, "admin", hk.Fingerprint, "alice", sess.Client())
+	h.srv.CorraldManager().OnHostConnected(context.Background(), uid, hostID, "admin", hk.Fingerprint, "alice", sess.Client())
 
 	fullCmd := convoLocateCommand("herdr", "", "")
 	fullParams := proto.AgentLocateParams{Mode: "herdr"}
@@ -793,8 +793,8 @@ func TestCorraldHotUpdateNewEpochResync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:             h.store,
 		Dist:              dist1,
 		GatewayID:         "gw-epoch.local",
@@ -806,7 +806,7 @@ func TestCorraldHotUpdateNewEpochResync(t *testing.T) {
 			resyncCount++
 			mu.Unlock()
 		},
-	})
+	}))
 
 	hostID, sessID := createAndPinHost(t, admin, srv, "epoch-box")
 	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))

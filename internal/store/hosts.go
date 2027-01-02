@@ -15,6 +15,19 @@ const (
 	AuthKey      = "key"      // stored private key credential
 	AuthAsk      = "ask"      // password typed at connect time, never stored
 
+	CredKindPrivateKey = "private_key"
+	CredKindPassword   = "password"
+	CredKindNone       = "none"
+
+	AccessReady                = "ready"
+	AccessNeedsCredential      = "needs_credential"
+	AccessLegacyAsk            = "legacy_ask"
+	AccessCredentialUnreadable = "credential_unreadable"
+	AccessHostKeyUnverified    = "host_key_unverified"
+	AccessJumpUnavailable      = "jump_unavailable"
+
+	AccessReasonPasswordPolicy = "password_policy"
+
 	PersistNone  = "none"
 	PersistTmux  = "tmux"
 	PersistHerdr = "herdr"
@@ -144,9 +157,13 @@ type Host struct {
 	// is (target, user, authentication, saved password) or the key it trusts.
 	ConnVersion int64 `json:"-"`
 	// Cached host capability check result (JSON + checked_at in hosts table).
-	Capabilities      *HostCapabilities `json:"capabilities,omitempty"`
-	InstallHintsMuted bool              `json:"install_hints_muted,omitempty"`
+	Capabilities       *HostCapabilities `json:"capabilities,omitempty"`
+	InstallHintsMuted  bool              `json:"install_hints_muted,omitempty"`
+	AutoDiscoverAgents bool              `json:"auto_discover_agents"`
+	AccessReason       string            `json:"access_reason,omitempty"`
 	// Computed by the web layer (not stored in SQLite):
+	CredentialKind       string           `json:"credential_kind,omitempty"`
+	AccessState          string           `json:"access_state,omitempty"`
 	CredentialUnreadable bool             `json:"credential_unreadable,omitempty"`
 	HostKeyTrusted       bool             `json:"host_key_trusted,omitempty"`
 	CorraldRunning       bool             `json:"corrald_running,omitempty"`
@@ -154,7 +171,7 @@ type Host struct {
 	Diagnostics          *HostDiagnostics `json:"diagnostics,omitempty"`
 }
 
-const hostCols = `id, owner_id, name, address, port, username, auth, credential_id, persistence, tmux_session, tmux_socket, herdr_session, created_at, updated_at, last_connected_at, conn_version, version, jump_host_id, capabilities_json, capabilities_checked_at, install_hints_muted`
+const hostCols = `id, owner_id, name, address, port, username, auth, credential_id, persistence, tmux_session, tmux_socket, herdr_session, created_at, updated_at, last_connected_at, conn_version, version, jump_host_id, capabilities_json, capabilities_checked_at, install_hints_muted, auto_discover_agents, access_reason`
 
 func scanHost(row interface{ Scan(...any) error }) (*Host, error) {
 	h := &Host{}
@@ -162,9 +179,10 @@ func scanHost(row interface{ Scan(...any) error }) (*Host, error) {
 	var capsJSON string
 	var capsCheckedAt int64
 	var hintsMuted int
+	var autoDiscover int
 	err := row.Scan(&h.ID, &h.OwnerID, &h.Name, &h.Address, &h.Port, &h.Username, &h.Auth, &cred,
 		&h.Persistence, &h.TmuxSession, &h.TmuxSocket, &h.HerdrSession, &h.CreatedAt, &h.UpdatedAt, &h.LastConnectedAt, &h.ConnVersion, &h.Version, &jump,
-		&capsJSON, &capsCheckedAt, &hintsMuted)
+		&capsJSON, &capsCheckedAt, &hintsMuted, &autoDiscover, &h.AccessReason)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -175,6 +193,7 @@ func scanHost(row interface{ Scan(...any) error }) (*Host, error) {
 		h.JumpHostID = &jump.Int64
 	}
 	h.InstallHintsMuted = hintsMuted != 0
+	h.AutoDiscoverAgents = autoDiscover != 0
 	if capsJSON != "" {
 		var caps HostCapabilities
 		if json.Unmarshal([]byte(capsJSON), &caps) == nil {
@@ -248,10 +267,14 @@ func (s *Store) CreateHost(ctx context.Context, h *Host) (*Host, error) {
 	if h.Auth == AuthPassword {
 		policyCond = ` AND NOT EXISTS (SELECT 1 FROM security_policy WHERE id = 1 AND forbid_saved_password = 1)`
 	}
+	accessReason := h.AccessReason
+	if (h.Auth == AuthKey || h.Auth == AuthPassword) && h.CredentialID != nil {
+		accessReason = ""
+	}
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO hosts (owner_id, name, address, port, username, auth, credential_id, persistence, tmux_session, tmux_socket, herdr_session, created_at, updated_at, jump_host_id)
-		 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE `+cond+policyCond,
-		append([]any{h.OwnerID, h.Name, h.Address, h.Port, h.Username, h.Auth, h.CredentialID, h.Persistence, h.TmuxSession, h.TmuxSocket, h.HerdrSession, now, now, h.JumpHostID}, args...)...)
+		`INSERT INTO hosts (owner_id, name, address, port, username, auth, credential_id, persistence, tmux_session, tmux_socket, herdr_session, created_at, updated_at, jump_host_id, auto_discover_agents, access_reason)
+		 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE `+cond+policyCond,
+		append([]any{h.OwnerID, h.Name, h.Address, h.Port, h.Username, h.Auth, h.CredentialID, h.Persistence, h.TmuxSession, h.TmuxSocket, h.HerdrSession, now, now, h.JumpHostID, boolInt(h.AutoDiscoverAgents), accessReason}, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -292,8 +315,12 @@ func (s *Store) UpdateHost(ctx context.Context, h *Host, newConn bool) error {
 	defer tx.Rollback()
 	var prevSocket, prevCapsJSON string
 	_ = tx.QueryRowContext(ctx, `SELECT tmux_socket, capabilities_json FROM hosts WHERE owner_id = ? AND id = ?`, h.OwnerID, h.ID).Scan(&prevSocket, &prevCapsJSON)
+	accessReason := h.AccessReason
+	if (h.Auth == AuthKey || h.Auth == AuthPassword) && h.CredentialID != nil {
+		accessReason = ""
+	}
 	cond, args := jumpOK(h.OwnerID, h.ID, h.JumpHostID, h.Auth)
-	queryArgs := append([]any{h.Name, h.Address, h.Port, h.Username, h.Auth, h.CredentialID, h.Persistence, h.TmuxSession, h.TmuxSocket, h.HerdrSession, h.JumpHostID, s.unix(), bump,
+	queryArgs := append([]any{h.Name, h.Address, h.Port, h.Username, h.Auth, h.CredentialID, h.Persistence, h.TmuxSession, h.TmuxSocket, h.HerdrSession, h.JumpHostID, boolInt(h.AutoDiscoverAgents), accessReason, s.unix(), bump,
 		h.OwnerID, h.ID, h.Version}, args...)
 	credCond := ""
 	if h.Auth == AuthKey {
@@ -306,7 +333,7 @@ func (s *Store) UpdateHost(ctx context.Context, h *Host, newConn bool) error {
 	}
 	res, err := tx.ExecContext(ctx,
 		`UPDATE hosts SET name = ?, address = ?, port = ?, username = ?, auth = ?, credential_id = ?, persistence = ?, tmux_session = ?, tmux_socket = ?,
-		   herdr_session = ?, jump_host_id = ?, updated_at = ?, conn_version = conn_version + ?, version = version + 1
+		   herdr_session = ?, jump_host_id = ?, auto_discover_agents = ?, access_reason = ?, updated_at = ?, conn_version = conn_version + ?, version = version + 1
 		 WHERE owner_id = ? AND id = ? AND version = ? AND `+cond+credCond+policyCond,
 		queryArgs...)
 	if err != nil {

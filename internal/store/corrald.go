@@ -1484,7 +1484,7 @@ func (s *Store) UpdateCorraldFingerprint(ctx context.Context, hostID int64, newF
 	}
 	if keepAuth {
 		_, err := s.db.ExecContext(ctx,
-			`UPDATE corrald_hosts SET bound_fingerprint = ?, pending_remove_account = '', updated_at = ?
+			`UPDATE corrald_hosts SET state = CASE WHEN state = 'rebind' THEN 'running' ELSE state END, bound_fingerprint = ?, pending_remove_account = '', updated_at = ?
 			 WHERE host_id = ? AND state NOT IN ('off', 'removing', 'remove_pending')`,
 			newFingerprint, now, hostID)
 		return err

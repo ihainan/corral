@@ -76,9 +76,13 @@ func (s *Server) apiListSessions(w http.ResponseWriter, r *http.Request) {
 	// page tells the app icon's count with it, ordered with the alerts'.
 	// X-Corral-Instance lets TerminalTabs notice a gateway restart even when
 	// every session restored under its preserved SessionID before the poll.
+	u := currentUser(r)
+	if s.observer != nil {
+		s.observer.EnsureUserObserved(u.ID)
+	}
 	w.Header().Set("X-Corral-Now", strconv.FormatInt(time.Now().UnixMicro(), 10))
 	w.Header().Set("X-Corral-Instance", instance)
-	writeJSONCompressed(w, r, http.StatusOK, s.terms.List(currentUser(r).ID))
+	writeJSONCompressed(w, r, http.StatusOK, s.listMergedSessions(u.ID))
 }
 
 func (s *Server) apiOpenSession(w http.ResponseWriter, r *http.Request) {
@@ -135,7 +139,7 @@ type openBody struct {
 	// host_key_unknown with the fingerprint for explicit user confirmation.
 	VerifyFirstUse bool `json:"verify_first_use,omitempty"`
 	// KeepCorrald controls whether an existing corrald authorization carries
-	// over to the newly accepted host key (nil or true = keep; false = rebind).
+	// over to the newly accepted host key (nil or false = freeze/rebind; true = rebind to new key).
 	KeepCorrald *bool `json:"keep_corrald"`
 	// What to open; absent, the host is asked what it has and the answer
 	// lists it to choose from (with Pending, the connection kept for that).
@@ -264,8 +268,8 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 				}
 				if rs.State() == term.StateReconnecting {
 					s.retryReconnectNow(u.ID, h.ID)
-				} else if s.corrald != nil && rs.Client() != nil {
-					s.corrald.MaybeRetryPendingCleanup(u.ID, h.ID, u.Username, rs.Client())
+				} else if mgr := s.CorraldManager(); mgr != nil && rs.Client() != nil {
+					mgr.MaybeRetryPendingCleanup(u.ID, h.ID, u.Username, rs.Client())
 				}
 				// Marked as reused: a client that gave up on this open must
 				// not close it, as other devices may be using it.
@@ -654,7 +658,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		return
 	}
 	s.observeSSHBusy(client, h.ID)
-	sess, err := s.terms.Start(ctx, res, u.ID, h.ID, h.Name, client, opts)
+	sess, err := s.startTermSession(ctx, res, u, h, client, opts)
 	if err != nil {
 		sshx.SetBusyObserver(client, nil)
 		if errors.Is(err, term.ErrClosing) {
@@ -811,14 +815,21 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 				writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 				break
 			}
+			if errors.As(err, &hk) {
+				if h.JumpHostID != nil {
+					s.freezeCorraldOnHostKeyChanged(ctx, u.ID, *h.JumpHostID)
+				}
+				s.freezeCorraldOnHostKeyChanged(ctx, u.ID, h.ID)
+			}
 			s.audit(r, "session.connect_failed", hostTarget(h), map[string]any{"reason": "jump host: " + jumpReason(err)})
 			writeJumpError(w, err)
 		case errors.As(err, &hk):
 			s.audit(r, "hostkey.mismatch", hostTarget(h), map[string]any{"expected": hk.Expected, "got": hk.Got})
 			extra := map[string]any{"expected": hk.Expected, "got": hk.Got}
-			if s.hasActiveCorraldAuth(ctx, u.ID, h.ID) {
+			if s.hasCorraldAuthForRotation(ctx, u.ID, h.ID, hk.Expected) {
 				extra["corrald_enabled"] = true
 			}
+			s.freezeCorraldOnHostKeyChanged(ctx, u.ID, h.ID)
 			writeErrorExtra(w, http.StatusConflict, "host_key_changed", "the host key has changed", extra)
 		case errors.As(err, &hku):
 			writeErrorExtra(w, http.StatusConflict, "host_key_unknown", "verify the host key fingerprint before connecting", map[string]any{"got": hku.Got, "key_type": hku.KeyType})
@@ -857,9 +868,10 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 		case errors.As(err, &hk):
 			s.audit(r, "hostkey.mismatch", hostTarget(h), map[string]any{"expected": hk.Expected, "got": hk.Got})
 			extra := map[string]any{"expected": hk.Expected, "got": hk.Got}
-			if s.hasActiveCorraldAuth(ctx, u.ID, h.ID) {
+			if s.hasCorraldAuthForRotation(ctx, u.ID, h.ID, hk.Expected) {
 				extra["corrald_enabled"] = true
 			}
+			s.freezeCorraldOnHostKeyChanged(ctx, u.ID, h.ID)
 			writeErrorExtra(w, http.StatusConflict, "host_key_changed", "the host key has changed", extra)
 		case errors.Is(err, errHostEndpointChanged):
 			writeError(w, http.StatusConflict, "host_changed", "this host was changed elsewhere; open it again")
@@ -875,7 +887,7 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 	}
 	if accepted {
 		s.audit(r, "hostkey.accept", hostTarget(h), map[string]any{"fingerprint": dialed.SeenKey.Fingerprint})
-		keepCorrald := b.KeepCorrald == nil || *b.KeepCorrald
+		keepCorrald := b.KeepCorrald != nil && *b.KeepCorrald
 		s.applyHostKeyRotation(ctx, u.ID, h.ID, dialed.SeenKey.Fingerprint, keepCorrald)
 		if nh, err := s.store.Host(ctx, u.ID, h.ID); err == nil {
 			cfg = hostConfig(nh)
@@ -893,14 +905,25 @@ func (s *Server) dialForOpen(ctx context.Context, w http.ResponseWriter, r *http
 	return dialed.Client, cfg, true
 }
 
+// startTermSession starts a terminal session through the single reviewed
+// s.terms.Start call site (used by saved-host opens and on-demand attaches).
+func (s *Server) startTermSession(ctx context.Context, res *term.Reservation, u *store.User, h *store.Host, client *ssh.Client, opts term.StartOptions) (*term.Session, error) {
+	sess, err := s.terms.Start(ctx, res, u.ID, h.ID, h.Name, client, opts)
+	if err == nil && sess != nil && s.observer != nil && h != nil && h.ID > 0 {
+		s.observer.NotifyAttached(u.ID, h.ID)
+		s.observer.WakeHost(u.ID, h.ID)
+	}
+	return sess, err
+}
+
 // applyHostKeyRotation runs the post-rotation cleanup shared by session open,
 // host connection test, and herdr install whenever a user explicitly accepts a
 // changed host key.
 func (s *Server) applyHostKeyRotation(ctx context.Context, ownerID, hostID int64, newFingerprint string, keepCorrald bool) {
 	// Carry over corrald authorization on confirmed key rotation unless the user opted out.
 	_ = s.store.UpdateCorraldFingerprint(ctx, hostID, newFingerprint, keepCorrald)
-	if s.corrald != nil {
-		s.corrald.DetachHost(hostID)
+	if mgr := s.CorraldManager(); mgr != nil {
+		mgr.DetachHost(hostID)
 	}
 	// Another machine key: nothing connected under the old one is reused.
 	_ = s.store.BumpConnVersion(ctx, ownerID, hostID)
@@ -908,6 +931,9 @@ func (s *Server) applyHostKeyRotation(ctx context.Context, ownerID, hostID int64
 	s.forgetHostCode(ownerID, hostID)
 	s.permHooks.invalidateHostBackend(ownerID, hostID)
 	s.forgetThrough(ctx, ownerID, hostID)
+	if s.observer != nil {
+		s.observer.InvalidateHost(ownerID, hostID)
+	}
 }
 
 var (
@@ -1017,6 +1043,16 @@ func toHostKey(p *sshx.Pinned) *store.HostKey {
 func (s *Server) apiCloseSession(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	id := r.PathValue("id")
+	if strings.HasPrefix(id, "obs_") {
+		if s.observer != nil {
+			if obs, oerr := s.observer.GetSession(u.ID, id); oerr == nil && obs.CurrentPersistence() == persistACP {
+				s.closeACPSessionHTTP(w, r, u.ID, obs)
+				return
+			}
+		}
+		writeError(w, http.StatusConflict, "observed_session", "observed sessions cannot be closed; attach a terminal first")
+		return
+	}
 	if err := s.terms.Remove(u.ID, id); err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return
@@ -1167,13 +1203,17 @@ func (s *Server) refreshTmuxPrefix(ctx context.Context, sess *term.Session) (pre
 // fails or times out).
 func (s *Server) apiSessionTmuxPrefix(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	sess, err := s.terms.Get(u.ID, r.PathValue("id"))
+	sess, err := s.resolveWorkSession(u.ID, r.PathValue("id"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return
 	}
 	if sess.State() != term.StateRunning {
 		writeError(w, http.StatusConflict, "ended", "the session has ended")
+		return
+	}
+	if sess.CurrentPersistence() == persistACP {
+		writeACPNoTerminal(w)
 		return
 	}
 	if sess.CurrentPersistence() != store.PersistTmux {
@@ -1243,6 +1283,11 @@ echo ok
 // Focuses the given tmux pane (and its containing window) in the owner's
 // running tmux session after verifying the pane belongs to that session.
 func (s *Server) apiSessionTmuxFocusPane(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	if sess, err := s.resolveWorkSession(u.ID, r.PathValue("id")); err == nil && sess.CurrentPersistence() == persistACP {
+		writeACPNoTerminal(w)
+		return
+	}
 	var b struct {
 		Pane string `json:"pane"`
 	}
@@ -1250,8 +1295,7 @@ func (s *Server) apiSessionTmuxFocusPane(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "bad_request", "valid tmux pane id is required")
 		return
 	}
-	u := currentUser(r)
-	sess, err := s.terms.Get(u.ID, r.PathValue("id"))
+	sess, err := s.resolveWorkSession(u.ID, r.PathValue("id"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return
@@ -1477,6 +1521,12 @@ func (s *Server) apiEndSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
+	if strings.HasPrefix(id, "obs_") && s.observer != nil {
+		if obs, oerr := s.observer.GetSession(u.ID, id); oerr == nil && obs.CurrentPersistence() == persistACP {
+			s.closeACPSessionHTTP(w, r, u.ID, obs)
+			return
+		}
+	}
 	sess, err := s.terms.Get(u.ID, id)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
@@ -2202,8 +2252,15 @@ func tmuxScrollbackCommandWithTarget(name, boundID, sock string) string {
 // session so "Select text" can inspect output above the current viewport.
 func (s *Server) apiSessionScrollback(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	sess, err := s.terms.Get(u.ID, r.PathValue("id"))
+	id := r.PathValue("id")
+	sess, err := s.terms.Get(u.ID, id)
 	if err != nil {
+		if s.observer != nil {
+			if obs, oerr := s.observer.GetSession(u.ID, id); oerr == nil && obs.CurrentPersistence() == persistACP {
+				writeACPNoTerminal(w)
+				return
+			}
+		}
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return
 	}
@@ -2300,8 +2357,16 @@ const (
 var loginRecheck = time.Minute
 
 func (s *Server) apiSessionSocket(w http.ResponseWriter, r *http.Request) {
-	sess, err := s.terms.Get(currentUser(r).ID, r.PathValue("id"))
+	u := currentUser(r)
+	id := r.PathValue("id")
+	sess, err := s.terms.Get(u.ID, id)
 	if err != nil {
+		if s.observer != nil {
+			if obs, oerr := s.observer.GetSession(u.ID, id); oerr == nil && obs.CurrentPersistence() == persistACP {
+				writeACPNoTerminal(w)
+				return
+			}
+		}
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return
 	}
@@ -3064,7 +3129,7 @@ func openSFTPWith[T any](ctx context.Context, c *ssh.Client, interactive bool, a
 
 func (s *Server) apiUpload(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	sess, err := s.terms.Get(u.ID, r.PathValue("id"))
+	sess, err := s.resolveWorkSession(u.ID, r.PathValue("id"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return
@@ -3112,6 +3177,9 @@ func (s *Server) apiUpload(w http.ResponseWriter, r *http.Request) {
 		ext = ".bin"
 	}
 
+	if sess.CurrentPersistence() == persistACP {
+		s.ensureACPSessionClient(ctx, sess)
+	}
 	client, err := s.openTransferSFTP(t, sess)
 	if errors.Is(err, sshx.ErrBusy) {
 		writeError(w, http.StatusTooManyRequests, "ssh_channels_busy", "too many active SSH channels on this connection; close a panel or try again shortly")

@@ -663,4 +663,181 @@ const broadcast = await import(toDataUrl(broadcastLogicJs))
   assert.ok(storageSrc.includes("'corral.reviewComments.'"), 'storage.ts must register corral.reviewComments. prefix')
 }
 
+// ---------------------------------------------------------------------------
+// 8. Batch 2 / Change 04 & 05: Snapshot-isolated removeReviewCommentsByIds,
+//    store.removeIds, and strict parseReviewCommentsMessage
+// ---------------------------------------------------------------------------
+{
+  const scope = { sid: 's-snap', pane: 'w1:p1', against: 'work' }
+  const backing = makeMockStorage()
+  const store = review.createReviewCommentStore(backing)
+
+  // User writes 2 comments and clicks Send -> snapshot captures those 2 IDs.
+  let list = review.upsertReviewComment([], {
+    path: 'src/a.ts',
+    kind: 'add',
+    line: 10,
+    code: 'const a = 1',
+    text: 'Check edge case.',
+    now: 1000,
+  })
+  list = review.upsertReviewComment(list, {
+    path: 'src/b.ts',
+    kind: 'del',
+    line: 22,
+    code: 'legacy()',
+    text: 'Confirm removal.',
+    now: 1001,
+  })
+  store.save(scope, list)
+  const sentSnapshotIds = new Set(list.map((c) => c.id))
+
+  // Pure helper removeReviewCommentsByIds removes only the snapshotted IDs.
+  const cNew = review.upsertReviewComment(list, {
+    path: 'src/c.ts',
+    kind: 'add',
+    line: 5,
+    code: 'return ok',
+    text: 'Added while request was in flight!',
+    now: 1002,
+  })
+  const keptPure = review.removeReviewCommentsByIds(cNew, sentSnapshotIds)
+  assert.equal(keptPure.length, 1)
+  assert.equal(keptPure[0].path, 'src/c.ts')
+  assert.equal(keptPure[0].text, 'Added while request was in flight!')
+
+  // Store-level removeIds reads latest storage (including in-flight new comment)
+  // and deletes ONLY sentSnapshotIds, preserving the newly added comment!
+  store.save(scope, cNew)
+  const remaining = store.removeIds(scope, sentSnapshotIds)
+  assert.equal(remaining.length, 1, 'store.removeIds must preserve comments added while send was in flight')
+  assert.equal(remaining[0].path, 'src/c.ts')
+  assert.equal(store.load(scope).length, 1)
+  assert.equal(store.load(scope)[0].text, 'Added while request was in flight!')
+
+  // Removing the final comment cleans storage completely.
+  const afterFinal = store.removeIds(scope, new Set([remaining[0].id]))
+  assert.equal(afterFinal.length, 0)
+  assert.equal(backing._map.size, 0)
+
+  // P1 #2: removeMatchingReviewComments & store.removeMatching MUST preserve
+  // a same-line comment edited from A -> B while A's send request was in flight!
+  const scopeWork = { sid: 's-match', pane: 'p-1', against: 'work' }
+  const scopeBase = { sid: 's-match', pane: 'p-1', against: 'base' }
+  let matchList = []
+  matchList = review.upsertReviewComment(matchList, {
+    path: 'src/a.ts',
+    kind: 'add',
+    line: 10,
+    code: 'const a = 1',
+    text: 'Comment A (sent)',
+    now: 2001,
+  })
+  matchList = review.upsertReviewComment(matchList, {
+    path: 'src/b.ts',
+    kind: 'add',
+    line: 20,
+    code: 'const b = 2',
+    text: 'Unchanged comment (sent)',
+    now: 2002,
+  })
+  const sentSnapshotTexts = new Map(matchList.map((c) => [c.id, c.text]))
+  // While the send is in flight, user edits src/a.ts:add:10 to Comment B
+  const editedInFlight = review.upsertReviewComment(matchList, {
+    path: 'src/a.ts',
+    kind: 'add',
+    line: 10,
+    code: 'const a = 1',
+    text: 'Comment B (edited while sending)',
+    now: 2003,
+  })
+  store.save(scopeWork, editedInFlight)
+  // Also store an unrelated comment in scopeBase to verify scope isolation
+  const baseList = review.upsertReviewComment([], {
+    path: 'src/base.ts',
+    kind: 'add',
+    line: 5,
+    code: 'base()',
+    text: 'Base comment',
+    now: 2004,
+  })
+  store.save(scopeBase, baseList)
+
+  const afterMatch = store.removeMatching(scopeWork, sentSnapshotTexts)
+  assert.equal(afterMatch.length, 1, 'removeMatching must preserve same-line comment edited to B while A was in flight')
+  assert.equal(afterMatch[0].text, 'Comment B (edited while sending)')
+  assert.equal(store.load(scopeWork).length, 1)
+  assert.equal(store.load(scopeBase).length, 1, 'removing from scopeWork must never touch scopeBase')
+  store.clear(scopeWork)
+  store.clear(scopeBase)
+
+  // Strict parseReviewCommentsMessage:
+  const formatted = review.formatReviewCommentsMessage(cNew, ['src/a.ts', 'src/b.ts', 'src/c.ts'])
+  const parsed = review.parseReviewCommentsMessage(formatted)
+  assert.deepEqual(parsed, {
+    commentCount: 3,
+    files: [
+      { path: 'src/a.ts', baseName: 'a.ts', count: 1 },
+      { path: 'src/b.ts', baseName: 'b.ts', count: 1 },
+      { path: 'src/c.ts', baseName: 'c.ts', count: 1 },
+    ],
+  })
+
+  // Multiple comments on the same file aggregate count per file.
+  const multiSameFile = review.upsertReviewComment(list.slice(0, 1), {
+    path: 'src/a.ts',
+    kind: 'add',
+    line: 30,
+    code: 'return a',
+    text: 'Also handle null.\nSecond line.',
+    now: 1005,
+  })
+  const parsedMulti = review.parseReviewCommentsMessage(review.formatReviewCommentsMessage(multiSameFile))
+  assert.deepEqual(parsedMulti, {
+    commentCount: 2,
+    files: [{ path: 'src/a.ts', baseName: 'a.ts', count: 2 }],
+  })
+
+  // Must NEVER fold ordinary user prose or loosely formatted numbered lists!
+  assert.equal(review.parseReviewCommentsMessage('请帮我看看 src/a.ts:10 这里的逻辑'), null)
+  assert.equal(
+    review.parseReviewCommentsMessage('Review comments on the current changes:\n\n这里是我随手写的意见，不是格式化的批注。'),
+    null,
+    'header followed by ordinary prose must NOT be folded',
+  )
+  assert.equal(
+    review.parseReviewCommentsMessage('1. src/a.ts:10\n   > const a = 1\n   Missing header'),
+    null,
+    'numbered list without canonical header must NOT be folded',
+  )
+  assert.equal(
+    review.parseReviewCommentsMessage('Review comments on the current changes:\n\n1. src/a.ts:10\n   Missing quote prefix'),
+    null,
+    'block missing 3-space > code quote must NOT be folded',
+  )
+  assert.equal(
+    review.parseReviewCommentsMessage('Review comments on the current changes:\n\n2. src/a.ts:10\n   > x\n   Wrong index'),
+    null,
+    'non-sequential numbering must NOT be folded',
+  )
+
+  // Static wiring checks for Batch 2 Change 04 routing & P1 #1/#2/#3 fixes
+  const changesViewSrc = readSrc('../src/terminal/changesView.tsx')
+  assert.ok(changesViewSrc.includes('reviewCommentStore.removeMatching('), 'changesView.tsx must use content-matched removeMatching')
+  assert.ok(changesViewSrc.includes('reviewCommentScopeKey(scopeRef.current) !== reviewCommentScopeKey(sentScope)'), 'changesView.tsx must isolate React state across scope switches')
+  assert.ok(changesViewSrc.includes('onInsertDraft'), 'changesView.tsx must support insert-to-draft routing')
+  assert.ok(changesViewSrc.includes('sameDirPeers'), 'changesView.tsx must support same-directory peer routing')
+  assert.ok(changesViewSrc.includes('onNewReviewAgent'), 'changesView.tsx must support new review agent routing')
+
+  const agentsChatSrc = readSrc('../src/pages/AgentsChat.tsx')
+  assert.ok(
+    agentsChatSrc.includes('const pinned = await pinBroadcastTarget(peerKey, initialIdentity)'),
+    'AgentsChat.tsx must pin peer target identity via pinBroadcastTarget before sending',
+  )
+  assert.ok(
+    agentsChatSrc.includes('if (!pinned || (!broadcastIdentityHasProcess(pinned) && !pinned.session))'),
+    'AgentsChat.tsx must skip peer delivery when pinned identity lacks both process PID/start and session',
+  )
+}
+
 console.log('review-broadcast: all tests passed')

@@ -16,6 +16,7 @@ import type {
 } from './corraldLogic'
 
 export type {
+  ActiveColdStartCorraldStep,
   CorraldActionId,
   CorraldAdminPolicy,
   CorraldAutoAddedScope,

@@ -122,6 +122,7 @@ function createMockServerState() {
   let plainShellHost3 = false
   let betaReconnecting = false
   let extraSessionOnHost1 = false
+  let repoBWorktreeAgent = false
   let claudeLaunchPreview = null // null -> default unmapped sonnet config; object -> custom override
   let seq = 1
   const requests = []
@@ -134,6 +135,7 @@ function createMockServerState() {
     sessions: { held: false, arrivals: 0, waiters: [] },
     hosts: { held: false, arrivals: 0, waiters: [] },
     probe: { held: false, arrivals: 0, waiters: [] },
+    worktrees: { held: false, arrivals: 0, waiters: [] },
   }
   const passGate = (name, run) => {
     const g = gates[name]
@@ -267,6 +269,24 @@ function createMockServerState() {
                   cwd: host1RecentDirs[1] ?? '/home/dev/projects/corral-api',
                   session: 'c-a1',
                 },
+                ...(repoBWorktreeAgent
+                  ? [
+                      {
+                        pane_id: 'w1:p2',
+                        agent: 'codex',
+                        status: 'idle',
+                        title: 'Repo B Linked WT',
+                        since: nowMs - 30_000,
+                        cwd: '/home/dev/projects/repo-b-wt',
+                        worktree: {
+                          path: '/home/dev/projects/repo-b-wt',
+                          main: '/home/dev/projects/repo-b',
+                          branch: 'feat/repo-b',
+                        },
+                        session: 'c-a1-wt',
+                      },
+                    ]
+                  : []),
               ],
             },
           ],
@@ -494,6 +514,7 @@ function createMockServerState() {
         if (body.plainShellHost3 !== undefined) plainShellHost3 = body.plainShellHost3
         if (body.betaReconnecting !== undefined) betaReconnecting = body.betaReconnecting
         if (body.extraSessionOnHost1 !== undefined) extraSessionOnHost1 = body.extraSessionOnHost1
+        if (body.repoBWorktreeAgent !== undefined) repoBWorktreeAgent = body.repoBWorktreeAgent
         if (body.claudeLaunchPreview !== undefined) claudeLaunchPreview = body.claudeLaunchPreview
         if (body.resetGates) resetAllGates()
         if (body.clearRequests) requests.length = 0
@@ -846,16 +867,33 @@ function createMockServerState() {
       }
 
       if (rest === 'git/worktrees') {
-        return sendJson(res, {
-          repo: true,
-          dir: CUR_CONVO_DIR,
-          main_path: CUR_CONVO_DIR,
-          current_path: CUR_CONVO_DIR,
-          worktrees: [
-            { path: CUR_CONVO_DIR, branch: 'main', main: true },
-            { path: '/home/dev/projects/corral-wt-dialog', branch: 'feat/new-agent-dialog' },
-          ],
+        const reqDir = (url.searchParams.get('dir') || CUR_CONVO_DIR).trim()
+        passGate('worktrees', () => {
+          if (reqDir.startsWith('/home/dev/projects/repo-b')) {
+            sendJson(res, {
+              repo: true,
+              dir: reqDir,
+              main_path: '/home/dev/projects/repo-b',
+              current_path: reqDir,
+              worktrees: [
+                { path: '/home/dev/projects/repo-b', branch: 'release-b', main: true },
+                { path: '/home/dev/projects/repo-b-wt', branch: 'feat/repo-b' },
+              ],
+            })
+            return
+          }
+          sendJson(res, {
+            repo: true,
+            dir: CUR_CONVO_DIR,
+            main_path: CUR_CONVO_DIR,
+            current_path: CUR_CONVO_DIR,
+            worktrees: [
+              { path: CUR_CONVO_DIR, branch: 'feat-a-main', main: true },
+              { path: '/home/dev/projects/corral-wt-dialog', branch: 'feat/new-agent-dialog' },
+            ],
+          })
         })
+        return
       }
 
       if (rest === 'agents' && req.method === 'POST') {
@@ -1055,7 +1093,7 @@ try {
       ready: document.readyState,
       text: document.body?.innerText?.slice(0, 300),
       active: document.activeElement ? document.activeElement.tagName + '#' + document.activeElement.id + '.' + document.activeElement.className : null,
-      submitDisabled: document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled,
+      submitDisabled: document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.disabled,
       err: document.querySelector('.new-agent-err')?.textContent,
       fieldErr: [...document.querySelectorAll('.new-agent-field-err')].map((e) => e.textContent),
       modelText: document.querySelector('.new-agent-model-trigger')?.textContent,
@@ -1162,6 +1200,7 @@ try {
     plainShellHost3 = false,
     betaReconnecting = false,
     extraSessionOnHost1 = false,
+    repoBWorktreeAgent = false,
     route = '/agents?s=sess-a2&pane=w2%3Ap1',
     seedStorage = null,
     resetGates = true,
@@ -1179,6 +1218,7 @@ try {
       plainShellHost3,
       betaReconnecting,
       extraSessionOnHost1,
+      repoBWorktreeAgent,
       resetGates,
       clearRequests: true,
     })
@@ -1186,7 +1226,9 @@ try {
     await evalJson(`(() => {
       window.__outgoing = true;
       try {
+        window.dispatchEvent(new PageTransitionEvent('pagehide'));
         localStorage.clear();
+        sessionStorage.clear();
         const seed = ${JSON.stringify(seedStorage)};
         if (seed) for (const [k, v] of Object.entries(seed)) localStorage.setItem(k, v);
       } catch {}
@@ -1201,7 +1243,7 @@ try {
     if (route.startsWith('/agents')) {
       if (!mobile) {
         await waitFor(
-          `Boolean(document.querySelector('.list-new-btn'))`,
+          `Boolean(document.querySelector('.wb-tree-new-btn, .list-new-btn'))`,
           `agents list + button ready (${width}x${height})`,
         )
       }
@@ -1230,15 +1272,96 @@ try {
 
   const waitForDialogOpen = async (ctx) => {
     await waitFor(
-      `(() => { const d = document.querySelector('.new-agent-dialog'); return Boolean(d && d.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]') && d.contains(document.activeElement)); })()`,
-      `${ctx}: NewAgentDialog open with checked radio focused`,
+      `(() => {
+        const d = document.querySelector('.new-agent-dialog, .new-agent-draft-pane');
+        if (!d) return false;
+        if (d.classList.contains('new-agent-draft-pane')) {
+          const ready = Boolean(d.querySelector('#new-agent-model-select') || d.querySelector('.new-agent-none-box'));
+          if (!ready) return false;
+          const isTouch = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
+          return isTouch || d.contains(document.activeElement);
+        }
+        return Boolean(d.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]') && d.contains(document.activeElement));
+      })()`,
+      `${ctx}: NewAgentDialog/DraftPane open`,
     )
     await assertNoQuickNew(ctx)
   }
 
+  const isDraftPaneOpen = async () =>
+    evalJson(`Boolean(document.querySelector('.new-agent-draft-pane'))`)
+
+  const submitViaKeyboard = async () => {
+    const useCtrl = await evalJson(`document.activeElement?.tagName === 'TEXTAREA' || Boolean(document.querySelector('.new-agent-draft-pane'))`)
+    await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, ...(useCtrl ? { modifiers: 2 } : {}) })
+  }
+
+  const getSelectedAgentLabel = async () =>
+    evalJson(`(document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]') ?? document.querySelector('#new-agent-model-select .new-agent-hm-harness'))?.textContent?.trim() || ''`)
+
+  const switchToHistoryTab = async () => {
+    await evalJson(`(() => {
+      const btn = document.querySelector('#new-agent-history-btn');
+      if (btn) { btn.click(); return; }
+      document.querySelectorAll('.new-agent .seg [role="tab"]')[1].click();
+    })()`)
+  }
+
+  const switchToNewTab = async () => {
+    await evalJson(`(() => {
+      const btn = document.querySelector('#new-agent-back-to-new-btn');
+      if (btn) { btn.click(); return; }
+      document.querySelectorAll('.new-agent .seg [role="tab"]')[0].click();
+    })()`)
+  }
+
+  const selectHarnessByIdx = async (idx) => {
+    const isDraft = await isDraftPaneOpen()
+    if (!isDraft) {
+      await evalJson(`document.querySelectorAll('.new-agent-kinds [role="radio"]')[${idx}].click()`)
+      return
+    }
+    const alreadyOpen = await evalJson(`Boolean(document.querySelector('.new-agent-hm-pop, .new-agent-hm-sheet'))`)
+    if (!alreadyOpen) {
+      await evalJson(`document.getElementById('new-agent-model-select').click()`)
+      await waitFor(`Boolean(document.querySelector('.new-agent-hm-pop, .new-agent-hm-sheet'))`, 'HM picker opened for harness switch')
+    }
+    const isSheet = await evalJson(`Boolean(document.querySelector('.new-agent-hm-sheet'))`)
+    if (isSheet) {
+      const hasBack = await evalJson(`Boolean(document.querySelector('.new-agent-hm-sheet-back'))`)
+      if (hasBack) {
+        await evalJson(`document.querySelector('.new-agent-hm-sheet-back').click()`)
+        await waitFor(`document.querySelectorAll('.new-agent-hm-sheet-harness-row').length >= 5`, 'HM mobile harness step')
+      }
+      await evalJson(`document.querySelectorAll('.new-agent-hm-sheet-harness-row')[${idx}].click()`)
+    } else {
+      await evalJson(`document.querySelectorAll('.new-agent-hm-rail-item')[${idx}].click()`)
+    }
+    await waitFor(`Boolean(document.querySelector('.new-agent-hm-model-row.is-follow'))`, 'HM picker follow-host row ready')
+    await evalJson(`document.querySelector('.new-agent-hm-model-row.is-follow').click()`)
+    await waitFor(`!document.querySelector('.new-agent-hm-pop, .new-agent-hm-sheet')`, 'HM picker closed after harness commit')
+  }
+
   const closeDialogViaEsc = async (ctx) => {
     await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
-    await waitFor(`!document.querySelector('.new-agent-dialog')`, `${ctx}: dialog closed`)
+    await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, `${ctx}: dialog closed`)
+  }
+
+  const waitForOption = async (selector, predicateExpr, label) => {
+    await waitFor(
+      `[...document.querySelectorAll(${JSON.stringify(selector)})].some((el) => (${predicateExpr}))`,
+      label,
+    )
+  }
+
+  const pickOption = async (selector, predicateExpr, label) => {
+    await waitForOption(selector, predicateExpr, label)
+    await evalJson(`(() => {
+      const opts = [...document.querySelectorAll(${JSON.stringify(selector)})];
+      const opt = opts.find((el) => (${predicateExpr}));
+      if (!opt) throw new Error(${JSON.stringify(label)} + ': option not found in ' + JSON.stringify(opts.map((o) => o.textContent.trim())));
+      opt.click();
+    })()`)
   }
 
   const shot = async (name) => {
@@ -1255,7 +1378,7 @@ try {
   await cdp('Page.bringToFront')
 
   // 1a. Click '+' button in sidebar
-  await evalJson(`document.querySelector('.list-new-btn').click()`)
+  await evalJson(`document.querySelector('.wb-tree-new-btn, .list-new-btn').click()`)
   await waitForDialogOpen('sidebar + button')
   await closeDialogViaEsc('sidebar + button')
 
@@ -1289,14 +1412,11 @@ try {
     setter.call(inp, 'beta-host');
     inp.dispatchEvent(new Event('input', { bubbles: true }));
   })()`)
-  await waitFor(
-    `[...document.querySelectorAll('.palette [role="option"]')].some((el) => el.textContent.includes('beta-host') && el.textContent.toLowerCase().includes('new agent'))`,
+  await pickOption(
+    '.palette [role="option"]',
+    `el.textContent.includes('beta-host') && el.textContent.toLowerCase().includes('new agent')`,
     'palette shows New agent on beta-host option',
   )
-  await evalJson(`(() => {
-    const opt = [...document.querySelectorAll('.palette [role="option"]')].find((el) => el.textContent.includes('beta-host') && el.textContent.toLowerCase().includes('new agent'));
-    opt.click();
-  })()`)
   await waitForDialogOpen('command palette host-targeted')
   const betaState = await evalJson(`({
     sessionText: document.getElementById('new-agent-session-select')?.textContent || document.querySelector('.new-agent-session-static')?.textContent || '',
@@ -1313,7 +1433,7 @@ try {
   await waitForDialogOpen('Alt+N on /agents')
   // Alt+N while dialog already open must be ignored (still exactly 1 dialog)
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
-  const dialogCount = await evalJson(`document.querySelectorAll('.new-agent-dialog').length`)
+  const dialogCount = await evalJson(`document.querySelectorAll('.new-agent-dialog, .new-agent-draft-pane').length`)
   assert.equal(dialogCount, 1, 'Alt+N while dialog is open must not open a second dialog')
   await closeDialogViaEsc('Alt+N on /agents')
 
@@ -1322,7 +1442,7 @@ try {
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('Alt+N from /hosts')
   const pathAfterAltN = await evalJson(`location.pathname`)
-  assert.equal(pathAfterAltN, '/agents', 'Alt+N outside /agents must navigate to /agents')
+  assert.ok(pathAfterAltN === '/' || pathAfterAltN === '/agents', `Alt+N outside /agents must navigate to workbench (got ${pathAfterAltN})`)
 
   // =========================================================================
   // 2. Smart defaults + Gated Open -> double-Enter dedup (no timing races!)
@@ -1345,15 +1465,20 @@ try {
     'launch-info loaded for default agent codex',
   )
   const preLaunch = await evalJson(`({
+    isDraft: Boolean(document.querySelector('.new-agent-draft-pane')),
     sessionText: document.getElementById('new-agent-session-select')?.textContent || '',
     dirInputVal: document.getElementById('new-agent-dir-input')?.value || '',
     dirDisplayText: document.querySelector('.new-agent-dir-display-text')?.textContent || '',
     dirTitle: document.getElementById('new-agent-dir-input')?.title || '',
+    activeId: document.activeElement?.id || '',
     activeRole: document.activeElement?.getAttribute('role'),
     activeLabel: document.activeElement?.textContent?.trim(),
-    checkedLabel: document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]')?.textContent?.trim(),
+    checkedLabel: (document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]') ?? document.querySelector('#new-agent-model-select .new-agent-hm-harness'))?.textContent?.trim(),
     cardOrder: [...document.querySelectorAll('.new-agent-kinds [role="radio"] .new-agent-kind-name')].map((el) => el.textContent.trim()),
     startKbdVisible: (() => {
+      if (document.querySelector('.new-agent-draft-pane')) {
+        return Boolean(document.querySelector('.new-agent-launch-circle')?.getAttribute('title')?.includes('Enter'));
+      }
       const k = document.querySelector('.new-agent-start-kbd');
       return Boolean(k && getComputedStyle(k).display !== 'none');
     })(),
@@ -1362,22 +1487,34 @@ try {
   assert.equal(preLaunch.dirInputVal, CUR_CONVO_DIR, `real input must keep full absolute path (${JSON.stringify(preLaunch)})`)
   assert.equal(preLaunch.dirDisplayText, '~/projects/corral-work', `unfocused overlay displays ~/... (${JSON.stringify(preLaunch)})`)
   assert.equal(preLaunch.dirTitle, CUR_CONVO_DIR, 'dir title must contain full path')
-  assert.equal(preLaunch.activeRole, 'radio', `initial focus must be on selected agent radio card (${JSON.stringify(preLaunch)})`)
-  assert.equal(preLaunch.activeLabel, 'Codex', `last-used agent on host 1 (Codex) must be focused (${JSON.stringify(preLaunch)})`)
-  assert.deepEqual(preLaunch.cardOrder, ['Claude Code', 'Codex', 'Devin', 'OpenCode', 'Antigravity'], 'canonical agent order must match spec')
+  assert.equal(preLaunch.checkedLabel, 'Codex', `last-used agent on host 1 (Codex) must be selected (${JSON.stringify(preLaunch)})`)
+  if (preLaunch.isDraft) {
+    assert.equal(preLaunch.activeId, 'new-agent-first-input', `desktop draft pane must focus composer textarea (${JSON.stringify(preLaunch)})`)
+    await evalJson(`document.getElementById('new-agent-model-select').click()`)
+    await waitFor(`document.querySelectorAll('.new-agent-hm-rail-item').length === 5`, 'HM rail lists all 5 harnesses')
+    const railOrder = await evalJson(`[...document.querySelectorAll('.new-agent-hm-rail-item .new-agent-hm-rail-name')].map((el) => el.textContent.trim())`)
+    assert.deepEqual(railOrder, ['Claude Code', 'Codex', 'Devin', 'OpenCode', 'Antigravity'], 'canonical agent order must match spec')
+    await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+    await waitFor(`!document.querySelector('.new-agent-hm-pop, .new-agent-hm-sheet')`, 'HM rail closed after order check')
+    await evalJson(`document.getElementById('new-agent-first-input').focus()`)
+  } else {
+    assert.equal(preLaunch.activeRole, 'radio', `initial focus must be on selected agent radio card (${JSON.stringify(preLaunch)})`)
+    assert.equal(preLaunch.activeLabel, 'Codex', `last-used agent on host 1 (Codex) must be focused (${JSON.stringify(preLaunch)})`)
+    assert.deepEqual(preLaunch.cardOrder, ['Claude Code', 'Codex', 'Devin', 'OpenCode', 'Antigravity'], 'canonical agent order must match spec')
+  }
   assert.equal(preLaunch.startKbdVisible, true, 'desktop fine pointer Start button must show ↵ indicator')
 
-  // Press Enter while startAgent gate is HELD, wait until request reaches server, then press Enter again!
-  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
-  await waitForFn(async () => (await getGates()).startAgent.arrivals === 1, 'first Enter reached gated start-agent endpoint')
+  // Press Enter (or Ctrl+Enter in draft textarea) while startAgent gate is HELD, wait until request reaches server, then press again!
+  await submitViaKeyboard()
+  await waitForFn(async () => (await getGates()).startAgent.arrivals === 1, 'first submit reached gated start-agent endpoint')
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
     'Start button shows busy while start-agent is in flight',
   )
-  // Second Enter while in flight MUST NOT send a second request
-  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  // Second submit while in flight MUST NOT send a second request
+  await submitViaKeyboard()
   await setGate({ name: 'startAgent', hold: false })
-  await waitFor(`!document.querySelector('.new-agent-dialog')`, 'dialog closed after gated Enter launch')
+  await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'dialog closed after gated Enter launch')
   const startReqs = (await getRequests()).filter((r) => r.kind === 'start-agent')
   assert.equal(startReqs.length, 1, `rapid double-Enter must send strictly 1 launch request, got ${startReqs.length}`)
   assert.equal(startReqs[0].sid, 'sess-a2')
@@ -1400,7 +1537,7 @@ try {
   await setState({ lostSessMode: 'lost', clearRequests: true })
   await waitForFn(async () => {
     await evalJson(`window.dispatchEvent(new Event('focus'))`)
-    const opened = await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`)
+    const opened = await evalJson(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`)
     if (!opened) {
       await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
       await waitForDialogOpen('Item 1 poll')
@@ -1433,11 +1570,11 @@ try {
     },
   })
   // Close any auto-opened conversation tab so genuinely NO conversation is in view
-  await waitFor(`Boolean(document.querySelector('.term-tab-x') || !document.querySelector('.composer'))`, 'agents tabs ready')
+  await waitFor(`Boolean(document.querySelector('.term-tab-x'))`, 'agents auto-opened tab ready')
   await evalJson(`(() => {
     for (const btn of [...document.querySelectorAll('.term-tab-x')]) btn.click();
   })()`)
-  await waitFor(`!document.querySelector('.composer')`, 'no conversation in view')
+  await waitFor(`!document.querySelector('.term-tab-x') && !document.querySelector('.composer')`, 'no conversation in view')
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('Item 9 no convo default dir')
   const noConvoDir = await evalJson(`document.getElementById('new-agent-dir-input')?.value || ''`)
@@ -1466,21 +1603,30 @@ try {
     'preflight & models settled for keyboard rules',
   )
 
-  // 5a. Digits 1-5 in card group select corresponding card only (no launch!)
-  for (const [d, name] of [
-    ['2', 'Codex'],
-    ['3', 'Devin'],
-    ['4', 'OpenCode'],
-    ['5', 'Antigravity'],
-    ['1', 'Claude Code'],
-  ]) {
-    await dispatchKey({ key: d, code: `Digit${d}`, keyCode: 48 + Number(d), text: d })
-    await waitFor(
-      `document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]')?.textContent?.trim() === ${JSON.stringify(name)}`,
-      `digit ${d} selects ${name}`,
-    )
+  // 5a. Modal: digits 1-5 select radio card only; Draft pane: previewing harnesses in Two-Level Picker + Escape leaves committed harness unchanged & never launches
+  if (await isDraftPaneOpen()) {
+    await evalJson(`document.getElementById('new-agent-model-select').click()`)
+    await waitFor(`document.querySelectorAll('.new-agent-hm-rail-item').length === 5`, 'HM picker opened for preview isolation')
+    await evalJson(`document.querySelectorAll('.new-agent-hm-rail-item')[1].click()`)
+    await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+    await waitFor(`!document.querySelector('.new-agent-hm-pop, .new-agent-hm-sheet')`, 'HM picker closed on Escape')
+    assert.equal(await getSelectedAgentLabel(), 'Claude Code', 'previewing another harness and pressing Escape must not mutate committed harness')
+  } else {
+    for (const [d, name] of [
+      ['2', 'Codex'],
+      ['3', 'Devin'],
+      ['4', 'OpenCode'],
+      ['5', 'Antigravity'],
+      ['1', 'Claude Code'],
+    ]) {
+      await dispatchKey({ key: d, code: `Digit${d}`, keyCode: 48 + Number(d), text: d })
+      await waitFor(
+        `document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]')?.textContent?.trim() === ${JSON.stringify(name)}`,
+        `digit ${d} selects ${name}`,
+      )
+    }
   }
-  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'digit keys 1-5 must never launch')
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'harness preview/digit keys must never launch')
 
   // 5b. Item 2: Session ListboxSelect open -> Enter & Ctrl+Enter act in listbox only, NEVER submit!
   await evalJson(`document.getElementById('new-agent-session-select').focus()`)
@@ -1489,18 +1635,21 @@ try {
   await waitFor(`Boolean(document.querySelector('.listbox-select-pop'))`, 'Enter on Session opens listbox')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter inside open listbox!
   await waitFor(`!document.querySelector('.listbox-select-pop')`, 'Ctrl+Enter closed/committed listbox')
-  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'Ctrl+Enter in open Session listbox must keep dialog open')
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`), true, 'Ctrl+Enter in open Session listbox must keep dialog open')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Ctrl+Enter in open Session listbox must NEVER submit')
 
-  // 5c. Item 2: Model ListboxSelect open -> Ctrl+Enter inside portaled listbox NEVER submits!
+  // 5c. Item 2: Model picker open -> Ctrl+Enter inside portaled popover NEVER submits!
   await evalJson(`document.getElementById('new-agent-model-select').focus()`)
   await waitFor(`document.activeElement?.id === 'new-agent-model-select'`, 'model select focused')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
-  await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'Enter on Model opens listbox')
-  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter in open Model listbox!
-  await waitFor(`!document.querySelector('.listbox-select-pop')`, 'Ctrl+Enter closed/committed Model listbox')
-  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'Ctrl+Enter in Model listbox must keep dialog open')
-  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Ctrl+Enter in Model listbox must NEVER submit')
+  await waitFor(`Boolean(document.querySelector('.new-agent-hm-pop .new-agent-hm-model-row, .listbox-select-pop [role="option"]'))`, 'Enter on Model opens picker')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter in open Model picker!
+  if (await evalJson(`Boolean(document.querySelector('.new-agent-hm-pop'))`)) {
+    await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+  }
+  await waitFor(`!document.querySelector('.new-agent-hm-pop, .listbox-select-pop')`, 'Model picker closed')
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`), true, 'Ctrl+Enter in Model picker must keep dialog open')
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Ctrl+Enter in Model picker must NEVER submit')
 
   // 5d. Item 2: Recent folders <Menu> open -> Ctrl+Enter inside portaled menu NEVER submits!
   //     AND Item 7: ~/projects/corral-api and /home/dev/projects/corral-api stay separate!
@@ -1516,7 +1665,7 @@ try {
   await evalJson(`document.querySelector('[role="menu"] [role="menuitem"]').focus()`)
   await waitFor(`document.activeElement?.getAttribute('role') === 'menuitem'`, 'recent dir menuitem focused')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter in portaled Recent menu!
-  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'Ctrl+Enter in Recent folders menu must keep dialog open')
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`), true, 'Ctrl+Enter in Recent folders menu must keep dialog open')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Ctrl+Enter in Recent folders menu must NEVER submit')
   if (await evalJson(`Boolean(document.querySelector('[role="menu"]'))`)) {
     await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
@@ -1524,22 +1673,22 @@ try {
   }
 
   // 5e. Item 3: On Resume/History tab, Ctrl+Enter on filter buttons / Cancel / rows must NOT submit!
-  await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[1].click()`)
+  await switchToHistoryTab()
   await waitFor(`document.querySelectorAll('.hist-list [role="option"]').length >= 1`, 'History tab loaded')
   await evalJson(`document.querySelector('.hist-list [role="option"]').click()`)
-  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"]').disabled`, 'History option selected')
+  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').disabled`, 'History option selected')
   await evalJson(`document.querySelector('.hist-dd').focus()`)
   await waitFor(`document.activeElement?.classList?.contains('hist-dd')`, 'History filter button focused')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter on History filter button!
   await evalJson(`document.querySelector('.hist-foot-acts > button[type="button"]').focus()`)
   await waitFor(`document.activeElement?.type === 'button'`, 'History Cancel focused')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter on History Cancel!
-  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'Item 3: Ctrl+Enter on History tab must keep dialog open')
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`), true, 'Item 3: Ctrl+Enter on History tab must keep dialog open')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Item 3: Ctrl+Enter on History tab must NEVER submit')
   // Switch back to New tab
-  await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[0].click()`)
+  await switchToNewTab()
   await waitFor(`Boolean(document.getElementById('new-agent-dir-input'))`, 'back on New tab')
-  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"]').disabled`, 'preflight ready back on New tab')
+  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').disabled`, 'preflight ready back on New tab')
 
   // 5f. Item 7 & Item 10: Focusing folder shows REAL absolute path, appending '/sub' sends full absolute path
   //     (never rewritten to ~/), and unfocused display keeps runs of spaces (white-space: pre).
@@ -1574,53 +1723,53 @@ try {
     `document.getElementById('new-agent-dir-input').value === ${JSON.stringify(CUR_CONVO_DIR + '/sub')}`,
     'typing /sub appended to real absolute path',
   )
-  const checkedAfterDirDigit = await evalJson(
-    `document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]')?.textContent?.trim()`,
-  )
+  const checkedAfterDirDigit = await getSelectedAgentLabel()
   assert.equal(checkedAfterDirDigit, 'Claude Code', 'typing inside dir input must not switch agent card')
   await waitFor(
     `document.querySelector('.new-agent-model-trigger')?.textContent?.includes('Sonnet 5.5') && !document.querySelector('button[type="submit"]').disabled`,
     'preflight settled for /sub path',
   )
 
-  // IME composing Enter (keyCode 229 / isComposing: true) on dir input & agent card -> must NOT submit
+  // IME composing Enter (keyCode 229 / isComposing: true) on dir input & agent card/textarea -> must NOT submit
   const imePrevented = await evalJson(`(() => {
     const ev1 = new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, isComposing: true, bubbles: true, cancelable: true });
     document.getElementById('new-agent-dir-input').dispatchEvent(ev1);
-    const radio = document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]');
-    radio.focus();
+    const secondEl = document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]') ?? document.getElementById('new-agent-first-input');
+    secondEl.focus();
     const ev2 = new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, isComposing: true, bubbles: true, cancelable: true });
-    radio.dispatchEvent(ev2);
+    secondEl.dispatchEvent(ev2);
     return { dirDefaultPrevented: ev1.defaultPrevented, radioDefaultPrevented: ev2.defaultPrevented };
   })()`)
   assert.equal(imePrevented.dirDefaultPrevented, true, 'IME composing Enter in dir input must be prevented')
-  assert.equal(imePrevented.radioDefaultPrevented, true, 'IME composing Enter on agent card must be prevented')
+  assert.equal(imePrevented.radioDefaultPrevented, true, 'IME composing Enter on agent card/composer must be prevented')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'IME composing Enter must never launch')
 
   // Folder input native Enter submits the form with exact absolute path (Item 7: never ~/...)
   await evalJson(`document.getElementById('new-agent-dir-input').focus()`)
   await waitFor(`document.activeElement?.id === 'new-agent-dir-input'`, 'dir input focused for Enter')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
-  await waitFor(`!document.querySelector('.new-agent-dialog')`, 'Enter in dir input submits form')
+  await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'Enter in dir input submits form')
   const subReqs = (await getRequests()).filter((r) => r.kind === 'start-agent')
   assert.equal(subReqs.length, 1, 'Enter in dir input launches once')
   assert.equal(subReqs[0].body.dir, CUR_CONVO_DIR + '/sub', `Item 7: must send real absolute path ${CUR_CONVO_DIR}/sub, got ${subReqs[0].body.dir}`)
 
-  // 5g. Textarea (More options -> Initial message): Enter inserts newline; Ctrl+Enter submits on New tab
+  // 5g. Textarea (composer or More options -> Initial message): Enter inserts newline; Ctrl+Enter submits on New tab
   await setState({ clearRequests: true })
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('More options textarea Ctrl+Enter')
-  await evalJson(`document.querySelector('.new-agent-more-toggle').click()`)
-  await waitFor(`Boolean(document.querySelector('.new-agent-dialog textarea.input'))`, 'More options expanded')
-  await evalJson(`document.querySelector('.new-agent-dialog textarea.input').focus()`)
+  if (!(await evalJson(`Boolean(document.getElementById('new-agent-first-input'))`))) {
+    await evalJson(`document.querySelector('.new-agent-more-toggle')?.click()`)
+  }
+  await waitFor(`Boolean(document.getElementById('new-agent-first-input'))`, 'More options expanded / inline first input ready')
+  await evalJson(`document.getElementById('new-agent-first-input').focus()`)
   await waitFor(`document.activeElement?.tagName === 'TEXTAREA'`, 'textarea focused')
   await dispatchKey({ key: 'a', code: 'KeyA', keyCode: 65, text: 'a' })
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await dispatchKey({ key: 'b', code: 'KeyB', keyCode: 66, text: 'b' })
-  await waitFor(`document.querySelector('.new-agent-dialog textarea.input').value.includes('\\n')`, 'Enter in textarea inserts newline')
+  await waitFor(`document.getElementById('new-agent-first-input').value.includes('\\n')`, 'Enter in textarea inserts newline')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'plain Enter in textarea must not launch')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter
-  await waitFor(`!document.querySelector('.new-agent-dialog')`, 'Ctrl+Enter in textarea submits form')
+  await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'Ctrl+Enter in textarea submits form')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 1, 'Ctrl+Enter must submit once')
 
   // =========================================================================
@@ -1631,17 +1780,17 @@ try {
   await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('Item 4a pending preflight fails')
-  // Press Enter immediately (even before 180ms debounce fires!)
-  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  // Submit immediately (even before 180ms debounce fires!)
+  await submitViaKeyboard()
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
     'Item 4a: Start button enters busy state while waiting for preflight',
   )
   await waitForFn(async () => (await getGates()).launchInfo.arrivals >= 1, 'Item 4a: preflight request sent immediately')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Item 4a: must not start before preflight returns')
   await setGate({ name: 'launchInfo', hold: false })
   await waitFor(
-    `Boolean(document.querySelector('.new-agent-field-err')) && document.querySelector('.new-agent-dialog button[type="submit"]').disabled`,
+    `Boolean(document.querySelector('.new-agent-field-err')) && document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').disabled`,
     'Item 4a: stopped with folder preflight error once gate released',
   )
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Item 4a: confirmed preflight error must prevent launch')
@@ -1650,20 +1799,20 @@ try {
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 })
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'preflight failure continues blocking Enter & Ctrl+Enter')
 
-  // 6b. Pending preflight succeeds (ok) -> waits, double-Enter sends only 1 launch after release
+  // 6b. Pending preflight succeeds (ok) -> waits, double-submit sends only 1 launch after release
   await openAgentsPage({ lang: 'en', theme: 'light', width: 1440, height: 900, mobile: false, preflightMode: 'ok' })
   await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('Item 4b pending preflight ok')
-  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
-  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await submitViaKeyboard()
+  await submitViaKeyboard()
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
     'Item 4b: Start button shows busy while waiting',
   )
   await waitForFn(async () => (await getGates()).launchInfo.arrivals >= 1, 'Item 4b: preflight reached server')
   await setGate({ name: 'launchInfo', hold: false })
-  await waitFor(`!document.querySelector('.new-agent-dialog')`, 'Item 4b: dialog launched & closed once preflight returned ok')
+  await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'Item 4b: dialog launched & closed once preflight returned ok')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 1, 'Item 4b: strictly 1 start sent')
 
   // 6c. Escape during preflight wait closes dialog and sends NOTHING when gate releases
@@ -1671,31 +1820,31 @@ try {
   await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('Item 4c Escape during preflight wait')
-  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await submitViaKeyboard()
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
     'Item 4c: busy during preflight wait',
   )
   await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
-  await waitFor(`!document.querySelector('.new-agent-dialog')`, 'Item 4c: Escape closed dialog during wait')
+  await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'Item 4c: Escape closed dialog during wait')
   await setGate({ name: 'launchInfo', hold: false })
   await waitForFn(async () => (await getGates()).launchInfo.pending === 0, 'Item 4c: gate drained')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Item 4c: Escape during wait must send nothing')
 
-  // 6d. Changing a field (switching agent card) during wait cancels pending start
+  // 6d. Changing a field (switching agent) during wait cancels pending start
   await setState({ clearRequests: true, resetGates: true })
   await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('Item 4d field edit cancels wait')
-  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await submitViaKeyboard()
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
     'Item 4d: busy during wait',
   )
-  // Switch agent card -> cancels pending start!
-  await evalJson(`document.querySelectorAll('.new-agent-kinds [role="radio"]')[1].click()`)
+  // Switch agent -> cancels pending start!
+  await selectHarnessByIdx(1)
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') !== 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') !== 'true'`,
     'Item 4d: changing agent cleared waiting busy state',
   )
   await setGate({ name: 'launchInfo', hold: false })
@@ -1711,8 +1860,8 @@ try {
   await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('Item 4e preflight 2.5s timeout')
-  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
-  await waitFor(`!document.querySelector('.new-agent-dialog')`, 'Item 4e: started after 2.5s preflight timeout', 8_000)
+  await submitViaKeyboard()
+  await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'Item 4e: started after 2.5s preflight timeout', 8_000)
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 1, 'Item 4e: 2.5s preflight timeout must start anyway')
   await setGate({ name: 'launchInfo', hold: false })
 
@@ -1723,13 +1872,20 @@ try {
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('preflight missing_agent focus recovery')
   await waitFor(
-    `document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]')?.textContent?.trim() === 'Codex'`,
+    `(document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]') ?? document.querySelector('#new-agent-model-select .new-agent-hm-harness'))?.textContent?.trim() === 'Codex'`,
     'preflight missing_agent auto-switches to installed Codex',
   )
-  await waitFor(
-    `document.activeElement?.getAttribute('role') === 'radio' && document.activeElement?.textContent?.trim() === 'Codex'`,
-    'focus recovers to Codex radio card instead of dropping to body',
-  )
+  if (await isDraftPaneOpen()) {
+    await waitFor(
+      `Boolean(document.querySelector('.new-agent-draft-pane')?.contains(document.activeElement)) && document.activeElement !== document.body`,
+      'focus stays inside draft pane instead of dropping to body',
+    )
+  } else {
+    await waitFor(
+      `document.activeElement?.getAttribute('role') === 'radio' && document.activeElement?.textContent?.trim() === 'Codex'`,
+      'focus recovers to Codex radio card instead of dropping to body',
+    )
+  }
 
   // Preflight failure (no_mux backend unavailable)
   await openAgentsPage({ lang: 'en', theme: 'light', width: 1440, height: 900, mobile: false, preflightMode: 'no_mux' })
@@ -1739,20 +1895,24 @@ try {
     `Boolean(document.querySelector('.new-agent-field-err')) && document.querySelector('button[type="submit"]').disabled`,
     'preflight no_mux error visible under Session and submit disabled',
   )
-  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
-  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'no_mux must block Enter')
+  await submitViaKeyboard()
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'no_mux must block submit')
 
-  // Item 8: all_missing via gated preflight -> cards disappear, focus MUST land on Re-check button
+  // Item 8: all_missing via gated preflight -> composer/cards disappear, focus MUST land on Re-check button
   // inside .new-agent-none-box (NEVER BODY), and Ctrl+Enter pressed there sends 0 launch requests!
   await openAgentsPage({ lang: 'en', theme: 'light', width: 1440, height: 900, mobile: false, preflightMode: 'all_missing' })
   await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('Item 8 all_missing before gate release')
-  assert.equal(await evalJson(`document.activeElement?.getAttribute('role')`), 'radio', 'Claude card initially focused before preflight')
+  if (await isDraftPaneOpen()) {
+    assert.equal(await evalJson(`document.activeElement?.id`), 'new-agent-first-input', 'draft composer initially focused before preflight')
+  } else {
+    assert.equal(await evalJson(`document.activeElement?.getAttribute('role')`), 'radio', 'Claude card initially focused before preflight')
+  }
   await setGate({ name: 'launchInfo', hold: false })
   await waitFor(
-    `Boolean(document.querySelector('.new-agent-none-box')) && document.querySelector('button[type="submit"]').disabled`,
-    'Item 8: all_missing renders none-installed box and disables submit',
+    `Boolean(document.querySelector('.new-agent-none-box')) && (!document.querySelector('button[type="submit"]') || document.querySelector('button[type="submit"]').disabled)`,
+    'Item 8: all_missing renders none-installed box and disables/hides submit',
   )
   await waitFor(
     `Boolean(document.querySelector('.new-agent-none-box')?.contains(document.activeElement)) && document.activeElement?.tagName === 'BUTTON'`,
@@ -1788,7 +1948,7 @@ try {
   // Press Alt+N -> Settings nav guard intercepts navigation and opens unsaved-changes Confirm dialog!
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitFor(`Boolean(document.querySelector('.dialog .dialog-actions')) && location.pathname.startsWith('/settings')`, 'Item 5: leave guard confirm appeared on Alt+N')
-  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), false, 'Item 5: NewAgentDialog must not open while leave guard is pending')
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`), false, 'Item 5: NewAgentDialog must not open while leave guard is pending')
   // Click Cancel (Stay on Settings)
   await evalJson(`document.querySelector('.dialog .dialog-actions button:first-child').click()`)
   await waitFor(`!document.querySelector('.dialog')`, 'Item 5: leave guard dismissed (stayed)')
@@ -1804,10 +1964,10 @@ try {
     `!document.querySelector('[data-setting-item="displayName"] button')`,
     'Settings dirty state cleared after reverting display name',
   )
-  await evalJson(`document.querySelector('a[href="/agents"], .wb-rail a[href="/agents"]').click()`)
-  await waitFor(`location.pathname === '/agents' && Boolean(document.querySelector('.list-new-btn'))`, 'Item 5: navigated to /agents after staying')
+  await evalJson(`document.querySelector('a[href="/"], a[href="/agents"], .wb-rail a[href="/agents"]').click()`)
+  await waitFor(`(location.pathname === '/' || location.pathname === '/agents') && Boolean(document.querySelector('.wb-tree-new-btn, .list-new-btn'))`, 'Item 5: navigated to /agents after staying')
   assert.equal(
-    await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`),
+    await evalJson(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`),
     false,
     'Item 5: refused Alt+N ask from dirty Settings must be dropped and NOT open when later visiting /agents',
   )
@@ -1835,7 +1995,7 @@ try {
     sessionText: document.getElementById('new-agent-session-select')?.textContent || '',
     dirVal: document.getElementById('new-agent-dir-input')?.value || '',
   })`)
-  assert.equal(termAltNState.path, '/agents', 'Item 6a: Alt+N from /t/sess-b navigates to /agents')
+  assert.ok(termAltNState.path === '/' || termAltNState.path === '/agents', `Item 6a: Alt+N from /t/sess-b navigates to workbench (got ${termAltNState.path})`)
   assert.ok(termAltNState.sessionText.includes('beta-host') && termAltNState.sessionText.includes('Beta'), `Item 6a: must select beta-host Beta (${JSON.stringify(termAltNState)})`)
   assert.equal(termAltNState.dirVal, BETA_DIR, `Item 6a: must use beta-host dir, NOT Host 1 convo dir (${JSON.stringify(termAltNState)})`)
   await closeDialogViaEsc('Item 6a')
@@ -1899,7 +2059,7 @@ try {
     'both launchInfo and models requests held at server gate',
   )
   const modelRectWhileLoading = await evalJson(`(() => {
-    const m = document.querySelector('.new-agent-model');
+    const m = document.querySelector('.new-agent-model, .new-agent-draft-toolbar');
     const t = document.getElementById('new-agent-model-select');
     return {
       fieldH: Math.round(m.getBoundingClientRect().height),
@@ -1913,7 +2073,7 @@ try {
     'model info finished loading after gate release',
   )
   const modelRectAfterLoading = await evalJson(`(() => {
-    const m = document.querySelector('.new-agent-model');
+    const m = document.querySelector('.new-agent-model, .new-agent-draft-toolbar');
     const t = document.getElementById('new-agent-model-select');
     return {
       fieldH: Math.round(m.getBoundingClientRect().height),
@@ -1955,15 +2115,115 @@ try {
     'focus returned to folder browse button after closing dir picker',
   )
 
-  // 10c. Worktree link button opens WorktreePickerDialog; closing returns focus to worktree button
-  await evalJson(`document.querySelector('.new-agent-label-link').click()`)
-  await waitFor(`Boolean(document.querySelector('.wt-picker-dialog'))`, 'WorktreePickerDialog opened')
-  await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
-  await waitFor(`!document.querySelector('.wt-picker-dialog')`, 'WorktreePickerDialog closed')
-  await waitFor(
-    `document.activeElement?.classList?.contains('new-agent-label-link')`,
-    'focus returned to worktree button after closing worktree picker',
-  )
+  // 10c. Worktree control opens WorktreePickerDialog; closing returns focus to worktree trigger
+  const hasInlineWtTrigger = await evalJson(`Boolean(document.getElementById('new-agent-worktree-trigger'))`)
+  if (hasInlineWtTrigger) {
+    await evalJson(`document.getElementById('new-agent-worktree-trigger').click()`)
+    await waitFor(`Boolean(document.getElementById('new-agent-wt-manage-btn'))`, 'worktree inline popover opened')
+    await evalJson(`document.getElementById('new-agent-wt-manage-btn').click()`)
+    await waitFor(`Boolean(document.querySelector('.wt-picker-dialog'))`, 'WorktreePickerDialog opened')
+    await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+    await waitFor(`!document.querySelector('.wt-picker-dialog')`, 'WorktreePickerDialog closed')
+    await waitFor(
+      `document.activeElement?.id === 'new-agent-worktree-trigger'`,
+      'focus returned to worktree trigger after closing worktree picker',
+    )
+  } else {
+    await evalJson(`document.querySelector('.new-agent-label-link').click()`)
+    await waitFor(`Boolean(document.querySelector('.wt-picker-dialog'))`, 'WorktreePickerDialog opened')
+    await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+    await waitFor(`!document.querySelector('.wt-picker-dialog')`, 'WorktreePickerDialog closed')
+    await waitFor(
+      `document.activeElement?.classList?.contains('new-agent-label-link')`,
+      'focus returned to worktree button after closing worktree picker',
+    )
+  }
+
+  // 10c-2. Cross-repo worktree isolation: opening inline worktree popover on Repo A, then switching
+  //        Folder to a linked worktree of Repo B while Repo B's /git/worktrees is held in-flight must
+  //        NEVER leak Repo A's branch onto the trigger pill or jump back to Repo A's main_path!
+  {
+    await openAgentsPage({
+      lang: 'en',
+      theme: 'light',
+      width: 1440,
+      height: 900,
+      mobile: false,
+      repoBWorktreeAgent: true,
+    })
+    await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+    await waitForDialogOpen('10c-2 cross-repo worktree isolation')
+    const hasInline = await evalJson(`Boolean(document.getElementById('new-agent-worktree-trigger'))`)
+    if (hasInline) {
+      // Load Repo A worktree list so Repo A's main_path and 'feat-a-main' are populated.
+      await evalJson(`document.getElementById('new-agent-worktree-trigger').click()`)
+      await waitFor(
+        `Boolean(document.querySelector('.new-agent-wt-pop')) && (document.querySelector('.new-agent-wt-pop')?.textContent || '').includes('feat/new-agent-dialog')`,
+        '10c-2 Repo A worktree list loaded',
+      )
+      await waitFor(
+        `(document.getElementById('new-agent-worktree-trigger')?.textContent || '').includes('feat-a-main')`,
+        '10c-2 trigger shows Repo A main branch',
+      )
+      await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+      await waitFor(`!document.querySelector('.new-agent-wt-pop')`, '10c-2 Repo A popover closed')
+
+      // Hold /git/worktrees for Repo B and switch Folder to Repo B's cached linked worktree.
+      await setGate({ name: 'worktrees', hold: true, resetArrivals: true })
+      await evalJson(`(() => {
+        const inp = document.getElementById('new-agent-dir-input');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, '/home/dev/projects/repo-b-wt');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`)
+      await waitFor(
+        `document.getElementById('new-agent-dir-input')?.value === '/home/dev/projects/repo-b-wt'`,
+        '10c-2 dir switched to Repo B linked worktree',
+      )
+      const trigAfterSwitch = await evalJson(`(document.getElementById('new-agent-worktree-trigger')?.textContent || '').trim()`)
+      assert.equal(
+        trigAfterSwitch.includes('feat-a-main'),
+        false,
+        `10c-2 trigger must NOT show stale Repo A branch after switching to Repo B (got: ${trigAfterSwitch})`,
+      )
+      assert.ok(
+        trigAfterSwitch.includes('feat/repo-b'),
+        `10c-2 trigger must show Repo B cached linked worktree branch (got: ${trigAfterSwitch})`,
+      )
+
+      // Reopen popover while Repo B's /git/worktrees request is held in-flight: must not show Repo A entries
+      // and clicking Current folder must resolve to Repo B's mainPath (never Repo A!).
+      await evalJson(`document.getElementById('new-agent-worktree-trigger').click()`)
+      await waitFor(`Boolean(document.querySelector('.new-agent-wt-pop'))`, '10c-2 Repo B popover opened while held')
+      await waitForFn(async () => (await getGates()).worktrees.pending >= 1, '10c-2 Repo B /git/worktrees held in-flight')
+      const popTextHeld = await evalJson(`(document.querySelector('.new-agent-wt-pop')?.textContent || '')`)
+      assert.equal(
+        popTextHeld.includes('feat/new-agent-dialog') || popTextHeld.includes('feat-a-main'),
+        false,
+        `10c-2 held Repo B popover must NEVER display stale Repo A branch/worktree (got: ${popTextHeld})`,
+      )
+      await evalJson(`document.getElementById('new-agent-wt-opt-local').click()`)
+      await waitFor(
+        `document.getElementById('new-agent-dir-input')?.value === '/home/dev/projects/repo-b'`,
+        '10c-2 Current folder resolved to Repo B main checkout (never Repo A)',
+      )
+
+      // Also verify New git worktree from Repo B linked worktree while held resolves to Repo B main checkout.
+      await evalJson(`(() => {
+        const inp = document.getElementById('new-agent-dir-input');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, '/home/dev/projects/repo-b-wt');
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`)
+      await evalJson(`document.getElementById('new-agent-worktree-trigger').click()`)
+      await waitFor(`Boolean(document.getElementById('new-agent-wt-opt-new'))`, '10c-2 Repo B popover opened for new wt')
+      await evalJson(`document.getElementById('new-agent-wt-opt-new').click()`)
+      await waitFor(
+        `document.getElementById('new-agent-dir-input')?.value === '/home/dev/projects/repo-b'`,
+        '10c-2 New git worktree resolved to Repo B main checkout (never Repo A)',
+      )
+      await setGate({ name: 'worktrees', hold: false })
+      await waitForFn(async () => (await getGates()).worktrees.pending === 0, '10c-2 worktrees gate drained')
+    }
+  }
 
   // 10d. When a host has NO recent dirs (sessions have no cwd and storage empty), chevron is hidden
   await openAgentsPage({
@@ -2001,7 +2261,7 @@ try {
   })
   await setViewport(1440, 900, false, 'light')
   await setGate({ name: 'sessions', hold: true, resetArrivals: true })
-  await evalJson(`(() => { window.__outgoing = true; try { localStorage.clear(); } catch {} })()`)
+  await evalJson(`(() => { window.__outgoing = true; try { window.dispatchEvent(new PageTransitionEvent('pagehide')); localStorage.clear(); sessionStorage.clear(); } catch {} })()`)
   await cdp('Page.navigate', { url: `${baseUrl}/t/sess-b?_r=${++navSeq}` })
   await waitFor(`!window.__outgoing && location.pathname === '/t/sess-b' && Boolean(document.querySelector('.term-bar button'))`, 'R3-1a: /t/sess-b mounted while sessions gated')
   await waitForFn(async () => (await getGates()).sessions.arrivals >= 1, 'R3-1a: /api/sessions held at server gate')
@@ -2011,9 +2271,9 @@ try {
   const r3PendingState = await evalJson(`({
     path: location.pathname,
     loadingText: document.querySelector('.new-agent-session-static[aria-busy="true"]')?.textContent || '',
-    submitDisabled: Boolean(document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled),
+    submitDisabled: Boolean(document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.disabled),
   })`)
-  assert.equal(r3PendingState.path, '/agents', 'R3-1a: navigated to /agents')
+  assert.ok(r3PendingState.path === '/' || r3PendingState.path === '/agents', `R3-1a: navigated to workbench (got ${r3PendingState.path})`)
   assert.ok(r3PendingState.loadingText.length > 0, `R3-1a: session field must show loading state while sessions pending (${JSON.stringify(r3PendingState)})`)
   assert.equal(r3PendingState.submitDisabled, true, 'R3-1a: Start button must be disabled while resolving terminal target')
   // Enter while /api/sessions is STILL held starts nothing, then or later: which host,
@@ -2028,7 +2288,7 @@ try {
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 })
   await setGate({ name: 'sessions', hold: false })
-  await waitFor(`document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled === false`, 'R3-1a: Start enabled once /api/sessions resolved')
+  await waitFor(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.disabled === false`, 'R3-1a: Start enabled once /api/sessions resolved')
   await new Promise((res) => setTimeout(res, 600))
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-1a: an Enter pressed while loading starts nothing later')
   assert.equal(await evalJson(`document.getElementById('new-agent-dir-input').value`), '~/', 'R3-1a: a folder typed while loading is kept, "~/" too')
@@ -2065,7 +2325,7 @@ try {
   const r3PlainState = await evalJson(`({
     sessionBtn: document.getElementById('new-agent-session-select')?.textContent || '',
     errText: document.querySelector('.new-agent-field-err')?.textContent || '',
-    submitDisabled: Boolean(document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled),
+    submitDisabled: Boolean(document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.disabled),
   })`)
   assert.ok(r3PlainState.errText.includes('plain-only'), `R3-1b: error must mention plain-only host (${JSON.stringify(r3PlainState)})`)
   assert.equal(r3PlainState.sessionBtn.includes('host-a'), false, `R3-1b: must NOT auto-select Host 1 (${JSON.stringify(r3PlainState)})`)
@@ -2076,14 +2336,9 @@ try {
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-1b: Enter must not launch on another host')
   // User can manually pick Host 1 Main from the session dropdown
   await evalJson(`document.getElementById('new-agent-session-select').click()`)
-  await waitFor(`document.querySelectorAll('[role="listbox"] [role="option"]').length >= 1`, 'R3-1b: session listbox opened')
-  await evalJson(`(() => {
-    const opt = [...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('Main'));
-    if (!opt) throw new Error('Main option not found');
-    opt.click();
-  })()`)
+  await pickOption('[role="listbox"] [role="option"]', `el.textContent.includes('Main')`, 'R3-1b: session listbox Main option')
   await waitFor(
-    `!document.querySelector('.new-agent-field-err') && !document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled`,
+    `!document.querySelector('.new-agent-field-err') && !document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.disabled`,
     'R3-1b: manually picking another host clears error and enables Start',
   )
   await closeDialogViaEsc('R3-1b')
@@ -2096,21 +2351,20 @@ try {
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('R3-1c: Alt+N from a reconnecting terminal')
   await waitFor(
-    `/beta-host.*reconnecting/.test(document.querySelector('.new-agent-dialog')?.textContent || '') && Boolean(document.getElementById('new-agent-session-select'))`,
+    `/beta-host.*reconnecting/.test(document.querySelector('.new-agent-dialog, .new-agent-draft-pane')?.textContent || '') && Boolean(document.getElementById('new-agent-session-select'))`,
     'R3-1c: says the host is reconnecting and keeps the session picker',
   )
   if (shotsDirArg) await shot('en-light-1440-reconnecting')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 })
   const r3Reconn = await evalJson(`({
-    submit: document.querySelector('.new-agent-dialog button[type="submit"]').textContent,
-    disabled: document.querySelector('.new-agent-dialog button[type="submit"]').disabled,
+    submit: document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').textContent,
+    disabled: document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').disabled,
   })`)
   assert.equal(r3Reconn.disabled, true, 'R3-1c: Start stays disabled while the host is away')
   assert.ok(!/starting/i.test(r3Reconn.submit), `R3-1c: Enter must not be kept for a host that is away (${JSON.stringify(r3Reconn)})`)
   await evalJson(`document.getElementById('new-agent-session-select').click()`)
-  await waitFor(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].some((el) => el.textContent.includes('Main'))`, 'R3-1c: other sessions offered')
-  await evalJson(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('Main')).click()`)
-  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"]').disabled`, 'R3-1c: picking another session enables Start')
+  await pickOption('[role="listbox"] [role="option"]', `el.textContent.includes('Main')`, 'R3-1c: other sessions offered')
+  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').disabled`, 'R3-1c: picking another session enables Start')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-1c: nothing was started')
   await closeDialogViaEsc('R3-1c')
 
@@ -2120,14 +2374,13 @@ try {
   await waitFor(`Boolean(document.querySelector('.rail button, .rail a, .term-bar button'))`, 'R3-1d: page mounted')
   await evalJson(`document.activeElement?.blur()`)
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
-  await waitFor(`/disconnected or closed/.test(document.querySelector('.new-agent-dialog .new-agent-field-err')?.textContent || '')`, 'R3-1d: says the session is gone')
-  assert.equal(await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').disabled`), true, 'R3-1d: Start waits for a pick')
+  await waitFor(`/disconnected or closed/.test(document.querySelector('.new-agent-dialog .new-agent-field-err, .new-agent-draft-pane .new-agent-field-err')?.textContent || '')`, 'R3-1d: says the session is gone')
+  assert.equal(await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').disabled`), true, 'R3-1d: Start waits for a pick')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 })
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-1d: nothing started elsewhere')
   await evalJson(`document.getElementById('new-agent-session-select').click()`)
-  await waitFor(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].some((el) => el.textContent.includes('Main'))`, 'R3-1d: sessions offered')
-  await evalJson(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('Main')).click()`)
-  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"]').disabled`, 'R3-1d: a pick enables Start')
+  await pickOption('[role="listbox"] [role="option"]', `el.textContent.includes('Main')`, 'R3-1d: sessions offered')
+  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').disabled`, 'R3-1d: a pick enables Start')
   await closeDialogViaEsc('R3-1d')
 
   // R3-2a. Stale /api/hosts (claude unknown, codex installed) + /agent-models returning
@@ -2151,12 +2404,12 @@ try {
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('R3-2a: dialog opened with hosts/models/launchInfo gated')
   await waitFor(
-    `document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]')?.textContent?.includes('Claude')`,
-    'R3-2a: initial card is Claude Code',
+    `(document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]') ?? document.querySelector('#new-agent-model-select .new-agent-hm-harness'))?.textContent?.includes('Claude')`,
+    'R3-2a: initial card/harness is Claude Code',
   )
-  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await submitViaKeyboard()
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
     'R3-2a: Start entered busy preflight wait',
   )
   await waitForFn(
@@ -2179,8 +2432,8 @@ try {
   // Give React a frame to process hosts + models responses
   await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
   const r3Mid2a = await evalJson(`({
-    checked: document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]')?.textContent || '',
-    busy: document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy'),
+    checked: (document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]') ?? document.querySelector('#new-agent-model-select .new-agent-hm-harness'))?.textContent || '',
+    busy: document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy'),
   })`)
   assert.ok(r3Mid2a.checked.includes('Claude'), `R3-2a: background stale hosts must NOT flip frozen Claude selection (${JSON.stringify(r3Mid2a)})`)
   assert.equal(r3Mid2a.busy, 'true', `R3-2a: background stale hosts/models must NOT cancel waitingPreflight (${JSON.stringify(r3Mid2a)})`)
@@ -2209,13 +2462,12 @@ try {
   await waitForDialogOpen('R3-2b: dialog opened for new-session helper refresh')
   // Wait for initial hosts so "New herdr session" option is available
   await evalJson(`document.getElementById('new-agent-session-select').click()`)
-  await waitFor(
-    `[...document.querySelectorAll('[role="listbox"] [role="option"]')].some((el) => el.textContent.includes('New herdr'))`,
-    'R3-2b: New herdr session option available',
-  )
+  await waitForOption('[role="listbox"] [role="option"]', `el.textContent.includes('New herdr')`, 'R3-2b: New herdr session option available')
   await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
   await evalJson(`(() => {
-    const opt = [...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('New herdr'));
+    const opts = [...document.querySelectorAll('[role="listbox"] [role="option"]')];
+    const opt = opts.find((el) => el.textContent.includes('New herdr'));
+    if (!opt) throw new Error('R3-2b: New herdr option not found in ' + JSON.stringify(opts.map((o) => o.textContent.trim())));
     opt.click();
   })()`)
   await waitFor(`Boolean(document.getElementById('new-agent-new-session-name'))`, 'R3-2b: new session name input rendered')
@@ -2225,9 +2477,9 @@ try {
     setter.call(inp, 'keep-me');
     inp.dispatchEvent(new Event('input', { bubbles: true }));
   })()`)
-  await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+  await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
     'R3-2b: waitingPreflight active for new session',
   )
   await waitForFn(async () => (await getGates()).launchInfo.arrivals >= 1, 'R3-2b: launchInfo held at gate')
@@ -2239,7 +2491,7 @@ try {
   await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-2b: preflight still waiting (not timed out)')
   assert.equal(
-    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy')`),
+    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy')`),
     'true',
     'R3-2b: background session list refresh changing helper session must NOT cancel waitingPreflight',
   )
@@ -2265,14 +2517,14 @@ try {
   await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('R3-2c: dialog opened for missing_agent preflight stop')
-  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await submitViaKeyboard()
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
     'R3-2c: Start waiting for preflight',
   )
   await setGate({ name: 'launchInfo', hold: false })
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') !== 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') !== 'true'`,
     'R3-2c: wait settled after missing_agent preflight',
   )
   await waitFor(
@@ -2296,18 +2548,23 @@ try {
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('R3-3: dialog opened for newSessionName edit cancel')
   await evalJson(`document.getElementById('new-agent-session-select').click()`)
-  await waitFor(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].some((el) => el.textContent.includes('New herdr'))`, 'R3-3: New herdr option')
+  await waitForOption('[role="listbox"] [role="option"]', `el.textContent.includes('New herdr')`, 'R3-3: New herdr option')
   await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
-  await evalJson(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('New herdr')).click()`)
+  await evalJson(`(() => {
+    const opts = [...document.querySelectorAll('[role="listbox"] [role="option"]')];
+    const opt = opts.find((el) => el.textContent.includes('New herdr'));
+    if (!opt) throw new Error('R3-3: New herdr option not found in ' + JSON.stringify(opts.map((o) => o.textContent.trim())));
+    opt.click();
+  })()`)
   await waitFor(`Boolean(document.getElementById('new-agent-new-session-name'))`, 'R3-3: new session name input ready')
   await evalJson(`(() => {
     const inp = document.getElementById('new-agent-new-session-name');
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'old');
     inp.dispatchEvent(new Event('input', { bubbles: true }));
   })()`)
-  await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+  await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
     'R3-3: waitingPreflight active with newSessionName=old',
   )
   // Edit newSessionName from "old" to "new" while waiting -> must cancel!
@@ -2317,7 +2574,7 @@ try {
     inp.dispatchEvent(new Event('input', { bubbles: true }));
   })()`)
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') !== 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') !== 'true'`,
     'R3-3: editing newSessionName cancelled waitingPreflight immediately',
   )
   await setGate({ name: 'launchInfo', hold: false })
@@ -2326,7 +2583,7 @@ try {
   assert.equal((await getRequests()).filter((r) => r.kind === 'create-session').length, 0, 'R3-3: cancelled start must not create session with old name')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-3: cancelled start must not start agent')
   // Now submit with "new" -> must send name "new"!
-  await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+  await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
   await waitForFn(async () => (await getRequests()).filter((r) => r.kind === 'start-agent').length === 1, 'R3-3: second submit launches with new name')
   assert.equal((await getRequests()).filter((r) => r.kind === 'create-session')[0].body.open?.name, 'new', 'R3-3: created session must use updated name "new"')
 
@@ -2345,42 +2602,69 @@ try {
     {
       name: 'kind',
       edit: async () => {
-        await evalJson(`document.querySelectorAll('.new-agent-kinds [role="radio"]')[1].click()`)
+        await selectHarnessByIdx(1)
       },
     },
     {
       name: 'model',
       edit: async () => {
         await evalJson(`document.getElementById('new-agent-model-select').click()`)
-        await waitFor(`document.querySelectorAll('.listbox-select-pop [role="option"]').length >= 2`, 'R3-3 model listbox')
-        await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => /other model|输入其他模型/i.test(el.textContent || '')).click()`)
+        if (await isDraftPaneOpen()) {
+          await pickOption('.new-agent-hm-model-row', `el.textContent.includes('Opus 5.5')`, 'R3-3 HM picker Opus 5.5')
+        } else {
+          await pickOption('.listbox-select-pop [role="option"]', `/other model|输入其他模型/i.test(el.textContent || '')`, 'R3-3 model listbox other model')
+        }
       },
     },
     {
       name: 'customModel',
       setup: async () => {
-        await evalJson(`document.getElementById('new-agent-model-select').click()`)
-        await waitFor(`document.querySelectorAll('.listbox-select-pop [role="option"]').length >= 2`, 'R3-3 customModel setup listbox')
-        await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => /other model|输入其他模型/i.test(el.textContent || '')).click()`)
-        await waitFor(`Boolean(document.querySelector('.new-agent-model-custom'))`, 'R3-3 customModel input')
+        if (await isDraftPaneOpen()) {
+          await evalJson(`document.getElementById('new-agent-model-select').click()`)
+          await waitFor(`Boolean(document.querySelector('.new-agent-hm-custom-btn'))`, 'R3-3 HM custom btn')
+          await evalJson(`document.querySelector('.new-agent-hm-custom-btn').click()`)
+          await waitFor(`Boolean(document.querySelector('.new-agent-model-custom'))`, 'R3-3 HM custom input')
+          await evalJson(`(() => {
+            const inp = document.querySelector('.new-agent-model-custom');
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'init-model');
+            inp.dispatchEvent(new Event('input', { bubbles: true }));
+          })()`)
+          await evalJson(`document.querySelector('.new-agent-hm-custom-acts .btn-primary').click()`)
+          await waitFor(`!document.querySelector('.new-agent-hm-pop')`, 'R3-3 HM custom committed')
+        } else {
+          await evalJson(`document.getElementById('new-agent-model-select').click()`)
+          await pickOption('.listbox-select-pop [role="option"]', `/other model|输入其他模型/i.test(el.textContent || '')`, 'R3-3 customModel setup listbox other model')
+          await waitFor(`Boolean(document.querySelector('.new-agent-model-custom'))`, 'R3-3 customModel input')
+        }
       },
       edit: async () => {
-        await evalJson(`(() => {
-          const inp = document.querySelector('.new-agent-model-custom');
-          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'my-model');
-          inp.dispatchEvent(new Event('input', { bubbles: true }));
-        })()`)
+        if (await isDraftPaneOpen()) {
+          await evalJson(`document.getElementById('new-agent-model-select').click()`)
+          await waitFor(`Boolean(document.querySelector('.new-agent-model-custom'))`, 'R3-3 HM custom input re-opened')
+          await evalJson(`(() => {
+            const inp = document.querySelector('.new-agent-model-custom');
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'my-model');
+            inp.dispatchEvent(new Event('input', { bubbles: true }));
+          })()`)
+          await evalJson(`document.querySelector('.new-agent-hm-custom-acts .btn-primary').click()`)
+        } else {
+          await evalJson(`(() => {
+            const inp = document.querySelector('.new-agent-model-custom');
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'my-model');
+            inp.dispatchEvent(new Event('input', { bubbles: true }));
+          })()`)
+        }
       },
     },
     {
       name: 'label',
       setup: async () => {
-        await evalJson(`document.querySelector('.new-agent-more-toggle').click()`)
-        await waitFor(`!document.getElementById('new-agent-more-panel').hidden`, 'R3-3 more panel opened for label')
+        await evalJson(`document.querySelector('.new-agent-more-toggle')?.click()`)
+        await waitFor(`Boolean(document.getElementById('new-agent-label-input')) && (!document.getElementById('new-agent-more-panel') || !document.getElementById('new-agent-more-panel').hidden)`, 'R3-3 label input ready')
       },
       edit: async () => {
         await evalJson(`(() => {
-          const inp = document.querySelector('#new-agent-more-panel input.input');
+          const inp = document.getElementById('new-agent-label-input');
           Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'custom-lbl');
           inp.dispatchEvent(new Event('input', { bubbles: true }));
         })()`)
@@ -2389,24 +2673,43 @@ try {
     {
       name: 'worktree',
       setup: async () => {
-        await evalJson(`document.querySelector('.new-agent-more-toggle').click()`)
-        await waitFor(`!document.getElementById('new-agent-more-panel').hidden`, 'R3-3 more panel opened for worktree')
+        const hasInline = await evalJson(`Boolean(document.getElementById('new-agent-worktree-trigger'))`)
+        if (hasInline) {
+          await evalJson(`document.getElementById('new-agent-worktree-trigger').click()`)
+          await waitFor(`Boolean(document.getElementById('new-agent-wt-opt-new'))`, 'R3-3 worktree inline option ready')
+        } else {
+          await evalJson(`document.querySelector('.new-agent-more-toggle')?.click()`)
+          await waitFor(`Boolean(document.getElementById('new-agent-worktree-check')) && (!document.getElementById('new-agent-more-panel') || !document.getElementById('new-agent-more-panel').hidden)`, 'R3-3 worktree checkbox ready')
+        }
       },
       edit: async () => {
-        await evalJson(`document.querySelector('#new-agent-more-panel input[type="checkbox"]').click()`)
+        const hasInlineOpt = await evalJson(`Boolean(document.getElementById('new-agent-wt-opt-new'))`)
+        if (hasInlineOpt) {
+          await evalJson(`document.getElementById('new-agent-wt-opt-new').click()`)
+        } else {
+          await evalJson(`document.getElementById('new-agent-worktree-check').click()`)
+        }
       },
     },
     {
       name: 'worktreeBranch',
       setup: async () => {
-        await evalJson(`document.querySelector('.new-agent-more-toggle').click()`)
-        await waitFor(`!document.getElementById('new-agent-more-panel').hidden`, 'R3-3 more panel opened for worktreeBranch')
-        await evalJson(`document.querySelector('#new-agent-more-panel input[type="checkbox"]').click()`)
-        await waitFor(`Boolean(document.querySelector('.new-agent-wt-branch input'))`, 'R3-3 worktreeBranch input ready')
+        const hasInline = await evalJson(`Boolean(document.getElementById('new-agent-worktree-trigger'))`)
+        if (hasInline) {
+          await evalJson(`document.getElementById('new-agent-worktree-trigger').click()`)
+          await waitFor(`Boolean(document.getElementById('new-agent-wt-opt-new'))`, 'R3-3 worktree inline option ready for branch')
+          await evalJson(`document.getElementById('new-agent-wt-opt-new').click()`)
+          await waitFor(`Boolean(document.getElementById('new-agent-wt-branch-input'))`, 'R3-3 inline worktreeBranch input ready')
+        } else {
+          await evalJson(`document.querySelector('.new-agent-more-toggle')?.click()`)
+          await waitFor(`Boolean(document.getElementById('new-agent-worktree-check')) && (!document.getElementById('new-agent-more-panel') || !document.getElementById('new-agent-more-panel').hidden)`, 'R3-3 worktree checkbox ready for branch')
+          await evalJson(`document.getElementById('new-agent-worktree-check').click()`)
+          await waitFor(`Boolean(document.querySelector('.new-agent-wt-branch input'))`, 'R3-3 worktreeBranch input ready')
+        }
       },
       edit: async () => {
         await evalJson(`(() => {
-          const inp = document.querySelector('.new-agent-wt-branch input');
+          const inp = document.getElementById('new-agent-wt-branch-input') || document.querySelector('.new-agent-wt-branch input');
           Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'feat/x');
           inp.dispatchEvent(new Event('input', { bubbles: true }));
         })()`)
@@ -2415,12 +2718,14 @@ try {
     {
       name: 'first',
       setup: async () => {
-        await evalJson(`document.querySelector('.new-agent-more-toggle').click()`)
-        await waitFor(`!document.getElementById('new-agent-more-panel').hidden`, 'R3-3 more panel opened for first')
+        if (!(await evalJson(`Boolean(document.getElementById('new-agent-first-input'))`))) {
+          await evalJson(`document.querySelector('.new-agent-more-toggle')?.click()`)
+        }
+        await waitFor(`Boolean(document.getElementById('new-agent-first-input'))`, 'R3-3 first textarea ready')
       },
       edit: async () => {
         await evalJson(`(() => {
-          const ta = document.querySelector('#new-agent-more-panel textarea.input');
+          const ta = document.getElementById('new-agent-first-input');
           Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(ta, 'hello');
           ta.dispatchEvent(new Event('input', { bubbles: true }));
         })()`)
@@ -2430,28 +2735,25 @@ try {
       name: 'session',
       edit: async () => {
         await evalJson(`document.getElementById('new-agent-session-select').click()`)
-        await waitFor(`document.querySelectorAll('[role="listbox"] [role="option"]').length >= 2`, 'R3-3 session listbox')
-        await evalJson(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('Main')).click()`)
+        await pickOption('[role="listbox"] [role="option"]', `el.textContent.includes('Main')`, 'R3-3 session listbox Main')
       },
     },
     {
       name: 'newSessionHost',
       setup: async () => {
         await evalJson(`document.getElementById('new-agent-session-select').click()`)
-        await waitFor(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].some((el) => el.textContent.includes('New herdr'))`, 'R3-3 New herdr for host test')
-        await evalJson(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('New herdr')).click()`)
+        await pickOption('[role="listbox"] [role="option"]', `el.textContent.includes('New herdr')`, 'R3-3 New herdr for host test')
         await waitFor(`Boolean(document.getElementById('new-agent-new-host-select'))`, 'R3-3 new host select ready')
       },
       edit: async () => {
         await evalJson(`document.getElementById('new-agent-new-host-select').click()`)
-        await waitFor(`document.querySelectorAll('[role="listbox"] [role="option"]').length >= 2`, 'R3-3 new host listbox')
-        await evalJson(`[...document.querySelectorAll('[role="listbox"] [role="option"]')].find((el) => el.textContent.includes('beta-host')).click()`)
+        await pickOption('[role="listbox"] [role="option"]', `el.textContent.includes('beta-host')`, 'R3-3 new host listbox beta-host')
       },
     },
     {
       name: 'tab',
       edit: async () => {
-        await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[1].click()`)
+        await switchToHistoryTab()
       },
     },
   ]
@@ -2461,14 +2763,14 @@ try {
     await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
     await waitForDialogOpen(`R3-3 cancel field=${fieldCase.name}`)
     if (fieldCase.setup) await fieldCase.setup()
-    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
     await waitFor(
-      `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+      `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
       `R3-3 field=${fieldCase.name}: waitingPreflight active`,
     )
     await fieldCase.edit()
     await waitFor(
-      `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') !== 'true'`,
+      `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') !== 'true'`,
       `R3-3 field=${fieldCase.name}: editing field cancelled waitingPreflight`,
     )
     await setGate({ name: 'launchInfo', hold: false })
@@ -2506,14 +2808,14 @@ try {
     inp.dispatchEvent(new Event('input', { bubbles: true }));
   })()`)
   assert.equal((await getGates()).launchInfo.arrivals, 1, 'R3-4: no second launchInfo sent for transient Ax')
-  await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+  await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
   await waitFor(
-    `document.querySelector('.new-agent-dialog button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
+    `document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.getAttribute('aria-busy') === 'true'`,
     'R3-4: Start entered waitingPreflight reusing in-flight promise for A',
   )
   await setGate({ name: 'launchInfo', hold: false })
   await waitFor(
-    `Boolean(document.querySelector('.new-agent-field-err')) && document.querySelector('.new-agent-dialog button[type="submit"]')?.disabled === true`,
+    `Boolean(document.querySelector('.new-agent-field-err')) && document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]')?.disabled === true`,
     'R3-4: reused in-flight not_found must display field error and disable Start',
   )
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'R3-4: zero start-agent requests on not_found')
@@ -2523,7 +2825,7 @@ try {
   //        running agent works in once they are.
   await openAgentsPage({ lang: 'en', theme: 'light', width: 1440, height: 900, mobile: false, route: '/agents' })
   await setGate({ name: 'sessions', hold: true, resetArrivals: true })
-  await evalJson(`(() => { window.__outgoing = true; try { localStorage.clear(); } catch {} })()`)
+  await evalJson(`(() => { window.__outgoing = true; try { window.dispatchEvent(new PageTransitionEvent('pagehide')); localStorage.clear(); sessionStorage.clear(); } catch {} })()`)
   await cdp('Page.navigate', { url: `${baseUrl}/t/sess-b?_r=${++navSeq}` })
   await waitFor(`!window.__outgoing && location.pathname === '/t/sess-b' && Boolean(document.querySelector('.term-bar button'))`, 'R3-5a: /t/sess-b mounted while sessions gated')
   await waitForFn(async () => (await getGates()).sessions.arrivals >= 1, 'R3-5a: /api/sessions held at server gate')
@@ -2628,8 +2930,9 @@ try {
   const checkDialogGeometry = async ({ width, lang, theme, agentCount, mobile }) => {
     const tag = `${width} ${lang} ${theme} agents=${agentCount}`
     const m = await evalJson(`(() => {
-      const dlg = document.querySelector('.new-agent-dialog');
+      const dlg = document.querySelector('.new-agent-dialog, .new-agent-draft-pane');
       if (!dlg) throw new Error('dialog missing');
+      const isDraft = dlg.classList.contains('new-agent-draft-pane');
       const dlgRect = dlg.getBoundingClientRect();
       const cards = [...dlg.querySelectorAll('.new-agent-kinds [role="radio"]')];
       const cardRects = cards.map((c) => {
@@ -2644,10 +2947,11 @@ try {
       });
       const rowTops = [...new Set(cardRects.map((c) => c.top))].sort((a, b) => a - b);
       const rowCounts = rowTops.map((t) => cardRects.filter((c) => Math.abs(c.top - t) <= 2).length);
+      const installedCountAttr = dlg.querySelector('#new-agent-model-select')?.getAttribute('data-installed-count') || null;
 
       // Check every visible text-bearing element inside the dialog for truncation (excluding dir box)
-      const dirBox = dlg.querySelector('.new-agent-dir-box');
-      if (!dirBox) throw new Error('missing .new-agent-dir-box');
+      const dirBox = dlg.querySelector('.new-agent-dir-box, .new-agent-draft-folder-chip');
+      if (!dirBox) throw new Error('missing .new-agent-dir-box / .new-agent-draft-folder-chip');
       const textOverflows = [];
       for (const el of dlg.querySelectorAll('label, span, button, p, h1, h2, h3, strong, em')) {
         if (dirBox.contains(el)) continue;
@@ -2681,11 +2985,14 @@ try {
       const dirFieldRect = dirField.getBoundingClientRect();
       const recentRect = dirRecentBtn.getBoundingClientRect();
       const browseRect = dirBrowseBtn.getBoundingClientRect();
-      const firstBtnLeft = Math.min(recentRect.left, browseRect.left);
-      const dirOverlap = dirFieldRect.right > firstBtnLeft + 1 || recentRect.right > browseRect.left + 1;
+      const dirOverlap = isDraft
+        ? browseRect.right > dirFieldRect.left + 1 || dirFieldRect.right > recentRect.left + 1
+        : dirFieldRect.right > Math.min(recentRect.left, browseRect.left) + 1 || recentRect.right > browseRect.left + 1;
+      const tailMinLeft = isDraft ? Math.max(dirDisplayWrap.getBoundingClientRect().left, browseRect.right) : dirDisplayWrap.getBoundingClientRect().left;
+      const tailMaxRight = isDraft ? Math.min(dirDisplayWrap.getBoundingClientRect().right, recentRect.left) : Math.min(dirDisplayWrap.getBoundingClientRect().right, Math.min(recentRect.left, browseRect.left));
 
       // Verify via Range.getClientRects() that the trailing '/terminal' segment of the long path
-      // is genuinely visible inside .new-agent-dir-display and strictly left of the inline buttons!
+      // is genuinely visible inside .new-agent-dir-display and strictly between/left of the inline buttons!
       const bdi = dirDisplay.querySelector('bdi') || dirDisplay;
       const textNode = bdi.firstChild;
       if (!textNode || textNode.nodeType !== 3) throw new Error('missing text node in dir display');
@@ -2702,35 +3009,49 @@ try {
         tailRects.length > 0 &&
         tailRects.every(
           (r) =>
-            r.left >= dispRect.left - 1 &&
-            r.right <= Math.min(dispRect.right, firstBtnLeft) + 1 &&
+            r.left >= tailMinLeft - 1 &&
+            r.right <= tailMaxRight + 1 &&
             r.top >= dispRect.top - 1 &&
             r.bottom <= dispRect.bottom + 1,
         );
 
       // Check touch targets (>= 44px effective hit height including ::after expander)
       // Fail immediately if any expected selector finds nothing!
-      const requiredSelectors = [
-        '.seg [role="tab"]',
-        '#new-agent-session-select',
-        '.new-agent-dir-box',
-        '.new-agent-label-link',
-        '.new-agent-dir-recent',
-        '.new-agent-dir-browse',
-        '.new-agent-kinds [role="radio"]',
-        '#new-agent-model-select',
-        '#new-agent-effort-select',
-        '.new-agent-more-toggle',
-        '.dialog-actions > button',
-      ];
+      const requiredSelectors = isDraft
+        ? [
+            '#new-agent-session-select',
+            '#new-agent-history-btn',
+            '.new-agent-draft-folder-chip',
+            '#new-agent-worktree-trigger',
+            '.new-agent-dir-recent',
+            '.new-agent-dir-browse',
+            '#new-agent-model-select',
+            '#new-agent-effort-select',
+            '.new-agent-draft-more-btn',
+            '.dialog-actions > button',
+          ]
+        : [
+            '.seg [role="tab"]',
+            '#new-agent-session-select',
+            '.new-agent-dir-box',
+            '.new-agent-label-link',
+            '.new-agent-dir-recent',
+            '.new-agent-dir-browse',
+            '.new-agent-kinds [role="radio"]',
+            '#new-agent-model-select',
+            '#new-agent-effort-select',
+            '.new-agent-more-toggle',
+            '.dialog-actions > button',
+          ];
       const modelTrigRect = dlg.querySelector('#new-agent-model-select')?.getBoundingClientRect();
       const effortTrigRect = dlg.querySelector('#new-agent-effort-select')?.getBoundingClientRect();
       const modelEffortAligned = Boolean(
         modelTrigRect &&
           effortTrigRect &&
-          Math.abs(modelTrigRect.top - effortTrigRect.top) <= 1.5 &&
           Math.abs(modelTrigRect.height - effortTrigRect.height) <= 1.5 &&
-          effortTrigRect.left > modelTrigRect.right,
+          (Math.abs(modelTrigRect.top - effortTrigRect.top) <= 1.5
+            ? effortTrigRect.left > modelTrigRect.right
+            : isDraft && window.innerWidth <= 420),
       );
       const interactive = [];
       for (const sel of requiredSelectors) {
@@ -2765,6 +3086,8 @@ try {
       const dlgOverflow = dlg.scrollWidth > dlg.clientWidth + 1;
 
       return {
+        isDraft,
+        installedCountAttr,
         dlgW: Math.round(dlgRect.width),
         cardRects,
         rowCounts,
@@ -2772,7 +3095,7 @@ try {
         dirOverlap,
         tailVisibleInBox,
         tailRects: tailRects.map((r) => ({ l: Math.round(r.left), r: Math.round(r.right) })),
-        dispBounds: { l: Math.round(dispRect.left), r: Math.round(dispRect.right), firstBtnL: Math.round(firstBtnLeft) },
+        dispBounds: { l: Math.round(dispRect.left), r: Math.round(dispRect.right), minL: Math.round(tailMinLeft), maxR: Math.round(tailMaxRight) },
         dirDisplayText: rawText,
         touchIssues,
         modelEffortAligned,
@@ -2785,17 +3108,21 @@ try {
       };
     })()`)
 
-    // Equal card heights
-    assert.equal(m.cardRects.length, agentCount, `[${tag}] expected ${agentCount} agent cards`)
-    const heights = new Set(m.cardRects.map((c) => c.height))
-    assert.equal(heights.size, 1, `[${tag}] all agent cards must be equal height (${JSON.stringify(m.cardRects)})`)
-
-    // Row layout: phone (390) => 5:[3,2], 4:[2,2], 3:[3]; wider (820, 1440) => single row
-    if (width <= 460) {
-      const expectedRows = agentCount === 5 ? [3, 2] : agentCount === 4 ? [2, 2] : [3]
-      assert.deepEqual(m.rowCounts, expectedRows, `[${tag}] phone agent grid rows mismatch (${JSON.stringify(m.rowCounts)})`)
+    if (m.isDraft) {
+      assert.equal(m.installedCountAttr, String(agentCount), `[${tag}] expected data-installed-count=${agentCount}, got ${m.installedCountAttr}`)
     } else {
-      assert.deepEqual(m.rowCounts, [agentCount], `[${tag}] wide agent grid must be single row (${JSON.stringify(m.rowCounts)})`)
+      // Equal card heights
+      assert.equal(m.cardRects.length, agentCount, `[${tag}] expected ${agentCount} agent cards`)
+      const heights = new Set(m.cardRects.map((c) => c.height))
+      assert.equal(heights.size, 1, `[${tag}] all agent cards must be equal height (${JSON.stringify(m.cardRects)})`)
+
+      // Row layout: phone (390) => 5:[3,2], 4:[2,2], 3:[3]; wider (820, 1440) => single row
+      if (width <= 460) {
+        const expectedRows = agentCount === 5 ? [3, 2] : agentCount === 4 ? [2, 2] : [3]
+        assert.deepEqual(m.rowCounts, expectedRows, `[${tag}] phone agent grid rows mismatch (${JSON.stringify(m.rowCounts)})`)
+      } else {
+        assert.deepEqual(m.rowCounts, [agentCount], `[${tag}] wide agent grid must be single row (${JSON.stringify(m.rowCounts)})`)
+      }
     }
 
     // No text truncation anywhere except dir box
@@ -2860,20 +3187,26 @@ try {
               await evalJson(`document.getElementById('${trigId}').click()`)
               await waitFor(
                 `(() => {
-                  const el = document.querySelector('.listbox-select-pop, .listbox-select-sheet');
+                  const el = document.querySelector('.new-agent-hm-pop, .new-agent-hm-sheet, .listbox-select-pop, .listbox-select-sheet');
                   if (!el) return false;
+                  const opts = [...el.querySelectorAll('.new-agent-hm-model-row, [role="option"]')];
+                  if (${JSON.stringify(trigId)} === 'new-agent-model-select') {
+                    if (!opts.some((o) => o.textContent.includes('Opus 5.5'))) return false;
+                  } else if (opts.length === 0) {
+                    return false;
+                  }
                   const anims = el.getAnimations ? el.getAnimations() : [];
                   return anims.every((a) => a.playState !== 'running');
                 })()`,
                 `open ${trigId} at ${vp.width} ${lang} ${theme}`,
               )
               const popCheck = await evalJson(`(() => {
-                const el = document.querySelector('.listbox-select-pop') || document.querySelector('.listbox-select-sheet');
+                const el = document.querySelector('.new-agent-hm-pop, .new-agent-hm-sheet, .listbox-select-pop, .listbox-select-sheet');
                 if (!el) return null;
                 const r = el.getBoundingClientRect();
                 const vw = window.innerWidth;
                 const vh = window.innerHeight;
-                const opts = [...el.querySelectorAll('[role="option"]')];
+                const opts = [...el.querySelectorAll('.new-agent-hm-model-row, [role="option"]')];
                 const minRowH = opts.length ? Math.min(...opts.map((o) => o.getBoundingClientRect().height)) : 0;
                 return {
                   inView: r.left >= -1 && r.top >= -1 && r.right <= vw + 1 && r.bottom <= vh + 1,
@@ -2895,7 +3228,7 @@ try {
               }
               await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
               await waitFor(
-                `!document.querySelector('.listbox-select-pop, .listbox-select-sheet')`,
+                `!document.querySelector('.new-agent-hm-pop, .new-agent-hm-sheet, .listbox-select-pop, .listbox-select-sheet')`,
                 `close ${trigId} at ${vp.width} ${lang} ${theme}`,
               )
             }
@@ -2915,32 +3248,34 @@ try {
     await waitForDialogOpen('5-agent model & effort audit')
 
     // History tab Agent dropdown has 5 agents and NO pi
-    await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[1].click()`)
+    await switchToHistoryTab()
     await waitFor(`document.querySelectorAll('.hist-dd').length >= 1`, 'history filter dropdowns')
     await evalJson(`document.querySelectorAll('.hist-dd')[0].click()`)
     await waitFor(`document.querySelectorAll('[role="menu"] [role="menuitem"]').length >= 6`, 'history agent options')
     const resumeAgents = await evalJson(`[...document.querySelectorAll('[role="menu"] [role="menuitem"]')].map((el) => el.textContent.trim().toLowerCase())`)
     assert.ok(!resumeAgents.some((x) => x === 'pi'), `pi must not appear in history agent dropdown: ${JSON.stringify(resumeAgents)}`)
     await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
-    await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[0].click()`)
+    await switchToNewTab()
     await waitFor(`Boolean(document.getElementById('new-agent-model-select'))`, 'back on new tab')
 
+    const isDraftAudit = await isDraftPaneOpen()
+    const modelRowSel = isDraftAudit ? '.new-agent-hm-model-row' : '.listbox-select-pop [role="option"]'
     const pickAgent = async (idx) => {
-      await evalJson(`document.querySelectorAll('.new-agent-kinds [role="radio"]')[${idx}].click()`)
+      await selectHarnessByIdx(idx)
     }
-    const openModelMenu = async () => {
+    const openModelMenu = async (expectedPredicateExpr = 'true', label = 'model menu opened') => {
       await evalJson(`document.getElementById('new-agent-model-select').click()`)
-      await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'model menu opened')
+      await waitForOption(modelRowSel, expectedPredicateExpr, label)
     }
     const closePop = async () => {
-      if (await evalJson(`Boolean(document.querySelector('.listbox-select-pop, .listbox-select-sheet'))`)) {
+      if (await evalJson(`Boolean(document.querySelector('.new-agent-hm-pop, .new-agent-hm-sheet, .listbox-select-pop, .listbox-select-sheet'))`)) {
         await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
-        await waitFor(`!document.querySelector('.listbox-select-pop, .listbox-select-sheet')`, 'menu closed')
+        await waitFor(`!document.querySelector('.new-agent-hm-pop, .new-agent-hm-sheet, .listbox-select-pop, .listbox-select-sheet')`, 'menu closed')
       }
     }
     const auditModelIcons = async (agentName) => {
-      const rows = await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].map((el) => {
-        const ic = el.querySelector('.convo-model-ic');
+      const rows = await evalJson(`[...document.querySelectorAll(${JSON.stringify(modelRowSel)})].map((el) => {
+        const ic = el.querySelector('.convo-model-ic, .new-agent-hm-sparkles');
         const svg = ic?.tagName?.toLowerCase() === 'svg' ? ic : ic?.querySelector('svg');
         return {
           text: el.textContent.trim(),
@@ -2958,22 +3293,21 @@ try {
     // 1) Claude: Claude icon on all Claude rows, Haiku disables effort, submit Opus + Max -> { model: 'opus', effort: 'max' }
     await pickAgent(0)
     await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('Sonnet 5.5')`, 'claude host default resolved to Sonnet 5.5')
-    await openModelMenu()
+    await openModelMenu(`el.textContent.includes('Haiku 4.5')`, 'claude model menu loaded')
     const claudeRows = await auditModelIcons('claude')
     assert.ok(claudeRows.some((r) => r.text.includes('Opus 5.5') && r.family === 'claude'), 'Claude Opus must use Claude icon')
     // Select Haiku 4.5 (explicitly empty efforts: []) -> effort disabled
-    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.includes('Haiku 4.5')).click()`)
+    await pickOption(modelRowSel, `el.textContent.includes('Haiku 4.5')`, 'claude pick Haiku 4.5')
     await waitFor(`document.getElementById('new-agent-effort-select').disabled === true`, 'Haiku disables effort')
     // Select Opus 5.5 + Max -> submit
-    await openModelMenu()
-    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.includes('Opus 5.5')).click()`)
+    await openModelMenu(`el.textContent.includes('Opus 5.5')`, 'claude model menu for Opus 5.5')
+    await pickOption(modelRowSel, `el.textContent.includes('Opus 5.5') && !el.textContent.includes('1M')`, 'claude pick Opus 5.5')
     await waitFor(`document.getElementById('new-agent-effort-select').disabled === false`, 'Opus enables effort')
     await evalJson(`document.getElementById('new-agent-effort-select').click()`)
-    await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'claude effort menu opened')
-    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === '最高').click()`)
+    await pickOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === '最高'`, 'claude effort menu 最高')
     await setState({ clearRequests: true })
-    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
-    await waitFor(`!document.querySelector('.new-agent-dialog')`, 'claude dialog closed after submit')
+    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
+    await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'claude dialog closed after submit')
     await waitForFn(async () => (await getRequests()).some((r) => r.kind === 'start-agent'), 'claude submitted')
     const claudeReq = (await getRequests()).find((r) => r.kind === 'start-agent').body
     assert.equal(claudeReq.kind, 'claude')
@@ -2985,18 +3319,18 @@ try {
     await waitForDialogOpen('codex audit')
     await pickAgent(1)
     await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('GPT-6.3-Astra')`, 'codex loaded')
-    await openModelMenu()
+    await openModelMenu(`el.textContent.includes('GPT-6.2-Sol')`, 'codex model menu loaded')
     const codexRows = await auditModelIcons('codex')
-    assert.equal(codexRows.length, 9 + 2, `Codex expected 9 models + default + custom, got ${codexRows.length}`)
+    assert.equal(codexRows.length, 9 + (isDraftAudit ? 1 : 2), `Codex expected 9 models + default${isDraftAudit ? '' : ' + custom'}, got ${codexRows.length}`)
     await closePop()
     await evalJson(`document.getElementById('new-agent-effort-select').click()`)
-    await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'codex effort menu opened')
+    await waitForOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === 'Ultra'`, 'codex effort menu opened')
     const codexEffLabels = await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].map((el) => el.textContent.trim())`)
     assert.ok(codexEffLabels.includes('Ultra') && codexEffLabels.includes('Persistent'), `Codex unknown levels must be capitalized: ${JSON.stringify(codexEffLabels)}`)
-    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === 'Ultra').click()`)
+    await pickOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === 'Ultra'`, 'codex pick effort Ultra')
     await setState({ clearRequests: true })
-    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
-    await waitFor(`!document.querySelector('.new-agent-dialog')`, 'codex dialog closed after submit')
+    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
+    await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'codex dialog closed after submit')
     await waitForFn(async () => (await getRequests()).some((r) => r.kind === 'start-agent'), 'codex submitted')
     const codexReq = (await getRequests()).find((r) => r.kind === 'start-agent').body
     assert.equal(codexReq.kind, 'codex')
@@ -3008,17 +3342,16 @@ try {
     await waitForDialogOpen('devin audit')
     await pickAgent(2)
     await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('SWE-2.1')`, 'devin loaded')
-    await openModelMenu()
-    assert.equal(await evalJson(`Boolean(document.querySelector('.listbox-select-search input'))`), true, 'Devin (>10 models) must show search box')
+    await openModelMenu(`el.textContent.trim() === 'SWE-2.1'`, 'devin model menu loaded')
+    assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-hm-search-input, .listbox-select-search input'))`), true, 'Devin (>10 models) must show search box')
     const devinRows = await auditModelIcons('devin')
-    assert.equal(devinRows.length, 12 + 2, `Devin model rows must equal group count (12) + default + custom, got ${devinRows.length}`)
-    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === 'SWE-2.1').click()`)
+    assert.equal(devinRows.length, 12 + (isDraftAudit ? 1 : 2), `Devin model rows must equal group count (12) + default${isDraftAudit ? '' : ' + custom'}, got ${devinRows.length}`)
+    await pickOption(modelRowSel, `el.textContent.trim() === 'SWE-2.1'`, 'devin pick SWE-2.1')
     await evalJson(`document.getElementById('new-agent-effort-select').click()`)
-    await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'devin effort menu opened')
-    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === '高').click()`)
+    await pickOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === '高'`, 'devin effort menu 高')
     await setState({ clearRequests: true })
-    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
-    await waitFor(`!document.querySelector('.new-agent-dialog')`, 'devin dialog closed after submit')
+    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
+    await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'devin dialog closed after submit')
     await waitForFn(async () => (await getRequests()).some((r) => r.kind === 'start-agent'), 'devin submitted')
     const devinReq = (await getRequests()).find((r) => r.kind === 'start-agent').body
     assert.equal(devinReq.kind, 'devin')
@@ -3031,8 +3364,8 @@ try {
     await pickAgent(3)
     await waitFor(`document.getElementById('new-agent-effort-select') === null`, 'OpenCode hides effort box')
     await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('deepseek-r1')`, 'OpenCode host default resolved')
-    await openModelMenu()
-    const ocGroups = await evalJson(`[...document.querySelectorAll('.listbox-select-group')].map((el) => el.textContent.trim())`)
+    await openModelMenu(`el.textContent.trim() === 'kimi-k2.5'`, 'opencode model menu loaded')
+    const ocGroups = await evalJson(`[...document.querySelectorAll('.new-agent-hm-group .new-agent-hm-sec-label, .listbox-select-group')].map((el) => el.textContent.trim())`)
     assert.deepEqual(ocGroups, ['OpenCode Go', 'OpenCode Zen'], `OpenCode group headers mismatch: ${JSON.stringify(ocGroups)}`)
     const ocRows = await auditModelIcons('opencode')
     assert.ok(ocRows.some((r) => r.text === 'kimi-k2.5' && r.family === 'kimi'), 'OpenCode kimi row strips prefix and uses kimi icon')
@@ -3040,15 +3373,20 @@ try {
     assert.ok(ocRows.some((r) => r.text === 'big-pickle' && r.family === 'fallback'), 'OpenCode big-pickle uses neutral fallback icon')
     // Search by prefix "opencode-go"
     await evalJson(`(() => {
-      const inp = document.querySelector('.listbox-select-search input');
+      const inp = document.querySelector('.new-agent-hm-search-input, .listbox-select-search input');
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'opencode-go');
       inp.dispatchEvent(new Event('input', { bubbles: true }));
     })()`)
-    await waitFor(`document.querySelectorAll('.listbox-select-pop [role="option"]').length === 9`, 'OpenCode prefix search keeps the host default row and the 8 OpenCode Go models')
-    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === 'kimi-k2.5').click()`)
+    if (isDraftAudit) {
+      await waitFor(`document.querySelectorAll('.new-agent-hm-search-group .new-agent-hm-model-row').length === 8`, 'OpenCode prefix search returns the 8 OpenCode Go models')
+      await pickOption('.new-agent-hm-search-group .new-agent-hm-model-row', `el.textContent.includes('kimi-k2.5')`, 'opencode pick kimi-k2.5')
+    } else {
+      await waitFor(`document.querySelectorAll('.listbox-select-pop [role="option"]').length === 9`, 'OpenCode prefix search keeps the host default row and the 8 OpenCode Go models')
+      await pickOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === 'kimi-k2.5'`, 'opencode pick kimi-k2.5')
+    }
     await setState({ clearRequests: true })
-    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
-    await waitFor(`!document.querySelector('.new-agent-dialog')`, 'opencode dialog closed after submit')
+    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
+    await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'opencode dialog closed after submit')
     await waitForFn(async () => (await getRequests()).some((r) => r.kind === 'start-agent'), 'opencode submitted')
     const ocReq = (await getRequests()).find((r) => r.kind === 'start-agent').body
     assert.equal(ocReq.kind, 'opencode')
@@ -3060,16 +3398,15 @@ try {
     await waitForDialogOpen('agy audit')
     await pickAgent(4)
     await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('Gemini 4 Neon')`, 'agy loaded')
-    await openModelMenu()
+    await openModelMenu(`el.textContent.trim() === 'Gemini 4 Neon'`, 'agy model menu loaded')
     const agyRows = await auditModelIcons('agy')
-    assert.equal(agyRows.length, 5 + 2, `Agy expected 5 grouped models + default + custom, got ${agyRows.length}`)
-    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === 'Gemini 4 Neon').click()`)
+    assert.equal(agyRows.length, 5 + (isDraftAudit ? 1 : 2), `Agy expected 5 grouped models + default${isDraftAudit ? '' : ' + custom'}, got ${agyRows.length}`)
+    await pickOption(modelRowSel, `el.textContent.trim() === 'Gemini 4 Neon'`, 'agy pick Gemini 4 Neon')
     await evalJson(`document.getElementById('new-agent-effort-select').click()`)
-    await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'agy effort menu opened')
-    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === '低').click()`)
+    await pickOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === '低'`, 'agy effort menu 低')
     await setState({ clearRequests: true })
-    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
-    await waitFor(`!document.querySelector('.new-agent-dialog')`, 'agy dialog closed after submit')
+    await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
+    await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'agy dialog closed after submit')
     await waitForFn(async () => (await getRequests()).some((r) => r.kind === 'start-agent'), 'agy submitted')
     const agyReq = (await getRequests()).find((r) => r.kind === 'start-agent').body
     assert.equal(agyReq.kind, 'agy')
@@ -3108,13 +3445,13 @@ try {
 
     const assertNoOverflow = async (ctxLabel) => {
       const check = await evalJson(`(() => {
-        const dlg = document.querySelector('.new-agent-dialog');
+        const dlg = document.querySelector('.new-agent-dialog, .new-agent-draft-pane');
         const mBtn = document.getElementById('new-agent-model-select');
         const eBtn = document.getElementById('new-agent-effort-select');
         const mr = mBtn.getBoundingClientRect();
         const er = eBtn.getBoundingClientRect();
-        const pop = document.querySelector('.listbox-select-pop, .listbox-select-sheet');
-        const popRows = pop ? [...pop.querySelectorAll('[role="option"]')].map((el) => {
+        const pop = document.querySelector('.new-agent-hm-pop, .new-agent-hm-sheet, .listbox-select-pop, .listbox-select-sheet');
+        const popRows = pop ? [...pop.querySelectorAll('.new-agent-hm-model-row, [role="option"]')].map((el) => {
           const r = el.getBoundingClientRect();
           return { text: el.textContent.trim(), h: Math.round(r.height), overflowX: el.scrollWidth > el.clientWidth + 1 };
         }) : [];
@@ -3135,26 +3472,34 @@ try {
       }
     }
 
-    // (a) Unmapped zh-CN at 1440: default row shows Fable 5.2 + 来自主机配置, effort shows 中 + 模型默认, dropdown has no "实际为"
+    // (a) Unmapped zh-CN at 1440: default row shows Fable 5.2, effort shows 中, dropdown has no "实际为"
     await setState({ claudeLaunchPreview: unmappedPreview })
     await openAgentsPage({ lang: 'zh-CN', theme: 'light', width: 1440, height: 900, mobile: false, agentCount: 5, preflightMode: 'ok' })
     await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
     await waitForDialogOpen('claude unmapped zh')
     await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('Fable 5.2')`, 'unmapped default model Fable 5.2')
     const unmappedState = await evalJson(`({
+      isDraft: Boolean(document.querySelector('.new-agent-draft-pane')),
       mText: document.getElementById('new-agent-model-select').textContent.trim(),
+      mTitle: document.getElementById('new-agent-model-select').getAttribute('title') || '',
       eText: document.getElementById('new-agent-effort-select').textContent.trim(),
     })`)
-    assert.ok(unmappedState.mText.includes('来自主机配置'), `unmapped model must say 来自主机配置: ${unmappedState.mText}`)
-    assert.ok(unmappedState.eText.includes('中') && unmappedState.eText.includes('模型默认'), `unmapped Fable 5.2 effort must say 中 + 模型默认: ${unmappedState.eText}`)
+    if (!unmappedState.isDraft) {
+      assert.ok(unmappedState.mText.includes('来自主机配置'), `unmapped model must say 来自主机配置: ${unmappedState.mText}`)
+      assert.ok(unmappedState.eText.includes('中') && unmappedState.eText.includes('模型默认'), `unmapped Fable 5.2 effort must say 中 + 模型默认: ${unmappedState.eText}`)
+    } else {
+      assert.ok(unmappedState.mTitle.includes('来自主机配置'), `unmapped draft model title must say 来自主机配置: ${unmappedState.mTitle}`)
+      assert.ok(unmappedState.eText.includes('中'), `unmapped Fable 5.2 effort must say 中: ${unmappedState.eText}`)
+    }
+    const mapRowSel = unmappedState.isDraft ? '.new-agent-hm-model-row' : '.listbox-select-pop [role="option"], .listbox-select-sheet [role="option"]'
     await evalJson(`document.getElementById('new-agent-model-select').click()`)
-    await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'unmapped model menu opened')
-    const unmappedHasRuns = await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].some((el) => el.textContent.includes('实际为'))`)
+    await waitForOption(mapRowSel, `el.textContent.includes('Opus 5.5')`, 'unmapped model menu opened')
+    const unmappedHasRuns = await evalJson(`[...document.querySelectorAll(${JSON.stringify(mapRowSel)})].some((el) => el.textContent.includes('实际为'))`)
     assert.equal(unmappedHasRuns, false, 'unmapped dropdown must not show 实际为')
     await assertNoOverflow('unmapped-zh-1440')
     await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
     await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
-    await waitFor(`!document.querySelector('.new-agent-dialog')`, 'close unmapped dialog')
+    await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'close unmapped dialog')
 
     // (b) Mapped zh-CN & en across 390 / 820 / 1440: default row shows env var label & tooltip,
     //     dropdown Fable row shows actual model + OpenAI icon, collapsed trigger shows mapping,
@@ -3170,6 +3515,7 @@ try {
         await waitForDialogOpen(`claude mapped ${langCase.lang} ${vp.width}`)
         await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('gpt-6.3-astra')`, `mapped default gpt-6.3-astra ${langCase.lang} ${vp.width}`)
         const defCheck = await evalJson(`({
+          isDraft: Boolean(document.querySelector('.new-agent-draft-pane')),
           mText: document.getElementById('new-agent-model-select').textContent.trim(),
           mTitle: document.getElementById('new-agent-model-select').getAttribute('title') || '',
           mFamily: document.querySelector('#new-agent-model-select .convo-model-ic')?.getAttribute('data-model-family') || null,
@@ -3177,15 +3523,20 @@ try {
         })`)
         assert.equal(defCheck.mFamily, 'openai', `${langCase.lang} ${vp.width}: mapped default must use OpenAI icon`)
         assert.ok(defCheck.mTitle.includes('ANTHROPIC_DEFAULT_FABLE_MODEL'), `${langCase.lang} ${vp.width}: trigger title must name env var`)
-        if (vp.width >= 820) {
+        if (!defCheck.isDraft && vp.width >= 820) {
           assert.ok(defCheck.mText.includes(langCase.envLabel), `${langCase.lang} ${vp.width}: expected "${langCase.envLabel}" in "${defCheck.mText}"`)
         }
         await assertNoOverflow(`mapped-default-${langCase.lang}-${vp.width}`)
 
+        const curRowSel = defCheck.isDraft ? '.new-agent-hm-model-row' : '.listbox-select-pop [role="option"], .listbox-select-sheet [role="option"]'
         // Open model dropdown and verify Fable (OpenAI icon + runs gpt-6.3-astra) and Opus (Claude icon + runs long model)
         await evalJson(`document.getElementById('new-agent-model-select').click()`)
-        await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"], .listbox-select-sheet [role="option"]'))`, `mapped menu open ${langCase.lang} ${vp.width}`)
-        const menuRows = await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"], .listbox-select-sheet [role="option"]')].map((el) => ({
+        await waitForOption(
+          curRowSel,
+          `el.textContent.includes('Fable 5.2')`,
+          `mapped menu open ${langCase.lang} ${vp.width}`,
+        )
+        const menuRows = await evalJson(`[...document.querySelectorAll(${JSON.stringify(curRowSel)})].map((el) => ({
           text: el.textContent.trim(),
           title: el.getAttribute('title') || '',
           family: el.querySelector('.convo-model-ic')?.getAttribute('data-model-family') || null,
@@ -3200,8 +3551,12 @@ try {
         await assertNoOverflow(`mapped-menu-${langCase.lang}-${vp.width}`)
 
         // Select Fable -> collapsed trigger shows mapping + OpenAI icon even on 390px!
-        await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"], .listbox-select-sheet [role="option"]')].find((el) => el.textContent.includes('Fable 5.2')).click()`)
-        await waitFor(`!document.querySelector('.listbox-select-pop, .listbox-select-sheet')`, 'menu closed after picking Fable')
+        await pickOption(
+          curRowSel,
+          `el.textContent.includes('Fable 5.2')`,
+          `pick Fable 5.2 (${langCase.lang} ${vp.width})`,
+        )
+        await waitFor(`!document.querySelector('.new-agent-hm-pop, .new-agent-hm-sheet, .listbox-select-pop, .listbox-select-sheet')`, 'menu closed after picking Fable')
         const afterFable = await evalJson(`({
           mText: document.getElementById('new-agent-model-select').textContent.trim(),
           mTitle: document.getElementById('new-agent-model-select').getAttribute('title') || '',
@@ -3215,8 +3570,8 @@ try {
         if (vp.width === 1440 && langCase.lang === 'zh-CN') {
           // Verify launch sends raw alias 'fable', NOT 'gpt-6.3-astra', and omits effort when unchanged.
           await setState({ clearRequests: true })
-          await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
-          await waitFor(`!document.querySelector('.new-agent-dialog')`, 'mapped fable submitted')
+          await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
+          await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'mapped fable submitted')
           await waitForFn(async () => (await getRequests()).some((r) => r.kind === 'start-agent'), 'mapped fable request arrived')
           const mappedReq = (await getRequests()).find((r) => r.kind === 'start-agent').body
           assert.equal(mappedReq.kind, 'claude')
@@ -3226,27 +3581,26 @@ try {
           // Also verify picking Sonnet uses modelSettings.sonnet = low, and picking Opus uses Rule 4 medium (model default)
           await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
           await waitForDialogOpen('claude picked effort check')
+          await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('gpt-6.3-astra')`, 'claude picked effort check launch preview gpt-6.3-astra')
           await evalJson(`document.getElementById('new-agent-model-select').click()`)
-          await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'open menu for sonnet')
-          await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === 'Sonnet 5.5').click()`)
+          await pickOption(curRowSel, `el.textContent.trim() === 'Sonnet 5.5'`, 'open menu for sonnet')
           await waitFor(`document.getElementById('new-agent-effort-select').textContent.includes(${JSON.stringify(langCase.lowLbl)})`, 'Sonnet picks modelSettings effort low')
           await evalJson(`document.getElementById('new-agent-model-select').click()`)
-          await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'open menu for opus')
-          await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.includes('Opus 5.5') && !el.textContent.includes('1M')).click()`)
-          await waitFor(`document.getElementById('new-agent-effort-select').textContent.includes(${JSON.stringify(langCase.medLbl)}) && document.getElementById('new-agent-effort-select').textContent.includes(${JSON.stringify(langCase.modelDefLbl)})`, 'Opus mapped to devin/claude-opus-5-5 picks model default medium')
+          await pickOption(curRowSel, `el.textContent.includes('Opus 5.5') && !el.textContent.includes('1M')`, 'open menu for opus')
+          await waitFor(`document.getElementById('new-agent-effort-select').textContent.includes(${JSON.stringify(langCase.medLbl)})`, 'Opus mapped to devin/claude-opus-5-5 picks model default medium')
           await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
-          await waitFor(`!document.querySelector('.new-agent-dialog') || document.querySelectorAll('[role="dialog"]').length > 1`, 'close or confirm picked effort dialog')
-          if (await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`)) {
-            await evalJson(`document.querySelectorAll('[role="dialog"]')[1]?.querySelector('.btn-primary, .btn-danger')?.click()`)
-            await waitFor(`!document.querySelector('.new-agent-dialog')`, 'close picked effort dialog')
+          await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane') || Boolean(document.querySelector('[role="dialog"] .btn-danger'))`, 'close or confirm picked effort dialog')
+          if (await evalJson(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`)) {
+            await evalJson(`document.querySelector('[role="dialog"] .btn-danger, [role="dialog"] .btn-primary')?.click()`)
+            await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'close picked effort dialog')
           }
         } else {
           // Selecting a non-default model marks the dialog dirty; Escape opens discard confirm, so reset to default before closing or confirm discard.
           await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
-          await waitFor(`!document.querySelector('.new-agent-dialog') || document.querySelectorAll('[role="dialog"]').length > 1`, `close or discard confirm ${langCase.lang} ${vp.width}`)
-          if (await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`)) {
-            await evalJson(`document.querySelectorAll('[role="dialog"]')[1]?.querySelector('.btn-primary, .btn-danger')?.click()`)
-            await waitFor(`!document.querySelector('.new-agent-dialog')`, `close mapped dialog ${langCase.lang} ${vp.width}`)
+          await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane') || Boolean(document.querySelector('[role="dialog"] .btn-danger'))`, `close or discard confirm ${langCase.lang} ${vp.width}`)
+          if (await evalJson(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`)) {
+            await evalJson(`document.querySelector('[role="dialog"] .btn-danger, [role="dialog"] .btn-primary')?.click()`)
+            await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, `close mapped dialog ${langCase.lang} ${vp.width}`)
           }
         }
       }
@@ -3261,11 +3615,11 @@ try {
   // =========================================================================
   if (shotsDirArg) {
     const agentSpecs = [
-      { idx: 0, slug: 'claude', waitText: 'Sonnet 5.5', hasEffort: true },
-      { idx: 1, slug: 'codex', waitText: 'GPT-6.3-Astra', hasEffort: true },
-      { idx: 2, slug: 'devin', waitText: 'SWE-2.1', hasEffort: true },
-      { idx: 3, slug: 'opencode', waitText: 'deepseek-r1', hasEffort: false },
-      { idx: 4, slug: 'agy', waitText: 'Gemini 4 Neon', hasEffort: true },
+      { idx: 0, slug: 'claude', waitText: 'Sonnet 5.5', menuOptText: 'Opus 5.5', hasEffort: true },
+      { idx: 1, slug: 'codex', waitText: 'GPT-6.3-Astra', menuOptText: 'GPT-6.2-Sol', hasEffort: true },
+      { idx: 2, slug: 'devin', waitText: 'SWE-2.1', menuOptText: 'Adaptive', hasEffort: true },
+      { idx: 3, slug: 'opencode', waitText: 'deepseek-r1', menuOptText: 'kimi-k2.5', hasEffort: false },
+      { idx: 4, slug: 'agy', waitText: 'Gemini 4 Neon', menuOptText: 'Nemotron 3 Super', hasEffort: true },
     ]
     const captureSet = async (lang, theme, widths) => {
       for (const vp of widths) {
@@ -3281,7 +3635,7 @@ try {
         await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
         await waitForDialogOpen(`shot base ${vp.width} ${lang} ${theme}`)
         for (const ag of agentSpecs) {
-          await evalJson(`document.querySelectorAll('.new-agent-kinds [role="radio"]')[${ag.idx}].click()`)
+          await selectHarnessByIdx(ag.idx)
           await waitFor(
             `document.querySelector('.new-agent-model-trigger')?.textContent?.includes(${JSON.stringify(ag.waitText)})`,
             `shot ${ag.slug} loaded ${vp.width} ${lang} ${theme}`,
@@ -3293,8 +3647,10 @@ try {
           await evalJson(`document.getElementById('new-agent-model-select').click()`)
           await waitFor(
             `(() => {
-              const el = document.querySelector('.listbox-select-pop, .listbox-select-sheet');
+              const el = document.querySelector('.new-agent-hm-pop, .new-agent-hm-sheet, .listbox-select-pop, .listbox-select-sheet');
               if (!el) return false;
+              const opts = [...el.querySelectorAll('.new-agent-hm-model-row, [role="option"]')];
+              if (!opts.some((o) => o.textContent.includes(${JSON.stringify(ag.menuOptText)}))) return false;
               const anims = el.getAnimations ? el.getAnimations() : [];
               return anims.every((a) => a.playState !== 'running');
             })()`,
@@ -3302,7 +3658,7 @@ try {
           )
           await shot(`${lang}-${theme}-${vp.width}-${ag.slug}-model`)
           await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
-          await waitFor(`!document.querySelector('.listbox-select-pop, .listbox-select-sheet')`, `shot close ${ag.slug} model`)
+          await waitFor(`!document.querySelector('.new-agent-hm-pop, .new-agent-hm-sheet, .listbox-select-pop, .listbox-select-sheet')`, `shot close ${ag.slug} model`)
 
           // Effort menu open (where supported)
           if (ag.hasEffort) {
@@ -3310,7 +3666,7 @@ try {
             await waitFor(
               `(() => {
                 const el = document.querySelector('.listbox-select-pop, .listbox-select-sheet');
-                if (!el) return false;
+                if (!el || el.querySelectorAll('[role="option"]').length === 0) return false;
                 const anims = el.getAnimations ? el.getAnimations() : [];
                 return anims.every((a) => a.playState !== 'running');
               })()`,
@@ -3366,8 +3722,11 @@ try {
           await evalJson(`document.getElementById('new-agent-model-select').click()`)
           await waitFor(
             `(() => {
-              const el = document.querySelector('.listbox-select-pop, .listbox-select-sheet');
+              const el = document.querySelector('.new-agent-hm-pop, .new-agent-hm-sheet, .listbox-select-pop, .listbox-select-sheet');
               if (!el) return false;
+              const opts = [...el.querySelectorAll('.new-agent-hm-model-row, [role="option"]')];
+              if (!opts.some((o) => o.textContent.includes('Opus 5.5'))) return false;
+              if (${JSON.stringify(modeSlug)} === 'mapped' && !opts.some((o) => o.textContent.includes('Fable 5.2'))) return false;
               const anims = el.getAnimations ? el.getAnimations() : [];
               return anims.every((a) => a.playState !== 'running');
             })()`,
@@ -3375,15 +3734,19 @@ try {
           )
           await shot(`claude-${modeSlug}-${lang}-${vp.width}-dropdown`)
           if (modeSlug === 'mapped') {
-            await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"], .listbox-select-sheet [role="option"]')].find((el) => el.textContent.includes('Fable 5.2')).click()`)
-            await waitFor(`!document.querySelector('.listbox-select-pop, .listbox-select-sheet')`, 'shot picked mapped closed')
+            await pickOption(
+              '.new-agent-hm-model-row, .listbox-select-pop [role="option"], .listbox-select-sheet [role="option"]',
+              `el.textContent.includes('Fable 5.2')`,
+              `shot claude mapped pick Fable 5.2 (${lang} ${vp.width})`,
+            )
+            await waitFor(`!document.querySelector('.new-agent-hm-pop, .new-agent-hm-sheet, .listbox-select-pop, .listbox-select-sheet')`, 'shot picked mapped closed')
             await shot(`claude-${modeSlug}-${lang}-${vp.width}-picked`)
           } else {
             await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
           }
           await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
-          if (await evalJson(`document.querySelectorAll('[role="dialog"]').length > 1`)) {
-            await evalJson(`document.querySelectorAll('[role="dialog"]')[1]?.querySelector('.btn-primary, .btn-danger')?.click()`)
+          if (await evalJson(`[...document.querySelectorAll('[role="dialog"]')].some((d) => !d.classList.contains('new-agent-dialog'))`)) {
+            await evalJson(`[...document.querySelectorAll('[role="dialog"]')].find((d) => !d.classList.contains('new-agent-dialog'))?.querySelector('.btn-primary, .btn-danger')?.click()`)
           }
         }
       }

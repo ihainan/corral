@@ -672,6 +672,7 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     workspaceRef,
     pickKey,
     activeRef,
+    workbenchActiveRef: { current: true },
     named,
     stack: false,
     screen: 'chat',
@@ -811,6 +812,10 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     trimAnsiLines: (ls) => ls,
     uniformAnsiBg: () => undefined,
     readNoticeDialog: noticeMod.readNoticeDialog,
+    readAgyQuotaLimitDialog: () => null,
+    plainLinesOf: (txt) => (txt || '').split('\n'),
+    agyQuotaOptLabel: (raw) => raw,
+    agyQuotaOptDesc: (raw) => raw,
     renderLinked: (txt) => txt,
     noticeLabel: (a) => a.hint,
     keyWord: (k) => k,
@@ -915,6 +920,13 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
   const copyShortcutMod = await import(
     `data:text/javascript;base64,${Buffer.from(
       ts.transpileModule(copyShortcutSrc, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText,
+    ).toString('base64')}`
+  )
+  const paneLeaseMod = await import(
+    `data:text/javascript;base64,${Buffer.from(
+      ts.transpileModule(readSrc('../src/terminal/paneLeasePolicy.ts'), {
+        compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+      }).outputText,
     ).toString('base64')}`
   )
   assert.equal('isUserTerminalInput' in paneWsMod, false, 'paneWsMsg.ts must not classify PTY bytes')
@@ -1023,10 +1035,24 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     isActiveTerminalStatus: () => true,
     setLeaveGuardTerminal: () => {},
     classifyPaneWsMessage: paneWsMod.classifyPaneWsMessage,
+    applyPaneLeaseEvent: paneLeaseMod.applyPaneLeaseEvent,
+    canTransmitPaneAction: paneLeaseMod.canTransmitPaneAction,
+    describePaneLeaseBanner: paneLeaseMod.describePaneLeaseBanner,
+    initialPaneLease: (tabActive = true) => ({
+      ...paneLeaseMod.initialPaneLease(tabActive),
+      lease: 'control',
+      lastEffectiveLease: 'control',
+      hasActiveController: true,
+    }),
+    isTerminalAutoReplyPayload: paneLeaseMod.isTerminalAutoReplyPayload,
+    shouldRequestReadonlyOnConnect: paneLeaseMod.shouldRequestReadonlyOnConnect,
     terminalCtrlEnterBytes: sendNowMod.terminalCtrlEnterBytes,
     remeasureTerminalOnFontLoad: () => () => {},
+    createHoverMouseCoalescer: termKeepMod.createHoverMouseCoalescer,
     createTerminalKeyGate: termKeepMod.createTerminalKeyGate,
+    isNoButtonHoverMouseReport: termKeepMod.isNoButtonHoverMouseReport,
     isTerminalBeforeInput: termKeepMod.isTerminalBeforeInput,
+    isTerminalMouseOrFocusReport: termKeepMod.isTerminalMouseOrFocusReport,
     paneFocusAction: () => 'none',
     shouldResizePty: () => false,
     modalShown: () => false,

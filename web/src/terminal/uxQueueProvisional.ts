@@ -8,6 +8,7 @@ import {
 } from './newAgentPolicy'
 import {
   camesAfter,
+  hasAgyTrayStructuredPics,
   isCommand,
   matchMergedSent,
   matchesLineSeparatedMergedGroup,
@@ -336,11 +337,11 @@ export function buildUserEntrySubmissions(entries: readonly ConvoEntryLike[]): S
         ts: e.ts,
         text,
         ...(hasStructuredImagePath ? { imagePaths: orderedPics } : {}),
-        ...(hasMixedImageSources
+        ...(structuredPics.length > 0
           ? {
               inlineImagePaths: inlinePics,
               structuredImagePaths: structuredPics,
-              hasMixedImageSources: true,
+              ...(hasMixedImageSources ? { hasMixedImageSources: true } : {}),
             }
           : {}),
         ...(truncated ? { truncated: true } : {}),
@@ -699,14 +700,13 @@ export function reconcileStrongSent<P extends PendingSentLike>(input: {
           : sentMembers
       for (const q of resolvedSent) {
         goneIds.add(q.id)
-        if (
-          isMerged ||
-          checkSame(m.s, q) ||
-          sameSubmissionMessage(m.s, q.text)
-        ) {
+        const exactSame = isMerged || checkSame(m.s, q) || sameSubmissionMessage(m.s, q.text)
+        const unprotectedAgyTray =
+          q.was === undefined && !q.unknownResult && hasAgyTrayStructuredPics(m.s)
+        if (exactSame || unprotectedAgyTray) {
           arrivedIds.add(q.id)
           anyArrived = true
-          if (q.was !== undefined) {
+          if (exactSame && q.was !== undefined) {
             clearDraftIds.add(q.id)
           }
         }

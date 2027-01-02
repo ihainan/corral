@@ -285,20 +285,31 @@ type StartOptions struct {
 	// SessionID, when non-empty, requests preserving a previously generated
 	// random session ID (e.g. when restoring an open_tabs record after a
 	// gateway restart). Ignored if malformed or already in use/reserved.
-	SessionID     string
-	Cols, Rows    int
-	Persistence   string // "none", "tmux" or "herdr"
-	TmuxSession   string // validated by the caller: 1..256 UTF-8 bytes, no control chars
-	TmuxSessionID string // optional immutable tmux #{session_id} (e.g. "$0")
-	TmuxSocket    string // optional host tmux socket (-L name or -S /abs/path; "" = default)
-	HerdrSession  string // validated by the caller; "" attaches herdr's default session
-	DisplayName   string // optional Corral display name (e.g. saved herdr alias)
+	SessionID       string
+	Cols, Rows      int
+	Persistence     string // "none", "tmux" or "herdr"
+	TmuxSession     string // validated by the caller: 1..256 UTF-8 bytes, no control chars
+	TmuxSessionID   string // optional immutable tmux #{session_id} (e.g. "$0")
+	TmuxServerPID   string // optional verified tmux server #{pid} for AttachByIdentity
+	TmuxSocketPath  string // optional verified tmux runtime #{socket_path} for AttachByIdentity
+	TmuxSocket      string // optional host tmux socket (-L name or -S /abs/path; "" = default)
+	HerdrSession    string // validated by the caller; "" attaches herdr's default session
+	HerdrSocketPath string // optional verified herdr socket path for AttachByIdentity
+	HerdrSessionDir string // optional verified herdr session directory for AttachByIdentity
+	DisplayName     string // optional Corral display name (e.g. saved herdr alias)
+	// AttachByIdentity, combined with AttachOnly, uses the identity-verified
+	// attach command (TmuxAttachByIDCommand / HerdrAttachByIdentityCommand) so
+	// attaching an observed session fails cleanly if the original remote
+	// instance vanished instead of spawning a new session.
+	AttachByIdentity bool
 	// TmuxNew starts TmuxSession as a new session: it fails if one of that
 	// name exists, instead of attaching it.
 	TmuxNew bool
 	// NoMux records that this plain shell was opened because tmux/herdr is not
 	// installed on the host.
 	NoMux bool
+	// Ephemeral marks non-saved-host terminal sessions excluded from agent discovery (retained for struct/API compatibility).
+	Ephemeral bool
 	// HostConfig fingerprints the host settings the connection was made with,
 	// so a session is only reused while the host still describes it.
 	HostConfig string
@@ -495,7 +506,9 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		}
 		switch opt.Persistence {
 		case "tmux":
-			if opt.AttachOnly {
+			if opt.AttachOnly && opt.AttachByIdentity && opt.TmuxSessionID != "" {
+				err = sess.Start(TmuxAttachByIDCommand(opt.TmuxSessionID, opt.TmuxServerPID, opt.TmuxSocketPath, opt.TmuxSocket))
+			} else if opt.AttachOnly {
 				err = sess.Start(tmuxAttachStartCommand(opt.TmuxSession, opt.TmuxSessionID, opt.TmuxSocket))
 			} else if opt.TmuxNew && opt.AutoFallback {
 				err = sess.Start(tmuxAutoNewStartCommand(opt.TmuxSession, fallbackNonce, opt.TmuxSocket))
@@ -505,7 +518,9 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 				err = sess.Start(tmuxStartCommand(opt.TmuxSession, opt.TmuxSessionID, fallbackNonce, opt.TmuxSocket))
 			}
 		case "herdr":
-			if opt.AttachOnly {
+			if opt.AttachOnly && opt.AttachByIdentity && opt.HerdrSocketPath != "" {
+				err = sess.Start(HerdrAttachByIdentityCommand(opt.HerdrSession, opt.HerdrSocketPath, opt.HerdrSessionDir))
+			} else if opt.AttachOnly {
 				err = sess.Start(HerdrAttachCommand(opt.HerdrSession))
 			} else if opt.AutoFallback {
 				err = sess.Start(herdrAutoStartCommand(opt.HerdrSession, opt.FallbackTmuxSession, fallbackNonce, opt.FallbackTmuxSocket))
@@ -524,7 +539,7 @@ func (m *Manager) Start(ctx context.Context, res *Reservation, owner, hostID int
 		pumps := &sync.WaitGroup{}
 		s := &Session{
 			ID: sessionID, BufEpoch: newID()[:16], OwnerID: owner, HostID: hostID, HostName: hostName, Created: time.Now(), HostConfig: opt.HostConfig,
-			Persistence: opt.Persistence, TmuxSession: opt.TmuxSession, TmuxSessionID: opt.TmuxSessionID, TmuxSocket: opt.TmuxSocket, HerdrSession: opt.HerdrSession, DisplayName: opt.DisplayName, NoMux: opt.NoMux,
+			Persistence: opt.Persistence, TmuxSession: opt.TmuxSession, TmuxSessionID: opt.TmuxSessionID, TmuxServerPID: opt.TmuxServerPID, TmuxSocketPath: opt.TmuxSocketPath, TmuxSocket: opt.TmuxSocket, HerdrSession: opt.HerdrSession, HerdrSocketPath: opt.HerdrSocketPath, HerdrSessionDir: opt.HerdrSessionDir, DisplayName: opt.DisplayName, NoMux: opt.NoMux, Ephemeral: opt.Ephemeral,
 			client: client, ssh: sess, stdin: stdin, input: input,
 			buf: newRing(ringSize), subs: map[*Sub]struct{}{}, state: StateRunning, connGen: 1, connStop: connStop,
 			cols: cols, rows: rows, ptySize: [2]int{cols, rows}, winch: sess.WindowChange, idleSince: time.Now(), finished: make(chan struct{}), uploads: make(chan struct{}, 2),

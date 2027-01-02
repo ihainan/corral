@@ -1,31 +1,84 @@
 import { useTaskAsked } from '../terminal/bgTaskOpen'
 import { memo, useCallback, useContext, Activity, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
-import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, RotateCcw, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Trash2, Unlink } from 'lucide-react'
+import { createPortal } from 'react-dom'
+import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, Check, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, ExternalLink, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, RotateCcw, RotateCw, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Trash2, Unlink } from 'lucide-react'
 import { isBusyErrorCode, isPaneOwnershipErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
 import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKeys'
 import { formatComposerSendTip, resolveComposerSendTips, resolveComposerStopAttrs, resolveComposerStopPlacement } from '../terminal/composerSendTip'
 import { ComposerActionBtn } from '../terminal/ComposerActionBtn'
 import { api, ApiError, authGen, errorText, onAuthChange, uploadFile, type Host, type SessionInfo } from '../api'
+import {
+  clearActiveColdStartCorraldSteps,
+  getActiveColdStartCorraldStep,
+  setActiveColdStartCorraldStep,
+  subscribeColdStartCorraldStep,
+  type ActiveColdStartCorraldStep,
+} from '../corraldLogic'
+
+onAuthChange(() => clearActiveColdStartCorraldSteps())
+import { randomUUID } from '../lib/uuid'
 import { registerReloadBlocker } from '../leaveGuard'
 import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRetry'
-import { useConnect } from '../connect'
+import { estimateSize, useConnect } from '../connect'
+import { isObservedSession, observedSourceLabel } from '../terminal/observerDeltaLogic'
+import type { InboxLiveBinding } from '../terminal/InboxDetailPane'
+import type { InboxReturnOrigin } from '../terminal/InboxReturnBar'
+import type { InboxOpenWorkbenchMeta, InboxReturnExpectedItem } from '../terminal/InboxWorkspaceView'
+import { HostProjectTree } from '../terminal/HostProjectTree'
+import {
+  DEFAULT_SNOOZE_MS,
+  buildInboxV2Projection,
+  canonicalInboxServerKey,
+  lookupInboxPersistedState,
+  resolveInboxDeepLink,
+  type InboxAgentInput,
+  type InboxFilterKind,
+  type InboxQueueItem,
+  type InboxTabKind,
+} from '../terminal/inboxPolicy'
+import type { HostTreeAgentInput } from '../terminal/hostTreePolicy'
+import { refreshInboxState, snoozeInboxAgent, useInboxStore } from '../terminal/inboxStore'
 import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptyState, pickHerdrReadyHosts, pickInstallHerdrTarget, pickPlainSessionHostIds, plainOnlyNeedsMuxInstall } from '../terminal/accessHint'
+import { filterWorkbenchSessions } from './m1HostAccessLogic'
 import { classifyMissingAgentView } from '../terminal/agentMissingState'
 import { diagIssueKey, hostDiagnosticsHref, pickAgentsEmptyDiagHint, pickConvoUnsupportedDiagHint } from '../terminal/hostDiagnostics'
-import { AppLink } from '../components/AppLink'
+import { AppLink, openInNewTab } from '../components/AppLink'
 import { useSession } from '../app'
-import { getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
+import { getI18nRev, getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
 import { navigate, onNavigate } from '../router'
-import { consumeAlertAnswerError, heldOpen, onAlertAnswerError, onHeldOpen, onOpenRequest, takeHeld } from '../notifyopen'
+import { consumeAlertAnswerError, heldOpen, onAlertAnswerError, onHeldOpen, onOpenRequest, setAgentsWindowProbe, takeHeld } from '../notifyopen'
 import { offerAlerts } from '../push'
-import { isDark, maxPinned, refreshChromeColor, setChromeColor, setPrefs, usePrefs } from '../prefs'
+import { isDark, maxPinned, refreshChromeColor, setChromeColor, setPrefs, usePrefs, getPrefs } from '../prefs'
+import { isAgentsWorkbenchPath, primaryNavHref } from '../routePolicy'
+import { CorralMascot } from '../components/CorralMascot'
+import {
+  AUTO_SEND_ACTIVE_WINDOW_MS,
+  AUTO_SEND_RETRY_DELAY_MS,
+  createFreshDraftState,
+  FIRST_MSG_REFRESH_DELAYS_MS,
+  FIRST_MSG_SESSION_REFRESH_DELAYS_MS,
+  hasUnsavedDraftContent,
+  isDraftTabKey,
+  isPendingAutoSendActive,
+  isTransientAutoSendStartupError,
+  makeDraftTabKey,
+  matchesPinnedAutoSendBind,
+  shouldRetryAutoSend,
+  type DraftTabSnapshot,
+  type PendingAutoSendRecord,
+} from '../terminal/draftTabPolicy'
+import {
+  readMobileAgentsView,
+  shouldShowMobileNewAgentFab,
+  writeMobileAgentsView,
+  type MobileAgentsView,
+} from '../terminal/mobileRoundTripPolicy'
 import { local } from '../storage'
-import { CLOSE_MENUS, Confirm, copyText, Dialog, Menu, useToast, type MenuItem, type ToastAction } from '../components/ui'
-import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
+import { CLOSE_MENUS, Confirm, copyText, Dialog, isModalBackdropOpen, Menu, MenuLayer, useFocusTrap, useToast, type MenuItem, type ToastAction } from '../components/ui'
 import { CorraldSideBannerContext, useCorraldHintController } from '../components/CorraldHintBanner'
 import { chromeVars, corralDark, corralLight } from '../terminal/themes'
-import { HostHistoryDialog, hostHistorySupported } from '../terminal/hostHistory'
+import { hostHistorySupported } from '../terminal/hostHistoryPolicy'
 import { CardNotice, invalidateClaudeCardScope, useClaudeCard, type ClaudeCard } from '../terminal/cardNotice'
 import { attachedIn, getDraft, keepDraft, keepPaste, keepSent, keptSent, showDraft, subscribeDraftKey, unsendable } from '../terminal/drafts'
 import { canUpgradePaneLessDraftKey, migrateDraftOnKeyChange, resolveComposerNonEmpty, selectPrefetchTargets, type ComposerController } from '../terminal/composerController'
@@ -34,8 +87,7 @@ import { geminiPath, shellPath, type LineSpan } from '../terminal/paths'
 import type { DockSink } from '../terminal/dock'
 import { useCompletion } from '../terminal/Completion'
 import { PanelWindow } from '../terminal/PanelWindow'
-import { DraftCard } from '../terminal/DraftCard'
-import { AgyProactiveFeedbackCard, AgyWorkspaceTrustCard } from '../terminal/AgyNativeCards'
+import { AgyProactiveFeedbackCard, AgyWorkspaceTrustCard, type AgySurveyChoice } from '../terminal/AgyNativeCards'
 import { convoTarget, herdrTarget, InlineReply } from '../terminal/ReplyDialog'
 import { classifyAgySlashCommand, type AgyRunsKind } from '../terminal/agySlash'
 import { resolveOpenTerminalPane } from '../terminal/readonlyApprovalLogic'
@@ -46,14 +98,14 @@ import type { PushApprovalReceipt } from '../terminal/pushEventsLogic'
 import { choiceText } from '../terminal/askText'
 import { ApprovalStatusIcon, ApprovalStatusRow, outcomeTextFor, StructuredPermissionStack, useActivePermissionOutcome } from '../terminal/structuredPermCard'
 import { activeHeldPermissionRequests, isFallbackOutcome, isSubagentPermissionRequest, latestConvoEntryMs, mergeSubagentPermRequests, sameStructuredSessionCtx, shouldSuppressScreenCard } from '../terminal/structuredPermLogic'
-import { SessionOpDialog, type SessionOp } from '../terminal/sessionOps'
-import { askNewAgent, NEW_AGENT, NewAgentDialog, takeNewAgentAsk, type NewAgentAsk, type NewSubagentParent } from '../terminal/newAgent'
-import { type CodexRewind, ForkDialog, LinkParentDialog, type LinkPane, RenameDialog, type RenameTarget, RewindDialog, type RewindTarget } from '../terminal/agentOps'
+import type { SessionOp } from '../terminal/sessionOps'
+import { askNewAgent, hasPendingNewAgentAsk, NEW_AGENT, takeNewAgentAsk, type NewAgentAsk, type NewSubagentParent } from '../terminal/newAgentIntent'
+import type { CodexRewind, LinkPane, RenameTarget, RewindTarget } from '../terminal/agentOps'
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
 import { agentWho, ChimeCounter, chime, countsOf } from '../terminal/chime'
-import { AgentList, AgentSidePane, BROADCAST_AGENTS, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerHiddenCtx, ComposerModelSlot, ConversationView, glanceOf, holdSideScroll, showConvoSidebar, waitKindOfKept, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
-import { BroadcastDialog, type BroadcastTargetOption } from '../terminal/BroadcastDialog'
+import { AgentList, AgentSidePane, BROADCAST_AGENTS, GlobalQuotaOverviewChip, IdleExpandedScopeProvider, SEARCH_FROM, CODEX_EFFORTS, ComposerEnvSlotOf, ComposerEnvTrailingSlot, ComposerHiddenCtx, ComposerModelSlot, ConversationView, WB_SIDE_DRAWER_EVENT, glanceOf, holdSideScroll, isInlineTermViewShown, readConvoSideFolded, setInlineTermViewShown, showConvoSidebar, subscribeInlineTermViews, waitKindOfKept, writeConvoSideFolded, type ConvoAgent, type ConvoLineageBar, type ConvoListRow, type ConvoPending, type ConvoWent, type FileActs, type ModelOpt } from '../terminal/Conversation'
+import type { BroadcastTargetOption } from '../terminal/BroadcastDialog'
 import {
   broadcastIdentityFromBind,
   broadcastIdentityHasProcess,
@@ -67,24 +119,87 @@ import { classifyConversationSendError, describeConversationRefusal, postConvers
 import { formatAgentTargetKey } from '../components/inPageAlertSuppress'
 import { canSwitchEffort, canSwitchModel, isOpenCodeModelPendingSession } from '../terminal/modelChipPolicy'
 import { saveTranslateConfig, useTranslateConfig } from '../terminal/thoughtTranslate'
-import { FilesDialog } from '../terminal/FilesDialog'
-import { PortsDialog } from '../terminal/PortsDialog'
-import { ShareDialog } from '../terminal/ShareDialog'
 import { useCode } from '../terminal/CodeDialog'
-import { isLogPic, logPic, lookAt, PictureDialog, useDownload } from '../terminal/picture'
-import { IMAGE_EXT, TextPreview } from '../terminal/textPreview'
+
+import { LazyDialogSlot, lazyRetry } from '../components/lazyDialog'
+
+const ColdStartHostCard = lazyRetry(() => import('../components/ColdStartHostCard').then((m) => ({ default: m.ColdStartHostCard })))
+const HerdrInstallDialog = lazyRetry(() => import('../components/HerdrInstallDialog').then((m) => ({ default: m.HerdrInstallDialog })))
+const BroadcastDialog = lazyRetry(() => import('../terminal/BroadcastDialog').then((m) => ({ default: m.BroadcastDialog })))
+const FilesDialog = lazyRetry(() => import('../terminal/FilesDialog').then((m) => ({ default: m.FilesDialog })))
+const PortsDialog = lazyRetry(() => import('../terminal/PortsDialog').then((m) => ({ default: m.PortsDialog })))
+const ShareDialog = lazyRetry(() => import('../terminal/ShareDialog').then((m) => ({ default: m.ShareDialog })))
+const ForkDialog = lazyRetry(() => import('../terminal/agentOps').then((m) => ({ default: m.ForkDialog })))
+const LinkParentDialog = lazyRetry(() => import('../terminal/agentOps').then((m) => ({ default: m.LinkParentDialog })))
+const RenameDialog = lazyRetry(() => import('../terminal/agentOps').then((m) => ({ default: m.RenameDialog })))
+const RewindDialog = lazyRetry(() => import('../terminal/agentOps').then((m) => ({ default: m.RewindDialog })))
+const PictureDialog = lazyRetry(() => import('../terminal/picture').then((m) => ({ default: m.PictureDialog })))
+const TextPreview = lazyRetry(() => import('../terminal/textPreview').then((m) => ({ default: m.TextPreview })))
+import { evaluateAgyModeConversion, isAcpSessionLike, migrateWorkspaceTabInPlace, type AgyConvertEligibility } from '../terminal/agyAcpConvertLogic'
+import type { AgyConvertBusyDetails } from '../terminal/AgyAcpConvertDialog'
+import type { AgyCorraldSetupRequest } from '../terminal/AgyCorraldSetupDialog'
+const AgyAcpConvertDialog = lazyRetry(() => import('../terminal/AgyAcpConvertDialog').then((m) => ({ default: m.AgyAcpConvertDialog })))
+const AgyCorraldSetupDialog = lazyRetry(() => import('../terminal/AgyCorraldSetupDialog').then((m) => ({ default: m.AgyCorraldSetupDialog })))
+const SessionOpDialog = lazyRetry(() => import('../terminal/sessionOps').then((m) => ({ default: m.SessionOpDialog })))
+const NewAgentDialog = lazyRetry(() => import('../terminal/newAgent').then((m) => ({ default: m.NewAgentDialog })))
+const NewAgentDraftPane = lazyRetry(() => import('../terminal/newAgent').then((m) => ({ default: m.NewAgentDraftPane })))
+const HostHistoryDialog = lazyRetry(() => import('../terminal/hostHistory').then((m) => ({ default: m.HostHistoryDialog })))
+const LazyInboxWorkspaceView = lazyRetry(() =>
+  import('../terminal/InboxWorkspaceView').then((m) => ({ default: m.InboxWorkspaceView })),
+)
+const LazyInboxReturnBar = lazyRetry(() =>
+  import('../terminal/InboxReturnBar').then((m) => ({ default: m.InboxReturnBar })),
+)
+const SpeechNoticeDialog = lazyRetry(() =>
+  import('../speech/NoticeDialog').then((m) => ({ default: m.SpeechNoticeDialog })),
+)
+const DictationBar = lazyRetry(() =>
+  import('../speech/DictationBar').then((m) => ({ default: m.DictationBar })),
+)
+const DraftCard = lazyRetry(() => import('../terminal/DraftCard').then((m) => ({ default: m.DraftCard })))
+const WorkerAutoCloseBanner = lazyRetry(() =>
+  import('../terminal/WorkerAutoCloseBanner').then((m) => ({ default: m.WorkerAutoCloseBanner })),
+)
+import { isLogPic, logPic, lookAt, useDownload } from '../terminal/pictureMeta'
+import { IMAGE_EXT, isDockImagePath, isSvgPath } from '../terminal/filePreviewMeta'
+import { CORRAL_FILE_DRAG_MIME, decodeCorralFileDrag, hasCorralFileDrag } from '../terminal/fileDragPayload'
+import {
+  classifyClosedTabAvailability,
+  popReopenableTab,
+  pushClosedTabs,
+  syncClosedMissingSince,
+  type ClosedTabEntry,
+  type ClosedTabStatus,
+} from '../terminal/closedTabsStack'
+import { isConfirmedLineageSource } from '../terminal/waitingSubagents'
+import {
+  createWorkerSplitAutoCloseState,
+  getWorkerSplitBannerView,
+  getWorkerSplitEntry,
+  isActiveWorkerStatus,
+  isSettledWorkerStatus,
+  keepWorkerSplitOpen,
+  reconcileWorkerLifecycleStatus,
+  registerWorkerSplit,
+  removeWorkerSplitEntry,
+  shouldCommitWorkerSplitClose,
+  syncWorkerSplitStatus,
+  type WorkerSplitAutoCloseState,
+  type WorkerSplitWorkspaceSnapshot,
+} from '../terminal/workerSplitAutoClose'
 import { attach, ATTACH_LABEL, attachHostImages, AttachStrip, PICTURE_PATH, takeOut, type Going } from '../terminal/attach'
-import { answerable, asking, callOut, fetchConversationBind, keptConvoState, keptEndedCmds, keptScreen, noteOptimisticConvoTitle, onForgetConversations, useConversation, useKeptConvoVersion, type ConvoBind, type ConvoEntry, type ConvoPermissionRequest } from '../terminal/conversation'
+import { answerable, asking, callOut, fetchConversationBind, keptConvoState, keptEndedCmds, keptEntries, keptScreen, noteOptimisticConvoTitle, onForgetConversations, useConversation, useKeptConvoVersion, type ConvoBind, type ConvoEntry, type ConvoPermissionRequest } from '../terminal/conversation'
+import { extractChildReceiptSummary } from '../terminal/childReceipts'
 import { questionText, waitKindLabel } from '../terminal/askText'
-import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTitle, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
+import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTitle, tmuxRowTitleWithSource, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TitleSource, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
 import { BEGUN_REFRESH_MAX_MS, isBegunRefreshActive, resolveComposerBlockState, type BegunRefreshState } from '../terminal/composerBlockState'
-import { pickLiveMuxSessionForRevive, resolveExitedRevivePlan } from '../terminal/reviveExited'
-import { ackBg, answeredHerdr, expectSession, herdrRowGen, isExitedAgentsEnabled, isExitedAgentsLoading, isExitedAgentsSettled, noteCachedHosts, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readCachedHosts, readPersistedAgentTitle, readSessionsNow, readsLog, refreshExitedAgents, setScopedLocationTitle, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
+import { pickLiveMuxSessionForRevive, resolveExitedRevivePlan, resolveLiveRestartPlan, type LiveRestartPlan } from '../terminal/reviveExited'
+import { ackBg, answeredHerdr, expectSession, herdrRowGen, isExitedAgentsEnabled, isExitedAgentsLoading, isExitedAgentsSettled, noteCachedHosts, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readCachedHosts, readPersistedAgentTitle, readSessionsNow, readsLog, refreshExitedAgents, setScopedLocationTitle, useDiscoveredShellCount, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { buildStatusFilterChips, isUnseenDoneRow, isWaitingForUserRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type PhoneStatusFilter, type RowCmds, type RowTask } from '../terminal/agentOrder'
 import { applyActivePaneLiveStatus, canMarkConvoSeen, convoLastUserMs, countBgWork, formatBgRunningNote, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, reconcileHerdrBgWithEndedNative, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveHerdrKeptOverlay, resolveIdleExpandedScope, shouldUseLiveTabMark, type ActivePaneLiveStatus, type AgentStatusMark, type LiveTabMark, type TmuxBgCacheEntry } from '../terminal/sideState'
 import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesFromSessions, subscribeWorktreeCache } from '../terminal/worktreeCache'
-import { resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
+import { detectWorktreeFromPath, normalizeDirPath, resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
 import { isCommand, matchMergedSent, queueRows, recentUserEntrySlice, sameMessage, sameSubmissionMessage } from '../terminal/sentSeen'
@@ -103,6 +218,7 @@ import {
   POST_ANSWER_GRACE_MS,
   shouldBuildSuggestionAskKey,
   shouldClearModelSwitchError,
+  hasActiveInlineRecoveryCard,
   shouldClearSendError,
   shouldHideClaudeCard,
   shouldShowStartingCanvas,
@@ -187,13 +303,23 @@ import { firstShown, hideBox, keptBox, KeptView, letGoBox, modalShown, useEffect
 import { hasActiveUnsavedDictation, useDictation } from '../speech/useDictation'
 import { isDictationShortcut } from '../speech/logic'
 import { MicButton } from '../speech/MicButton'
-import { DictationBar } from '../speech/DictationBar'
-import { SpeechNoticeDialog } from '../speech/NoticeDialog'
 import { PhoneTabBar } from '../app'
 import { Rail, StatusBar, StatusItem, useWorkbench } from '../workbench'
 import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
 import { isCorraldUnknownResult } from '../corraldLogic'
-import { AgentTabBar, askPickInTab, dispatchOpenPicker, isTabsKey, newGroupId, newTabId, OPEN_PICKER, readWorkspace, takePickInTabRequest, writeFront, writeWindowView, writeWorkspace, type AgentTab, type PickHow, type TabView } from './agentTabs'
+import { AgentTabBar, AgentTabStateGlyph, newGroupId, newTabId, OPEN_PICKER, readWorkspace, setClosedTabsCount, takePickInTabRequest, writeFront, writeWindowView, writeWorkspace, type AgentTab, type PickHow, type TabView } from './agentTabs'
+import {
+  appendNewWindowParams,
+  clearPendingWindowXferId,
+  draftFormToSnapshot,
+  emitWindowTabTransferAck,
+  getCurrentAgentWindow,
+  getCurrentWindowId,
+  snapshotToDraftForm,
+  startWindowTabTransfer,
+  writeCurrentWindowDraftTabs,
+  type PersistedDraftTabForm,
+} from '../terminal/agentWindow'
 import {
   AGENT_CLOSED_EVENT,
   activateTabInWorkspace,
@@ -214,34 +340,37 @@ import {
   getVisibleGroups,
   mapWorkspaceTabs,
   mergeGroupsInWorkspace,
-  mergeRemoteWorkspace,
   migrateWorkspaceKey,
   MIN_SPLIT_COL_PANE_HEIGHT,
   MIN_SPLIT_ROW_PANE_WIDTH,
   moveTabInWorkspace,
   moveTabToOtherGroup,
+  normalizeAgentTabs,
   openAgentInSplit,
   openAgentInWorkspace,
   pinTabByKeyInWorkspace,
   pinTabInWorkspace,
   reconcileMigratedUrlPick,
   reconcileMigratedUrlTarget,
+  renameTabInWorkspace,
+  resolveDisambiguatedTabLabels,
   resolveSplitEdgeZone,
   setSplitDirectionInWorkspace,
   setSplitRatioInWorkspace,
-  sharedWorkspaceSignature,
+  setTabColorInWorkspace,
   shouldFocusGroupOnEvent,
-  shouldPersistWorkspace,
   splitAgentTab,
   swapGroupsInWorkspace,
-  unpinTabInWorkspace,
+  toggleTruePinInWorkspace,
+  updateMruTabOrder,
+  type AgentTabColor,
   type AgentTabGroup,
   type AgentWorkspaceState,
   type SplitDirection,
   type TabDropTarget,
 } from '../terminal/agentTabPolicy'
-import { findArrivingEntry, resolveCodexForkToasts, resolveProvisionalEntry, shouldAutoFocusArriving, type ArrivingAgentState, type NewAgentStartMeta } from '../terminal/newAgentPolicy'
-import { resolveAgentsEmptyPlan } from '../terminal/onboardingLogic'
+import { agyCorraldSetupActionForReason, agyCorraldSetupCtaI18nKey, findArrivingEntry, resolveCodexForkToasts, resolveProvisionalEntry, shouldAutoFocusArriving, type ArrivingAgentState, type NewAgentStartMeta } from '../terminal/newAgentPolicy'
+import { classifyWorkbenchColdStart, resolveAgentsEmptyPlan } from '../terminal/onboardingLogic'
 import { openPalette } from '../palette'
 import { noteRecentAgent, PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { SPLIT_TOGGLE_KEY, splitToggleKey, TAB_NEXT_KEY, TAB_PREV_KEY, tabStepKey, takenFromTerminal, terminalHasKeys } from '../terminal/pageKeys'
@@ -293,6 +422,7 @@ const NONE_CHECK_TRIES = 3
 const NONE_CHECK_AGAIN_MS = 3000
 const noneChecking = new Set<string>()
 function seenIfNone(v: { sid: string; pane: string; round: number; session: string; instanceId?: string }) {
+  if (!v.sid || v.sid.startsWith('obs_') || !(v.round > 0)) return
   const key = JSON.stringify(v)
   if (noneChecking.has(key)) return
   noneChecking.add(key)
@@ -324,6 +454,28 @@ function seenIfNone(v: { sid: string; pane: string; round: number; session: stri
 const ESC_HELD = '[aria-modal="true"], [role="menu"], [role="dialog"], .convo-search, .convo-sub-body'
 // What is left without the "/" the commands button put in, or null when a word has been typed on to it.
 const unslash = (s: string) => (s === '/' ? '' : s.startsWith('/ ') ? s.slice(2) : null)
+// Migrate unsent composer drafts when an agent key upgrades in place (e.g.
+// pre-summary tmux `host|tmux||name:foo|%1` -> `host|tmux|sock#pid|$0|%1`, or
+// pane-less -> concrete pane adoption), preserving both base and pane-bound keys.
+const migrateAgentDraftKeys = (oldKey: string, newKey: string, pane?: string) => {
+  if (!oldKey || !newKey || oldKey === newKey) return
+  const oldBase = 'agents ' + oldKey
+  const newBase = 'agents ' + newKey
+  const oldPane = pane ? oldBase + ' ' + pane : ''
+  const newPane = pane ? newBase + ' ' + pane : ''
+  if (oldPane && newPane) {
+    const paneDraft = getDraft(oldPane)
+    if (paneDraft && !getDraft(newPane)) {
+      keepDraft(newPane, paneDraft)
+      keepDraft(oldPane, '')
+    }
+  }
+  const baseDraft = getDraft(oldBase)
+  if (baseDraft && !getDraft(newBase) && (!newPane || !getDraft(newPane))) {
+    keepDraft(newBase, baseDraft)
+    keepDraft(oldBase, '')
+  }
+}
 // One empty list for every chat with nothing sent yet: a fresh [] at each
 // render would make the composer's history rebuild on every key.
 const NO_SENT: Sent[] = []
@@ -492,7 +644,7 @@ const sessionStablePickFields = (s: SessionInfo | undefined): Partial<Pick> => {
 const hasUrlAgentTarget = (q: URLSearchParams): boolean => !!(q.get('s')?.trim() || parseStableSessionIdentity(q))
 
 function readPendingAlertClick(): CorraldAlertRequest | null {
-  if (typeof location === 'undefined' || location.pathname !== '/agents') return null
+  if (typeof location === 'undefined' || !isAgentsWorkbenchPath(location.pathname, getPrefs().defaultHome)) return null
   const q = new URLSearchParams(location.search)
   if (hasUrlAgentTarget(q)) return null
   const tag = q.get('alert_tag')?.trim() ?? ''
@@ -589,6 +741,7 @@ interface LiveAgentHandle {
     bind?: ConvoBind
     sending: boolean
   }
+  refresh?: () => void
 }
 
 // Where an entry is, as its row says it: its host only where the list has
@@ -610,8 +763,12 @@ const whereOf = (e: Entry, hosts: number, title = '') => {
 // Its tab's name, where its workspace has more than one (one alone says nothing).
 const tabOf = (r: AgentRow) => ((r.a.tabs ?? 0) > 1 ? (r.a.tab_label ?? '') : '')
 const hostCount = (entries: Entry[]) => new Set(entries.map((e) => e.s.host_name)).size
-const sessionGroupOf = (e: Entry, all: SessionInfo[]) =>
-  sessionMuxKind(e.s) ? sessionOptionLabel(e.s) : `${e.s.host_name} · ${sessionWhich(e.s, all)}`
+const sessionGroupOf = (e: Entry, all: SessionInfo[]) => {
+  const base = sessionMuxKind(e.s) ? sessionOptionLabel(e.s) : `${e.s.host_name} · ${sessionWhich(e.s, all)}`
+  if (e.s.persistence === 'acp' || !isObservedSession(e.s)) return base
+  const src = observedSourceLabel(e.s)
+  return src ? `${e.s.host_name} · ${src} · ${t('observer.lightweightBadge')}` : `${base} · ${t('observer.lightweightBadge')}`
+}
 const legacySessionGroupOf = (e: Entry, all: SessionInfo[]) => `${e.s.host_name} · ${legacySessionWhich(e.s, all)}`
 
 // An agent not named yet (no title from its log or its pane): by the folder
@@ -631,13 +788,34 @@ export const dirName = (cwd?: string): string => {
 // its own has no such name: see whereOf.)
 // (named: said is a name of the work's, not the folder or program it was
 // told by for want of one — that says nothing under a workspace's name.)
-const labelOf = (e: Entry, said: string, hosts: number, named = true, sameWsParent = false): { title: string; where: string } => {
+const joinMenuGroups = (groups: readonly (readonly (MenuItem | null)[])[]): MenuItem[] => {
+  const out: MenuItem[] = []
+  let needSep = false
+  for (const grp of groups) {
+    const items = grp.filter(Boolean) as MenuItem[]
+    if (!items.length) continue
+    items.forEach((it, idx) => {
+      if (idx === 0) out.push(needSep ? { ...it, separator: true } : { ...it, separator: false })
+      else out.push(it)
+    })
+    needSep = true
+  }
+  return out
+}
+
+const labelOf = (
+  e: Entry,
+  said: string,
+  hosts: number,
+  named = true,
+  sameWsParent = false,
+): { title: string; where: string; titleSource: TitleSource } => {
   const r = e.row
   const ws = r && r.ws !== '~' ? r.ws : ''
   // (A name given its pane, the most of the person's own: before its workspace's.)
   const own = r?.a.label ?? ''
   const agentName = r?.a.name ?? ''
-  if (!r) return { title: said, where: whereOf(e, hosts, said) }
+  if (!r) return { title: said, where: whereOf(e, hosts, said), titleSource: named ? 'session' : 'fallback' }
   const title = sidebarHerdrTitle({ ws: r.ws, label: own, agentName, agent: r.a.agent, said, named, sameWsParent })
   // A subagent split inside its parent's workspace should not duplicate the
   // parent's workspace name as its own title: prefer its pane label, its
@@ -645,16 +823,17 @@ const labelOf = (e: Entry, said: string, hosts: number, named = true, sameWsPare
   if (sameWsParent && !own) {
     const host = hosts > 1 ? e.s.host_name : ''
     const where = dedupeRowSubtitle(title, [host, named && said && agentName && agentName !== title ? agentName : '', agentMark(r.a.agent) ? '' : r.a.agent])
-    return { title, where }
+    return { title, where, titleSource: named && said ? 'session' : 'fallback' }
   }
-  if (!ws && !own) return { title, where: whereOf(e, hosts, title) }
+  if (!ws && !own) return { title, where: whereOf(e, hosts, title), titleSource: named ? 'session' : 'fallback' }
+  const titleSource: TitleSource = own ? 'label' : 'workspace'
   const host = hosts > 1 ? e.s.host_name : ''
   const tmuxSess = e.s.persistence === 'tmux' && e.s.mux_session && e.s.mux_session !== title && e.s.mux_session !== ws ? e.s.mux_session : ''
   const where = dedupeRowSubtitle(title, [host, tmuxSess, own && !sameWsParent ? ws : '', sameWsParent ? '' : tabOf(r), named && said !== title ? said : '', agentMark(r.a.agent) ? '' : r.a.agent])
   // (Nothing else to say under it — a Codex not named, say, its first message
   // not used for a name — the folder it runs in, rather than an empty line.)
-  if (!where && !sameWsParent && said && said !== title) return { title, where: said }
-  return { title, where }
+  if (!where && !sameWsParent && said && said !== title) return { title, where: said, titleSource }
+  return { title, where, titleSource }
 }
 
 // Raw host-scanned background commands regardless of agent status (omitted only
@@ -702,14 +881,115 @@ export interface AgentsHead { title: string; program?: string; status: string }
 // (How long a tab's agent is missing from the list before the tab says it ended: as the one in front is waited for.)
 const MISSING_MS = 15000
 
-export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; active?: boolean; onHead?: (h: AgentsHead | null) => void }) {
+const openInNewAgentWindow = (address: string) => openInNewTab(location.origin + appendNewWindowParams(address))
+
+const hasOpenModalLayer = (): boolean =>
+  isModalBackdropOpen() || (typeof document !== 'undefined' && Boolean(document.querySelector('[aria-modal="true"]')))
+
+function RecentTabSwitcherDialog({
+  ids,
+  index,
+  tabViewById,
+  onHoverIndex,
+  onCommit,
+  onClose,
+}: {
+  ids: readonly string[]
+  index: number
+  tabViewById: ReadonlyMap<string, TabView>
+  onHoverIndex: (idx: number) => void
+  onCommit: (idx: number) => void
+  onClose: () => void
+}) {
+  const trapRef = useFocusTrap<HTMLDivElement>(onClose, undefined, undefined, undefined, '.agent-recent-row.is-selected')
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => {
+      trapRef.current?.querySelector<HTMLElement>('.agent-recent-row.is-selected')?.focus()
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [index, trapRef])
+  useEffect(() => {
+    const onFocusIn = (e: FocusEvent) => {
+      const root = trapRef.current
+      if (!root) return
+      if (e.target instanceof Node && !root.contains(e.target)) {
+        ;(root.querySelector<HTMLElement>('.agent-recent-row.is-selected') ?? root).focus()
+      }
+    }
+    document.addEventListener('focusin', onFocusIn, true)
+    return () => document.removeEventListener('focusin', onFocusIn, true)
+  }, [trapRef])
+  return createPortal(
+    <div
+      className="agent-recent-switcher-backdrop"
+      onPointerDown={(e) => {
+        if (e.target === e.currentTarget) onClose()
+      }}
+    >
+      <div
+        ref={trapRef}
+        tabIndex={-1}
+        className="agent-recent-switcher"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('agentTabs.recentTitle')}
+      >
+        <div className="agent-recent-head">
+          <span>{t('agentTabs.recentTitle')}</span>
+        </div>
+        <div className="agent-recent-list" role="listbox" aria-label={t('agentTabs.recentTitle')}>
+          {ids.map((id, idx) => {
+            const v = tabViewById.get(id)
+            if (!v) return null
+            const selected = idx === index
+            const subText = [v.topic && v.topic !== v.title ? v.topic : '', v.hostName, v.branch].filter(Boolean).join(' · ')
+            return (
+              <button
+                key={id}
+                type="button"
+                role="option"
+                aria-selected={selected}
+                className={'agent-recent-row' + (selected ? ' is-selected' : '')}
+                onMouseEnter={() => onHoverIndex(idx)}
+                onClick={() => onCommit(idx)}
+              >
+                <AgentIcon program={v.program} size={15} bare />
+                <span className="agent-recent-row-text">
+                  <span className="agent-recent-row-title">{v.title}</span>
+                  {subText && <span className="agent-recent-row-sub">{subText}</span>}
+                </span>
+                {v.tab.color && <span className={'agent-tab-color-dot is-' + v.tab.color} aria-hidden="true" />}
+                {!v.ended && v.mark && <AgentTabStateGlyph mark={v.mark} />}
+              </button>
+            )
+          })}
+        </div>
+        <div className="agent-recent-foot">{t('agentTabs.recentHint')}</div>
+      </div>
+    </div>,
+    document.body,
+  )
+}
+
+export function AgentsChat({
+  bar,
+  active = true,
+  surface = 'workbench',
+  onHead,
+}: {
+  bar?: ReactNode
+  active?: boolean
+  surface?: 'workbench' | 'inbox'
+  onHead?: (h: AgentsHead | null) => void
+}) {
   const toast = useToast()
   const prefs = usePrefs()
   // (Its own two looks, light and dark as the app is: not the terminal's colours.)
   const scheme = isDark() ? corralDark : corralLight
-  const { sessions, failed } = useRunningSessions(active, 3000)
+  const shellActive = active
+  const { sessions, failed } = useRunningSessions(shellActive, 3000)
   const wb = useWorkbench()
-  const { banner: corraldHintBanner, dialog: corraldHintDialog } = useCorraldHintController(active)
+  const { banner: corraldHintBanner, dialog: corraldHintDialog } = useCorraldHintController(shellActive)
   useEffect(() => {
     if (!sessions) return
     recordAgentWorktreesFromSessions(sessions)
@@ -741,12 +1021,19 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     initialPick: Pick | null
     pendingMigratedUrl: Pick | null
     syncMigratedUrl: boolean
+    initialUrlPinned: boolean
+    initialDraftForms: Record<string, PersistedDraftTabForm>
   } | null>(null)
   if (!init.current) {
+    const winBoot = getCurrentAgentWindow<AgentTab>(user)
     const saved = readWorkspace(user)
-    let ws = saved ? saved.state : createEmptyWorkspace<AgentTab>()
-    const migrated = !!saved?.migrated
+    const suppressLastPick = !!winBoot?.suppressLastPickFallback
+    let ws = saved ? saved.state : (winBoot?.workspace ?? createEmptyWorkspace<AgentTab>())
+    const migrated = !!(winBoot?.migrated || saved?.migrated)
+    const ever = !!(winBoot?.ever || saved !== null || suppressLastPick)
     const urlPick = readPick(null, exitedAgentsOn)
+    const initialUrlPinned = suppressLastPick && !!urlPick
+    const initialDraftForms = saved?.draftTabs ?? winBoot?.draftTabs ?? {}
     let initialPick: Pick | null = null
     let pendingMigratedUrl: Pick | null = null
     let syncMigratedUrl = false
@@ -769,27 +1056,32 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const initFront = getFocusedTab(ws)
       const initInst = initFront ? instFromKey(initFront.key, exitedAgentsOn) : undefined
       initialPick = readPick(
-        initFront ? (initInst ? { s: initFront.s, pane: initFront.pane, key: initFront.key, inst: initInst } : { s: initFront.s, pane: initFront.pane, key: initFront.key }) : saved ? null : 'last',
+        initFront
+          ? (initInst ? { s: initFront.s, pane: initFront.pane, key: initFront.key, inst: initInst } : { s: initFront.s, pane: initFront.pane, key: initFront.key })
+          : ever || suppressLastPick
+            ? null
+            : 'last',
         exitedAgentsOn,
       )
     }
     init.current = {
       workspace: ws,
-      ever: saved !== null,
+      ever,
       migrated,
       initialPick,
       pendingMigratedUrl,
       syncMigratedUrl,
+      initialUrlPinned,
+      initialDraftForms,
     }
   }
   const [workspace, setWorkspace] = useState<AgentWorkspaceState<AgentTab>>(init.current.workspace)
+  const [, setDraftDirtyEpoch] = useState(0)
   const workspaceRef = useRef(workspace)
   workspaceRef.current = workspace
   const migratedUrlPending = useRef<Pick | null>(init.current.pendingMigratedUrl)
-  const lastSharedSig = useRef<string | null>(
-    init.current.ever && !init.current.migrated ? sharedWorkspaceSignature(user, init.current.workspace) : null,
-  )
-  const fromRemoteUpdate = useRef(false)
+  const initialUrlPinnedRef = useRef(init.current.initialUrlPinned)
+  const pendingXferIdRef = useRef<string | null>(getCurrentAgentWindow(user)?.pendingXferId ?? null)
   // (Set at once, for what follows in the same act: the state comes with the next drawing.)
   const putWorkspace = (w: AgentWorkspaceState<AgentTab>) => {
     workspaceRef.current = w
@@ -797,6 +1089,22 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }
   const activeRef = useRef(active)
   activeRef.current = active
+  const surfaceRef = useRef(surface)
+  surfaceRef.current = surface
+  const [mobileView, setMobileViewState] = useState<MobileAgentsView>(() => readMobileAgentsView(user))
+  const [mobileInboxDetail, setMobileInboxDetail] = useState(false)
+  useEffect(() => {
+    setMobileViewState(readMobileAgentsView(user))
+    setMobileInboxDetail(false)
+  }, [user])
+  const setMobileView = useCallback(
+    (next: MobileAgentsView) => {
+      setMobileViewState(next)
+      writeMobileAgentsView(user, next)
+      if (next !== 'inbox') setMobileInboxDetail(false)
+    },
+    [user],
+  )
   const tabs = useMemo(() => flattenWorkspaceTabs(workspace), [workspace])
   const focusedGroup = getFocusedGroup(workspace)
   const frontTab = getFocusedTab(workspace) ?? undefined
@@ -811,13 +1119,23 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const f = getFocusedTab(workspaceRef.current)
     return f ? tabPick(f) : hadTabs.current ? null : 'last'
   }
+  const draftMapRef = useRef(
+    new Map<string, { snap: DraftTabSnapshot; ask?: NewAgentAsk; originSessionId?: string; originDir?: string }>(
+      Object.entries(init.current.initialDraftForms).map(([k, form]) => [k, { snap: draftFormToSnapshot(form) }]),
+    ),
+  )
+  const collectDraftTabForms = (ws: AgentWorkspaceState<AgentTab>): Record<string, PersistedDraftTabForm> => {
+    const out: Record<string, PersistedDraftTabForm> = {}
+    for (const tab of flattenWorkspaceTabs(ws)) {
+      if (!isDraftTabKey(tab.key)) continue
+      const rec = draftMapRef.current.get(tab.key)
+      if (rec) out[tab.key] = snapshotToDraftForm(rec.snap)
+    }
+    return out
+  }
   useEffect(() => {
     if (!hadTabs.current) return
-    const fromRemote = fromRemoteUpdate.current
-    fromRemoteUpdate.current = false
-    const decision = shouldPersistWorkspace(lastSharedSig.current, user, workspace, fromRemote)
-    lastSharedSig.current = decision.nextSharedSig
-    if (decision.write) writeWorkspace(user, workspace)
+    writeWorkspace(user, workspace, collectDraftTabForms(workspace))
   }, [workspace, user])
   useEffect(() => {
     if (hadTabs.current) writeWindowView(workspace)
@@ -841,20 +1159,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const ft = getFocusedTab(workspaceRef.current)
     if (ft && ft.s) runInternalNav(() => navigate(chatAddress(tabPick(ft), exitedAgentsOn, sessions?.find((x) => x.id === ft.s)), true, history.state))
   }, [active])
-  // Another window of this account changed the workspace: update local state
-  // without echoing back to localStorage, preserving this window's focused group
-  // and per-group active tabs when still present.
-  const fromOther = useRef<(w: AgentWorkspaceState<AgentTab>) => void>(() => {})
-  useEffect(() => {
-    const on = (e: StorageEvent) => {
-      if (!isTabsKey(e.key)) return
-      const res = readWorkspace(user, { ignoreWindowView: true })
-      if (res) fromOther.current(res.state)
-    }
-    window.addEventListener('storage', on)
-    return () => window.removeEventListener('storage', on)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user])
   const [pick, setPick] = useState<Pick | null>(() => init.current!.initialPick)
   const pickRef = useRef(pick)
   pickRef.current = pick
@@ -889,6 +1193,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }, [])
   const vpInfo = { width: vp.width, height: vp.height, isPhone: stack, isCoarse: vp.isCoarse }
   const canSplit = !stack && canSplitViewport(vpInfo)
+  const canSplitRef = useRef(canSplit)
+  canSplitRef.current = canSplit
   const canSplitCol = !stack && canSplitColViewport(vpInfo)
   const visibleGroups = useMemo(() => getVisibleGroups(workspace, canSplit), [workspace, canSplit])
   const hasSplitGroups = workspace.groups.length === 2
@@ -899,7 +1205,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   useEffect(() => {
     const onSide = () => {
       if (autoFoldingSideRef.current) return
-      if (workspaceRef.current.groups.length === 2 && local.get('corral.convoSide') === '1') {
+      if (workspaceRef.current.groups.length === 2 && !readConvoSideFolded()) {
         userExpandedSideInSplitRef.current = true
       }
     }
@@ -916,11 +1222,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     })
     autoFoldedForSplitRef.current = d.nextAutoFolded
     userExpandedSideInSplitRef.current = d.nextUserExpanded
-    if (d.fold && local.get('corral.convoSide') !== '0') {
+    if (d.fold && !readConvoSideFolded()) {
       autoFoldingSideRef.current = true
       try {
-        local.set('corral.convoSide', '0')
-        window.dispatchEvent(new Event('corral:convo-side'))
+        writeConvoSideFolded(true, { windowOnly: true })
       } finally {
         autoFoldingSideRef.current = false
       }
@@ -929,13 +1234,17 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const [screen, setScreen] = useState<'list' | 'chat'>(() => (stack && !hasUrlAgentTarget(new URLSearchParams(location.search)) ? 'list' : 'chat'))
   const screenRef = useRef(screen)
   screenRef.current = screen
+  const inboxActive = shellActive && (stack ? mobileView === 'inbox' && screen !== 'chat' : surface === 'inbox')
+  const workbenchActive = shellActive && (stack ? mobileView === 'tree' || screen === 'chat' : surface === 'workbench')
+  const workbenchActiveRef = useRef(workbenchActive)
+  workbenchActiveRef.current = workbenchActive
   // The pick named by an address (see the pick's being made the one shown).
   const named = useRef(hasUrlAgentTarget(new URLSearchParams(location.search)))
   // Opened straight at a conversation: the list goes under it, once.
   useEffect(() => {
     if (!stack || screen !== 'chat' || fromList()) return
     const at = location.pathname + location.search
-    history.replaceState(null, '', '/agents')
+    history.replaceState(null, '', primaryNavHref('agents', getPrefs().defaultHome))
     history.pushState(FROM_LIST, '', at)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -948,6 +1257,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return () => void (carried.left = Date.now())
   }, [])
   const [gone, setGone] = useState<ReadonlySet<string>>(() => new Set(carry().gone))
+  const goneRef = useRef(gone)
+  goneRef.current = gone
+  const sessionsRef = useRef(sessions)
+  sessionsRef.current = sessions
   useEffect(() => void (carry().gone = [...gone]), [gone])
   // (Once herdr no longer has it, it is let go: a pane's id may come again
   // in a herdr session made anew, another agent's then.)
@@ -976,6 +1289,59 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // keyed by per-launch request ID so concurrent launches never overwrite each other.
   const arrivingSeq = useRef(0)
   const [arriving, setArriving] = useState<Map<string, ArrivingAgentState<SessionInfo>>>(() => new Map())
+  // One-shot auto-send records for new conversations launched with an initial prompt.
+  const [pendingAutoSendByKey, setPendingAutoSendByKey] = useState<Map<string, PendingAutoSendRecord>>(() => new Map())
+  const pendingAutoSendRef = useRef<Map<string, PendingAutoSendRecord>>(new Map())
+  const setPendingAutoSend = useCallback((key: string, rec: PendingAutoSendRecord | null) => {
+    const next = new Map(pendingAutoSendRef.current)
+    if (rec) next.set(key, rec)
+    else next.delete(key)
+    pendingAutoSendRef.current = next
+    setPendingAutoSendByKey(next)
+  }, [])
+  const updatePendingAutoSend = useCallback(
+    (key: string, reqId: string, updater: (cur: PendingAutoSendRecord | undefined) => PendingAutoSendRecord | null) => {
+      const curMap = pendingAutoSendRef.current
+      let targetKey = key
+      let existing = curMap.get(targetKey)
+      if (!existing || existing.reqId !== reqId) {
+        existing = undefined
+        for (const [k, v] of curMap) {
+          if (v.reqId === reqId) {
+            targetKey = k
+            existing = v
+            break
+          }
+        }
+      }
+      const updated = updater(existing)
+      if (updated === existing) return
+      const next = new Map(curMap)
+      if (updated) next.set(targetKey, updated)
+      else next.delete(targetKey)
+      pendingAutoSendRef.current = next
+      setPendingAutoSendByKey(next)
+    },
+    [],
+  )
+  useEffect(() => {
+    return onAuthChange(() => {
+      if (pendingAutoSendRef.current.size > 0) {
+        pendingAutoSendRef.current = new Map()
+        setPendingAutoSendByKey(new Map())
+      }
+    })
+  }, [])
+  const migratePendingAutoSendKey = useCallback((oldKey: string, newKey: string) => {
+    if (!oldKey || !newKey || oldKey === newKey) return
+    const rec = pendingAutoSendRef.current.get(oldKey)
+    if (!rec) return
+    const next = new Map(pendingAutoSendRef.current)
+    next.delete(oldKey)
+    if (!next.has(newKey)) next.set(newKey, rec)
+    pendingAutoSendRef.current = next
+    setPendingAutoSendByKey(next)
+  }, [])
   // The one shown: the one picked while it is there (a session without a
   // pane, from an older address: the agent herdr has in front there, else
   // its first), else the first (one waiting for an answer comes first).
@@ -1058,7 +1424,22 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }, [waiting, holding, pick?.s, pick?.pane, pick?.inst]) // (another waited for: its own while)
   // (The first only where no tab ever was: once there were, none open is an empty page, and one ended stays so.)
   const provisional = resolveProvisionalEntry(pick, picked, arriving) as Entry | undefined
-  const cur = picked ?? provisional ?? kept ?? (sessions && !waiting && !holding && !reconnectingPick && !pick?.explicit && !hadTabs.current && !tabs.length ? entries[0] : undefined)
+  const focusedNowForCur = getFocusedTab(workspaceRef.current)
+  const cur =
+    picked ??
+    provisional ??
+    kept ??
+    (sessions &&
+    !waiting &&
+    !holding &&
+    !reconnectingPick &&
+    !pick?.explicit &&
+    !hadTabs.current &&
+    !tabs.length &&
+    !hasPendingNewAgentAsk() &&
+    !isDraftTabKey(focusedNowForCur?.key)
+      ? entries[0]
+      : undefined)
   // The pick not found, nor waited for: of the tab in front, it ended (said so,
   // the tab kept till closed); else (an address naming one gone) the tab in front again.
   const unresolved = !!sessions && !!pick && !cur && !waiting && !holding && !reconnectingPick
@@ -1098,10 +1479,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       : undefined
   }
   const syncPickToTab = (tab: AgentTab | null) => {
-    if (!tab) {
+    if (!tab || (typeof tab.key === 'string' && tab.key.startsWith('draft:'))) {
       setPick(null)
       pickKey.current = null
-      if (activeRef.current) runInternalNav(() => navigate('/agents', true, history.state))
+      if (workbenchActiveRef.current) runInternalNav(() => navigate(primaryNavHref('agents', getPrefs().defaultHome), true, history.state))
       return
     }
     const tp = tabPick(tab)
@@ -1120,20 +1501,37 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     } catch {
       /* not kept */
     }
-    if (activeRef.current) runInternalNav(() => navigate(chatAddress(p, exitedAgentsOn, liveSess), true, history.state))
+    if (workbenchActiveRef.current) runInternalNav(() => navigate(chatAddress(p, exitedAgentsOn, liveSess), true, history.state))
   }
   // Promote a preview tab to a normal (pinned) tab by id or hosted agent key.
   const pinTab = (id: string | null) => {
     const res = pinTabInWorkspace(workspaceRef.current, id)
     if (res.changed) putWorkspace(res.state)
   }
-  const unpinTab = (id: string | null) => {
-    const res = unpinTabInWorkspace(workspaceRef.current, id)
+  const toggleTruePinTab = (id: string) => {
+    const res = toggleTruePinInWorkspace(workspaceRef.current, id)
+    if (res.changed) putWorkspace(res.state)
+  }
+  const renameTab = (id: string, customTitle: string | null) => {
+    const res = renameTabInWorkspace(workspaceRef.current, id, customTitle)
+    if (res.changed) putWorkspace(res.state)
+  }
+  const setTabColor = (id: string, color: AgentTabColor | null) => {
+    const res = setTabColorInWorkspace(workspaceRef.current, id, color)
     if (res.changed) putWorkspace(res.state)
   }
   const pinTabByKey = (key: string) => {
     const res = pinTabByKeyInWorkspace(workspaceRef.current, key)
     if (res.changed) putWorkspace(res.state)
+    setWorkerSplitState((prev) => {
+      let next = prev
+      for (const entry of Object.values(prev.entries)) {
+        if (entry.identity.childKey === key && !entry.keptOpen) {
+          next = keepWorkerSplitOpen(next, entry.identity)
+        }
+      }
+      return next
+    })
   }
   // Gone to: as said by how — a new pinned tab ('tab'), pinned in place or
   // newly opened ('pin'), beside the one shown ('split'), else in the focused
@@ -1155,8 +1553,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           const updated = mapWorkspaceTabs(res.state, (x) => (x.id === syncedTab.id ? syncedTab : x))
           if (updated.changed) putWorkspace(updated.state)
         }
+        const hasUrlQuery = typeof location !== 'undefined' ? Boolean(location.search) : true
         const sameFront =
           !res.changed &&
+          hasUrlQuery &&
           !pick?.explicit &&
           (pick?.key
             ? pick.key === e.key
@@ -1181,6 +1581,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       /* not kept */
     }
     if (stack && screen === 'list') {
+      screenRef.current = 'chat'
       setScreen('chat')
       runInternalNav(() => navigate(chatAddress(e, exitedAgentsOn), false, FROM_LIST)) // (down the ladder: an entry)
     } else runInternalNav(() => navigate(chatAddress(e, exitedAgentsOn), true, history.state)) // (another, in its place: its mark kept, wide or not)
@@ -1189,13 +1590,84 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // is gone to (or opened in split view when spawned under the active parent on desktop),
   // its first message waiting in its composer.
   const [newAgent, setNewAgent] = useState<boolean | NewSubagentParent | NewAgentAsk>(false)
+  const discoveredShellCount = useDiscoveredShellCount()
+  const openDraftTab = (groupId?: string, ask?: NewAgentAsk) => {
+    if (stack) {
+      setNewAgent(ask ?? true)
+      return
+    }
+    const prevFront = getFocusedTab(workspaceRef.current)
+    const srcEntry =
+      (prevFront && !isDraftTabKey(prevFront.key) ? resolveTabEntry(prevFront, entriesRef.current) : undefined) ??
+      cur ??
+      lastCur.current
+    const originSessionId = srcEntry?.s.id
+    const originDir = srcEntry?.row?.a.cwd || undefined
+    const id = newTabId()
+    const key = makeDraftTabKey(id)
+    const freshSnap = createFreshDraftState({
+      tabMode: ask?.initialTab,
+      hostId: ask?.hostId,
+      sessionId: ask?.sessionId,
+      dir: ask?.dir,
+      kind: ask?.kind,
+      first: ask?.initialDraft,
+      agyTransport: ask?.agyTransport,
+    })
+    draftMapRef.current.set(key, { snap: freshSnap, ask, originSessionId, originDir })
+    hadTabs.current = true
+    const res = openAgentInWorkspace(workspaceRef.current, { key, s: '' }, 'pinned', newTabId, groupId)
+    if (res.changed) putWorkspace(res.state)
+    const tab = findTabInWorkspace(res.state, res.tabId)?.tab ?? null
+    if (tab) syncPickToTab(tab)
+  }
   const [broadcastOpen, setBroadcastOpen] = useState(false)
   const liveAgentsRef = useRef(new Map<string, LiveAgentHandle>())
   const broadcastSentN = useRef(0)
   const [reopening, setReopening] = useState(false)
   const [installHerdrHost, setInstallHerdrHost] = useState<Host | null>(null)
+  const userKey = String(user)
   const [emptyHosts, setEmptyHosts] = useState<Host[]>([])
   const [emptyHostsLoaded, setEmptyHostsLoaded] = useState(false)
+  const [coldStartSavingHold, setColdStartSavingHold] = useState(false)
+  const [coldStartCorraldStep, setColdStartCorraldStep] = useState<ActiveColdStartCorraldStep<Host> | null>(() =>
+    getActiveColdStartCorraldStep<Host>(userKey),
+  )
+  useEffect(() => {
+    setColdStartCorraldStep(getActiveColdStartCorraldStep<Host>(userKey))
+    return subscribeColdStartCorraldStep(() => {
+      setColdStartCorraldStep(getActiveColdStartCorraldStep<Host>(userKey))
+    })
+  }, [userKey])
+  useEffect(() => {
+    if (!active) {
+      setActiveColdStartCorraldStep(userKey, null)
+      setColdStartCorraldStep(null)
+    }
+  }, [active, userKey])
+  useEffect(() => {
+    return onNavigate(() => {
+      if (typeof window !== 'undefined' && !isAgentsWorkbenchPath(window.location.pathname, getPrefs().defaultHome)) {
+        setActiveColdStartCorraldStep(userKey, null)
+        setColdStartCorraldStep(null)
+      }
+    })
+  }, [userKey])
+  useEffect(() => {
+    return () => {
+      if (typeof window !== 'undefined' && !isAgentsWorkbenchPath(window.location.pathname, getPrefs().defaultHome)) {
+        setActiveColdStartCorraldStep(userKey, null)
+      }
+    }
+  }, [userKey])
+  const handleColdStartCorraldStepChange = useCallback(
+    (next: ActiveColdStartCorraldStep<Host> | null) => {
+      setActiveColdStartCorraldStep(userKey, next)
+      setColdStartCorraldStep(next)
+    },
+    [userKey],
+  )
+  const coldStartOnboardingHold = coldStartSavingHold || coldStartCorraldStep !== null
   const [hostPickerMode, setHostPickerMode] = useState<'reopen' | 'herdr' | null>(null)
   const reopenConnect = useConnect((s) => {
     if (s.persistence === 'tmux' || s.persistence === 'herdr') {
@@ -1221,7 +1693,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const reopenPlainHost = async () => {
     if (reopening || reopenConnect.busyHost !== null || !sessions) return
     const hostIds = pickPlainSessionHostIds(sessions)
-    if (hostIds.length === 0) return navigate('/')
+    if (hostIds.length === 0) return navigate('/hosts')
     if (hostIds.length > 1) {
       setHostPickerMode('reopen')
       return
@@ -1261,8 +1733,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }
     setHostPickerMode('herdr')
   }
+  const openDraftTabRef = useRef(openDraftTab)
+  openDraftTabRef.current = openDraftTab
   useEffect(() => {
     const handleNewAsk = (ask: ReturnType<typeof takeNewAgentAsk>) => {
+      if (!stack) {
+        openDraftTabRef.current(undefined, ask ?? undefined)
+        return
+      }
       if (ask && (ask.hostId || ask.sessionId || ask.terminalSessionId || ask.dir || ask.kind)) {
         setNewAgent(ask)
       } else {
@@ -1281,7 +1759,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return () => {
       window.removeEventListener(NEW_AGENT, on)
     }
-  }, [active])
+  }, [active, stack])
   useEffect(() => {
     const on = () => {
       if (!active) return
@@ -1319,7 +1797,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // After a v1 migration with an unresolved URL pick, existing tabs are activated
   // in their own group without overriding the migrated focusedGroupId.
   useEffect(() => {
-    if (!cur || (stack && screen === 'list')) return
+    if (!workbenchActive || !cur || (stack && screen === 'list')) return
     const ws = workspaceRef.current
     if (migratedUrlPending.current) {
       migratedUrlPending.current = null
@@ -1328,11 +1806,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       if (rec.matchedExisting) {
         const ft = getFocusedTab(rec.state)
         if (ft && ft.key !== cur.key) syncPickToTab(ft)
-        else if (ft && activeRef.current) runInternalNav(() => navigate(chatAddress(tabPick(ft), exitedAgentsOn, cur.s), true, history.state))
+        else if (ft && workbenchActiveRef.current) runInternalNav(() => navigate(chatAddress(tabPick(ft), exitedAgentsOn, cur.s), true, history.state))
       }
       return
     }
     const f = getFocusedTab(ws)
+    // Never hijack an actively focused inline Draft Tab ("新对话") when
+    // sessions load or background `cur` resolves with no explicit URL target.
+    if (f && isDraftTabKey(f.key) && !pick?.explicit && !named.current) return
     if (f && f.key === cur.key) {
       if (f.s !== cur.s.id || (f.pane ?? '') !== (cur.pane ?? '')) {
         const synced = mapWorkspaceTabs(ws, (x) => (x.id === f.id ? { ...x, s: cur.s.id, pane: cur.pane } : x))
@@ -1345,11 +1826,17 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       (instFromKey(f.key, exitedAgentsOn) ?? '') === (entryInst(cur, exitedAgentsOn) ?? '') &&
       adoptsTab({ s: f.s, pane: f.pane, key: f.key }, { s: cur.s.id, pane: cur.pane, key: cur.key }, !!findAgentInWorkspace(ws, cur.key))
     ) {
+      migrateAgentDraftKeys(f.key, cur.key, cur.pane ?? f.pane)
+      migratePendingAutoSendKey(f.key, cur.key)
       const adopted = mapWorkspaceTabs(ws, (x) => (x.id === f.id ? { ...x, key: cur.key, s: cur.s.id, pane: cur.pane } : x))
       if (adopted.changed) putWorkspace(adopted.state)
+      if (shownKey.current === f.key) shownKey.current = cur.key
+      if (pickKey.current?.key === f.key) pickKey.current = { ...pickKey.current, key: cur.key, pane: cur.pane ?? pickKey.current.pane }
       return
     }
-    const res = openAgentInWorkspace(ws, { key: cur.key, s: cur.s.id, pane: cur.pane }, 'preview', newTabId)
+    const openMode = initialUrlPinnedRef.current ? 'pinned' : 'preview'
+    initialUrlPinnedRef.current = false
+    const res = openAgentInWorkspace(ws, { key: cur.key, s: cur.s.id, pane: cur.pane }, openMode, newTabId)
     if (res.changed) putWorkspace(res.state)
     const activeTab = findTabInWorkspace(res.state, res.tabId)?.tab
     if (activeTab && res.existing) {
@@ -1364,7 +1851,53 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       syncPickToTab(syncedTab)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cur?.key, cur?.s.id, cur?.pane, screen])
+  }, [workbenchActive, cur?.key, cur?.s.id, cur?.pane, screen])
+  // Emit Move-to-New-Window ACK once destination window owns its distinct winId
+  // and commits the transferred target tab into this window's workspace.
+  useEffect(() => {
+    const xferId = pendingXferIdRef.current
+    if (!xferId) return
+    const targetWinId = getCurrentWindowId(user)
+    if (!targetWinId) return
+    const committed = getFocusedTab(workspace)
+    if (!committed || isDraftTabKey(committed.key)) return
+    if (cur && committed.key !== cur.key) return
+    pendingXferIdRef.current = null
+    clearPendingWindowXferId(user)
+    emitWindowTabTransferAck({ xferId, uid: user, tabKey: committed.key, targetWinId })
+  }, [workspace, user, cur?.key])
+  // Smart SW notification click probe: rank how well this /agents window matches
+  // the incoming notification target (3 = visible pane, 2 = background tab,
+  // 1 = ready /agents window, 0 = inactive or blocked by modal).
+  useEffect(() => {
+    setAgentsWindowProbe((u: URL) => {
+      if (!activeRef.current || modalShown()) return { rank: 0 }
+      const q = u.searchParams
+      const s = q.get('s')?.trim() ?? ''
+      const pane = q.get('pane') ?? undefined
+      const inst = exitedAgentsOn ? (q.get('inst')?.trim() ?? '') : ''
+      const stable = parseStableSessionIdentity(q)
+      if (!s && !stable && !inst) return { rank: 1 }
+      const resolved = !inst
+        ? resolveAgentDeepLink(entriesRef.current, sessionsRef.current ?? [], { s, pane, ...stable }, { exitedAgentsOn, tmuxKey })
+        : entriesRef.current.find((e) => e.row?.a.instance_id === inst)
+      const matchesTab = (tab: AgentTab | undefined): boolean => {
+        if (!tab || isDraftTabKey(tab.key)) return false
+        if (resolved && tab.key === resolved.key) return true
+        if (inst && instFromKey(tab.key, exitedAgentsOn) === inst) return true
+        if (s && tab.s === s && (pane === undefined || (tab.pane ?? '') === pane)) return true
+        return false
+      }
+      const ws = workspaceRef.current
+      if (!stack || screenRef.current === 'chat') {
+        const vis = getVisibleGroups(ws, canSplitRef.current)
+        if (vis.some((g) => matchesTab(g.tabs.find((x) => x.id === g.front)))) return { rank: 3 }
+      }
+      if (flattenWorkspaceTabs(ws).some((tab) => matchesTab(tab))) return { rank: 2 }
+      return { rank: 1 }
+    })
+    return () => setAgentsWindowProbe(null)
+  }, [exitedAgentsOn, stack])
   // Activate a tab (focusing its group and syncing the browser address).
   const goTab = (x: AgentTab, groupId?: string) => {
     const ws = workspaceRef.current
@@ -1379,23 +1912,42 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     putWorkspace(res.state)
     syncPickToTab(getFocusedTab(res.state))
   }
-  fromOther.current = (incoming) => {
-    const curWs = workspaceRef.current
-    const wasFront = getFocusedTab(curWs)
-    const merged = mergeRemoteWorkspace(curWs, incoming)
-    fromRemoteUpdate.current = true
-    lastSharedSig.current = sharedWorkspaceSignature(user, incoming)
-    putWorkspace(merged)
-    if (pickRef.current?.explicit) return
-    const nextFront = getFocusedTab(merged)
-    if (nextFront && (!wasFront || nextFront.key !== wasFront.key || nextFront.id !== wasFront.id)) {
-      syncPickToTab(nextFront)
-    } else if (!nextFront && wasFront) {
-      syncPickToTab(null)
-    }
-  }
   // Close one or more tabs (their agents go on): closing the last tab of a
   // split group collapses back to single-pane mode automatically.
+  const [closedTabs, setClosedTabs] = useState<ClosedTabEntry<AgentTab>[]>([])
+  const closedTabsRef = useRef<ClosedTabEntry<AgentTab>[]>([])
+  closedTabsRef.current = closedTabs
+  const closedMissingSinceRef = useRef(new Map<string, number>())
+  useEffect(() => {
+    setClosedTabsCount(closedTabs.length)
+  }, [closedTabs.length])
+  useEffect(
+    () =>
+      onAuthChange(() => {
+        setClosedTabs([])
+        setClosedTabsCount(0)
+        closedMissingSinceRef.current.clear()
+        setWorkerSplitState(createWorkerSplitAutoCloseState())
+        setWorkerBlockedTabs({})
+      }),
+    [],
+  )
+  const [workerSplitState, setWorkerSplitState] = useState<WorkerSplitAutoCloseState>(() => createWorkerSplitAutoCloseState())
+  const workerSplitStateRef = useRef(workerSplitState)
+  workerSplitStateRef.current = workerSplitState
+  const [workerBlockedTabs, setWorkerBlockedTabs] = useState<Record<string, boolean>>({})
+  const workerBlockedTabsRef = useRef(workerBlockedTabs)
+  workerBlockedTabsRef.current = workerBlockedTabs
+  const handleWorkerInputBlockChange = useCallback((tabId: string, blocked: boolean) => {
+    setWorkerBlockedTabs((prev) => {
+      if (Boolean(prev[tabId]) === blocked) return prev
+      const next = { ...prev }
+      if (blocked) next[tabId] = true
+      else delete next[tabId]
+      return next
+    })
+  }, [])
+  const [workerNowMs, setWorkerNowMs] = useState(() => Date.now())
   const [dictationLeaveAction, setDictationLeaveAction] = useState<(() => void) | null>(null)
   const guardDictationUnmount = (proceed: () => void) => {
     if (hasActiveUnsavedDictation()) {
@@ -1404,9 +1956,43 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }
     proceed()
   }
+  const isLiveUnsavedDraftTab = (tab: AgentTab): boolean =>
+    isDraftTabKey(tab.key) && hasUnsavedDraftContent(draftMapRef.current.get(tab.key)?.snap)
+
   const closeTabsNow = (ids: ReadonlySet<string>) => {
     const ws = workspaceRef.current
     const closedKeys = new Set(flattenWorkspaceTabs(ws).filter((x) => ids.has(x.id)).map((x) => x.key))
+    const closedList: ClosedTabEntry<AgentTab>[] = []
+    const nowMs = Date.now()
+    for (const g of ws.groups) {
+      g.tabs.forEach((tab, index) => {
+        if (ids.has(tab.id) && !isDraftTabKey(tab.key)) {
+          closedList.push({
+            tab,
+            groupId: g.id,
+            index,
+            wasPinned: Boolean(tab.pinned),
+            wasPreview: Boolean(tab.preview),
+            closedAt: nowMs,
+          })
+        }
+      })
+    }
+    if (closedList.length > 0) {
+      setClosedTabs((prev) => pushClosedTabs(prev, closedList))
+    }
+    setWorkerSplitState((prev) => {
+      let next = prev
+      for (const g of ws.groups) {
+        for (const tab of g.tabs) {
+          if (ids.has(tab.id)) next = removeWorkerSplitEntry(next, tab.id, tab.key)
+        }
+      }
+      return next
+    })
+    for (const k of closedKeys) {
+      if (isDraftTabKey(k)) draftMapRef.current.delete(k)
+    }
     setArriving((prev) => {
       if (prev.size === 0) return prev
       let changed = false
@@ -1429,15 +2015,118 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       syncPickToTab(nextFront)
     }
   }
+  const reopenClosedTab = () => {
+    if (stack) return
+    const ws = workspaceRef.current
+    const openKeys = new Set(flattenWorkspaceTabs(ws).map((x) => x.key))
+    const liveKeys = new Set(entriesRef.current.map((e) => e.key))
+    const sList = sessionsRef.current
+    const sMissing = !sList || sList.some(summaryMissing)
+    const sById = new Map((sList ?? []).map((x) => [x.id, x]))
+    const nowMs = Date.now()
+    const reconnectingClosed = new Set(
+      closedTabsRef.current
+        .filter((e) => {
+          const s = sById.get(e.tab.s)
+          return Boolean(s && (s.state === 'reconnecting' || summaryMissing(s)))
+        })
+        .map((e) => e.tab.key),
+    )
+    syncClosedMissingSince(
+      closedTabsRef.current.map((e) => e.tab.key),
+      liveKeys,
+      !sMissing,
+      closedMissingSinceRef.current,
+      nowMs,
+      reconnectingClosed,
+    )
+    // Distinguish confirmed-gone sessions from hosts that are currently reconnecting,
+    // loading summaries, empty during gateway restart, or within the 15s grace window
+    // from first observed absence (never closedAt). Uncertain entries are skipped for
+    // this pop and PRESERVED in nextStack (P1-7).
+    const classifyClosedEntry = (entry: ClosedTabEntry<AgentTab>): ClosedTabStatus => {
+      const sess = sById.get(entry.tab.s)
+      return classifyClosedTabAvailability({
+        key: entry.tab.key,
+        goneKeys: goneRef.current,
+        liveKeys,
+        summariesMissing: sMissing,
+        entriesEmpty: entriesRef.current.length === 0,
+        sessionReconnecting: sess?.state === 'reconnecting',
+        sessionSummaryMissing: Boolean(sess && summaryMissing(sess)),
+        firstObservedMissingAt: closedMissingSinceRef.current.get(entry.tab.key),
+        nowMs,
+        graceMs: MISSING_MS,
+      })
+    }
+    const pop = popReopenableTab(closedTabsRef.current, openKeys, {
+      classifyEntry: classifyClosedEntry,
+      groups: ws.groups.map((g) => ({
+        id: g.id,
+        tabs: g.tabs.map((x) => ({ key: x.key, pinned: Boolean(x.pinned), preview: x.preview })),
+      })),
+      activeGroupId: ws.focusedGroupId,
+      isPinnedTab: (x) => Boolean(x.pinned),
+    })
+    setClosedTabs(pop.nextStack)
+    if (!pop.entry) {
+      toast(t('tabs.reopenClosedEmpty'))
+      return
+    }
+    const liveEntry = entriesRef.current.find((e) => e.key === pop.entry!.tab.key)
+    const restoredTab: AgentTab = {
+      ...pop.entry.tab,
+      id: newTabId(),
+      s: liveEntry?.s.id ?? pop.entry.tab.s,
+      pane: liveEntry?.pane ?? pop.entry.tab.pane,
+    }
+    if (pop.entry.wasPinned) {
+      restoredTab.pinned = true
+      delete restoredTab.preview
+    } else {
+      delete restoredTab.pinned
+      if (pop.entry.wasPreview) restoredTab.preview = true
+      else delete restoredTab.preview
+    }
+    const targetGroupId = pop.targetGroupId ?? ws.focusedGroupId
+    const nextGroups = ws.groups.map((g) => {
+      if (g.id !== targetGroupId) return g
+      const nextTabs = [...g.tabs]
+      if (restoredTab.preview) {
+        const existingPreviewIdx = nextTabs.findIndex((x) => x.preview)
+        if (existingPreviewIdx >= 0) nextTabs[existingPreviewIdx] = { ...nextTabs[existingPreviewIdx], preview: undefined }
+      }
+      const idx = Math.max(0, Math.min(pop.insertIndex, nextTabs.length))
+      nextTabs.splice(idx, 0, restoredTab)
+      return { ...g, tabs: normalizeAgentTabs(nextTabs), front: restoredTab.id }
+    })
+    const nextWs = { ...ws, groups: nextGroups, focusedGroupId: targetGroupId }
+    putWorkspace(nextWs)
+    syncPickToTab(restoredTab)
+  }
   const closeTabs = (ids: ReadonlySet<string>) => {
     const ws = workspaceRef.current
-    const unmountsVisibleChat = ws.groups.some((g) => !!g.front && ids.has(g.front))
+    const unmountsVisibleChat = ws.groups.some((g) => {
+      if (!g.front || !ids.has(g.front)) return false
+      const front = g.tabs.find((x) => x.id === g.front)
+      return !front || !isDraftTabKey(front.key)
+    })
     if (unmountsVisibleChat && hasActiveUnsavedDictation()) {
       guardDictationUnmount(() => closeTabsNow(ids))
       return
     }
     closeTabsNow(ids)
   }
+  // P1-R2-06: Defer closing draft tabs when an async launch finishes while the
+  // user is on /inbox, and flush them once workbenchActive turns back to true.
+  const deferredCloseTabsRef = useRef<Set<string>>(new Set())
+  useEffect(() => {
+    if (!workbenchActive || deferredCloseTabsRef.current.size === 0) return
+    const toClose = new Set(deferredCloseTabsRef.current)
+    deferredCloseTabsRef.current.clear()
+    closeTabs(toClose)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workbenchActive])
   // An agent actively closed by the user in Corral (sidebar menu, header menu,
   // or terminal shortcut): close its tab directly (same as clicking × on the
   // tab) and keep the sidebar scroll position intact.
@@ -1455,6 +2144,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       }
       return changed ? next : prev
     })
+    setPendingAutoSend(key, null)
     setGone((g) => new Set(g).add(key))
     readSessionsNow()
     if (stack) {
@@ -1483,7 +2173,24 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }, [])
   const paletteActRef = useRef<(a: PaletteAction) => void>(() => {})
   paletteActRef.current = (a) => {
-    if (!activeRef.current || stack) return
+    if (!workbenchActiveRef.current) return
+    if (a.type === 'open-draft-tab') {
+      if (stack) {
+        askNewAgent()
+      } else {
+        openDraftTab()
+      }
+      return
+    }
+    if (a.type === 'restart-agent') {
+      const target =
+        (a.targetKey ? entries.find((e) => e.key === a.targetKey) : undefined) ??
+        focusedEntry ??
+        cur
+      if (target) requestRestartEntryRef.current(target)
+      return
+    }
+    if (stack) return
     const ws = workspaceRef.current
     if (a.type === 'step-tab') {
       const g = getFocusedGroup(ws)
@@ -1512,7 +2219,26 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       if (targetTab && canSplit) splitTab(targetTab, 'row')
       return
     }
-    if (a.type !== 'close-tab' && a.type !== 'close-other-tabs' && a.type !== 'pin-tab' && a.type !== 'unpin-tab') {
+    if (a.type === 'reopen-closed-tab') {
+      reopenClosedTab()
+      return
+    }
+    if (a.type === 'recent-tabs') {
+      openRecentSwitcherRef.current('palette')
+      return
+    }
+    if (a.type === 'move-tab-to-new-window') {
+      const targetTab = (a.tabId ? findTabInWorkspace(ws, a.tabId)?.tab : null) ?? getFocusedTab(ws)
+      if (targetTab && !isDraftTabKey(targetTab.key)) moveTabToNewWindow(targetTab)
+      return
+    }
+    if (
+      a.type !== 'close-tab' &&
+      a.type !== 'close-other-tabs' &&
+      a.type !== 'keep-tab-open' &&
+      a.type !== 'pin-tab' &&
+      a.type !== 'unpin-tab'
+    ) {
       return
     }
     const targetId =
@@ -1520,10 +2246,20 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     if (!targetId) return
     if (a.type === 'close-tab') closeTabs(new Set([targetId]))
     else if (a.type === 'close-other-tabs') {
-      const others = new Set(flattenWorkspaceTabs(ws).filter((x) => x.id !== targetId).map((x) => x.id))
+      const others = new Set(
+        flattenWorkspaceTabs(ws)
+          .filter((x) => x.id !== targetId && !x.pinned && !isLiveUnsavedDraftTab(x))
+          .map((x) => x.id),
+      )
       if (others.size) closeTabs(others)
-    } else if (a.type === 'pin-tab') pinTab(targetId)
-    else if (a.type === 'unpin-tab') unpinTab(targetId)
+    } else if (a.type === 'keep-tab-open') pinTab(targetId)
+    else if (a.type === 'pin-tab') {
+      const targetTab = findTabInWorkspace(ws, targetId)?.tab
+      if (targetTab && !targetTab.pinned) toggleTruePinTab(targetId)
+    } else if (a.type === 'unpin-tab') {
+      const targetTab = findTabInWorkspace(ws, targetId)?.tab
+      if (targetTab?.pinned) toggleTruePinTab(targetId)
+    }
   }
   useEffect(() => {
     if (!active) return
@@ -1604,10 +2340,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     let nextWs = workspaceRef.current
     let wsChanged = false
     for (const tab of flattenWorkspaceTabs(nextWs)) {
-      if (tab.pane) continue
       const s = byId.get(tab.s)
-      if (!s || !isEarlierTmuxKeyForSession(tab.key, s)) continue
-      const nextKey = tmuxKey(s)
+      if (!s || !isEarlierTmuxKeyForSession(tab.key, s, tab.pane)) continue
+      const nextKey = tab.pane ? agentKey(s, tab.pane) : tmuxKey(s)
+      if (nextKey === tab.key) continue
+      migrateAgentDraftKeys(tab.key, nextKey, tab.pane)
+      migratePendingAutoSendKey(tab.key, nextKey)
       const mig = migrateWorkspaceKey(nextWs, tab.key, nextKey)
       if (mig.changed) {
         nextWs = mig.state
@@ -1643,6 +2381,23 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     if (!res.changed) return
     putWorkspace(res.state)
     syncPickToTab(getFocusedTab(res.state))
+  }
+  const moveTabToNewWindow = (tab: AgentTab) => {
+    if (isDraftTabKey(tab.key)) return
+    const sourceWinId = getCurrentWindowId(user) ?? ''
+    const liveEntry = resolveTabEntry(tab, entriesRef.current)
+    const address = chatAddress(liveEntry ?? tab, exitedAgentsOn, liveEntry ? undefined : sessionsRef.current?.find((x) => x.id === tab.s))
+    const { xferId } = startWindowTabTransfer({
+      uid: user,
+      tabId: tab.id,
+      tabKey: tab.key,
+      sourceWinId,
+      onValidAck: () => {
+        const curTab = findTabInWorkspace(workspaceRef.current, tab.id)?.tab
+        if (curTab && curTab.key === tab.key) closeTabs(new Set([tab.id]))
+      },
+    })
+    openInNewTab(location.origin + appendNewWindowParams(address, xferId))
   }
   const toggleSplitDir = () => {
     const curDir = effectiveSplitDirection(workspaceRef.current.direction, vpInfo)
@@ -1723,29 +2478,72 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     },
     [],
   )
-  const newTab = (groupId?: string, anchor?: HTMLElement | null) => {
-    if (!cur && !frontTab) {
-      const sideInput = rootRef.current?.querySelector<HTMLElement>('.convo-side .list-search input, .convo-side .convo-list-row')
-      if (sideInput && sideInput.getClientRects().length > 0) {
-        sideInput.focus()
-        return
-      }
-    }
-    askPickInTab(groupId)
-    dispatchOpenPicker({ groupId, anchorEl: anchor ?? null })
+  const newTab = (groupId?: string, _anchor?: HTMLElement | null) => {
+    openDraftTab(groupId)
   }
-  const openSplit = (e: Entry, dir?: SplitDirection): void => {
+  const armWorkerSplit = (
+    childEntry: Entry,
+    tabId: string,
+    nextState: AgentWorkspaceState<AgentTab>,
+    opts?: { armedOnOpenWhileRunning?: boolean; parentKey?: string },
+  ) => {
+    if (nextState.groups.length !== 2) return
+    const primaryGroup = nextState.groups[0]
+    const secondaryGroup = nextState.groups[1]
+    if (!secondaryGroup.tabs.some((x) => x.id === tabId)) return
+    const primaryFront = primaryGroup.tabs.find((x) => x.id === primaryGroup.front)
+    const parentKey = opts?.parentKey ?? primaryFront?.key ?? ''
+    if (!parentKey || parentKey === childEntry.key) return
+    const reconciledChildStatus = reconcileWorkerLifecycleStatus(
+      liveStatusesRef.current[childEntry.key]?.agentStatus,
+      childEntry.row?.status,
+      true,
+    )
+    const isRunningNow = isActiveWorkerStatus(reconciledChildStatus)
+    const shouldArmOnOpen = Boolean(opts?.armedOnOpenWhileRunning) || isRunningNow
+    const childStatus =
+      reconciledChildStatus !== 'unknown'
+        ? reconciledChildStatus
+        : opts?.armedOnOpenWhileRunning
+          ? 'active'
+          : ''
+    const childParentKey =
+      childEntry.row && !childEntry.row.lost && childEntry.row.a.parent_pane
+        ? agentKey(childEntry.s, childEntry.row.a.parent_pane)
+        : undefined
+    const isConfirmedChild =
+      Boolean(opts?.armedOnOpenWhileRunning) ||
+      (childParentKey === parentKey && isConfirmedLineageSource(childEntry.row?.a.lineage_source))
+    const autoCloseEligible = isConfirmedChild && shouldArmOnOpen
+    const lost = Boolean(
+      childEntry.row?.lost || childEntry.row?.reconnecting || childEntry.s.state === 'reconnecting',
+    )
+    setWorkerSplitState((prev) =>
+      registerWorkerSplit(prev, {
+        identity: { tabId, groupId: secondaryGroup.id, childKey: childEntry.key, parentKey },
+        autoCloseEligible,
+        status: childStatus,
+        armedOnOpenWhileRunning: Boolean(opts?.armedOnOpenWhileRunning),
+        isBlockedOnInput: Boolean(workerBlockedTabsRef.current[tabId]) || lost,
+        nowMs: Date.now(),
+      }),
+    )
+  }
+  const openSplit = (e: Entry, dir?: SplitDirection, opts?: { armedOnOpenWhileRunning?: boolean; parentKey?: string }): void => {
     if (!canSplit) return choose(e, 'tab')
     const ws = workspaceRef.current
     const res = openAgentInSplit(ws, { key: e.key, s: e.s.id, pane: e.pane }, dir ?? ws.direction, newTabId, newGroupId)
     if (res.changed) putWorkspace(res.state)
     const tab = findTabInWorkspace(res.state, res.tabId)?.tab ?? null
-    if (tab) syncPickToTab(tab)
+    if (tab) {
+      syncPickToTab(tab)
+      armWorkerSplit(e, tab.id, res.state, opts)
+    }
   }
   const openParentChildSplit = (parent: Entry, child: Entry) => {
     if (!canSplit) return choose(child, 'tab')
     choose(parent, 'pin')
-    openSplit(child)
+    openSplit(child, undefined, { parentKey: parent.key })
   }
   const swapSplit = () => {
     const res = swapGroupsInWorkspace(workspaceRef.current)
@@ -1802,20 +2600,31 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const onPhoneListNow = stack && screenRef.current === 'list'
     const originFocusedKey = meta?.originFocusedKey !== undefined ? meta.originFocusedKey : newAgentOriginRef.current.focusedKey
     const originOnPhoneList = meta?.originOnPhoneList !== undefined ? meta.originOnPhoneList : newAgentOriginRef.current.onPhoneList
-    const openInSplit = canSplit && !!parent && !!cur && cur.s.id === parent.sessionId && cur.pane === parent.pane
+    const openInSplit = workbenchActiveRef.current && canSplit && !!parent && !!cur && cur.s.id === parent.sessionId && cur.pane === parent.pane
     const parentKey = openInSplit ? cur?.key : undefined
-    const autoFocusAtStart = shouldAutoFocusArriving({
-      arrivingKey: key,
-      openInSplit,
-      parentKey,
-      focusedKey: focusedKeyNow,
-      onPhoneList: onPhoneListNow,
-      originFocusedKey,
-      originOnPhoneList,
-      forStarted: true,
-    })
+    const autoFocusAtStart =
+      workbenchActiveRef.current &&
+      shouldAutoFocusArriving({
+        arrivingKey: key,
+        openInSplit,
+        parentKey,
+        focusedKey: focusedKeyNow,
+        onPhoneList: onPhoneListNow,
+        originFocusedKey,
+        originOnPhoneList,
+        forStarted: true,
+      })
     const reqId = `${key}#${++arrivingSeq.current}`
     const startedAt = Date.now()
+    if (meta?.autoSendFirst && first.trim()) {
+      setPendingAutoSend(key, {
+        reqId,
+        text: first,
+        createdAt: startedAt,
+        attempts: 0,
+        inFlight: false,
+      })
+    }
     const nextArriving: ArrivingAgentState<SessionInfo> = {
       reqId,
       s,
@@ -1824,6 +2633,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       startedAt,
       until: startedAt + 30000,
       openInSplit: autoFocusAtStart ? openInSplit : false,
+      hasInitialPrompt: Boolean(meta?.initialPromptSent),
       parentKey: autoFocusAtStart ? parentKey : undefined,
       kind: meta?.kind,
       label: meta?.label,
@@ -1849,6 +2659,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         run: () => {
           const live = findArrivingEntry(entriesRef.current, nextArriving) ?? entriesRef.current.find((x) => x.key === key)
           choose(live ?? { key, s, pane: pane || undefined }, 'tab')
+          if (!stack && surfaceRef.current === 'inbox') {
+            navigate(primaryNavHref('agents', getPrefs().defaultHome))
+          }
         },
       })
     } else if (!openInSplit) {
@@ -1861,6 +2674,301 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     startedRef.current(s, pane, first, parent, meta)
   const [revivingKeys, setRevivingKeys] = useState<Set<string>>(() => new Set())
   const revivingKeysRef = useRef<Set<string>>(new Set())
+  const [restartingKeys, setRestartingKeys] = useState<Set<string>>(() => new Set())
+  const restartingKeysRef = useRef<Set<string>>(new Set())
+  const [restartingTarget, setRestartingTarget] = useState<{
+    entry: Entry
+    plan: Extract<LiveRestartPlan, { enabled: true }>
+  } | null>(null)
+  const [convertingKeys, setConvertingKeys] = useState<Set<string>>(() => new Set())
+  const convertingKeysRef = useRef<Set<string>>(new Set())
+  const [acpConvertPrompt, setAcpConvertPrompt] = useState<{
+    entry: Entry
+    targetMode: 'acp' | 'terminal'
+    openTerminalAfter: boolean
+    details: AgyConvertBusyDetails
+    error: string
+  } | null>(null)
+  const [acpStatusMenu, setAcpStatusMenu] = useState<DOMRect | null>(null)
+  const [acpCorraldSetup, setAcpCorraldSetup] = useState<AgyCorraldSetupRequest | null>(null)
+  const openAcpCorraldSetup = (hostId: number, hostName: string, reason: string) => {
+    if (!hostId || !agyCorraldSetupActionForReason(reason)) return
+    setAcpCorraldSetup({ hostId, hostName: hostName || `#${hostId}`, reason })
+  }
+  const handleAcpCorraldSetupReady = async () => {
+    setAcpCorraldSetup(null)
+    try {
+      const list = await api<Host[]>('GET', '/api/hosts')
+      setEmptyHosts(list)
+      noteCachedHosts(list)
+    } catch {
+      /* ignore host refresh error */
+    }
+    readSessionsNow()
+  }
+  const statusSessionBtnRef = useRef<HTMLDivElement>(null)
+  const resolveAgyConvertFor = (
+    e: Entry,
+    opts?: { boundAgent?: string; boundSession?: string; bindTransport?: 'terminal' | 'acp' },
+  ): AgyConvertEligibility => {
+    const r = e.row
+    const liveBind = liveAgentsRef.current.get(e.key)?.getLiveState()?.bind
+    const keptBind = r?.a.exited || e.s.standalone_exited ? undefined : keptConvoState(e.s.id, e.pane)?.bind
+    const hostList = emptyHosts.length > 0 ? emptyHosts : readCachedHosts()
+    const hostObj = hostList.find((h) => h.id === e.s.host_id)
+    return evaluateAgyModeConversion({
+      persistence: e.s.persistence,
+      bindTransport: opts?.bindTransport ?? liveBind?.transport ?? keptBind?.transport,
+      agent: opts?.boundAgent ?? liveBind?.agent ?? keptBind?.agent ?? r?.a.agent,
+      sessionId: opts?.boundSession ?? liveBind?.session ?? keptBind?.session ?? r?.a.session,
+      hostAcpAvailable: hostObj?.agy_acp_available,
+      hostAcpReason: hostObj?.agy_acp_reason,
+      lost: r?.lost,
+      reconnecting: r?.reconnecting || e.s.state === 'reconnecting',
+      exited: r?.a.exited,
+      standaloneExited: !!e.s.standalone_exited,
+    })
+  }
+  const convertAgyMode = async (
+    entry: Entry,
+    opts: { targetMode: 'acp' | 'terminal'; openTerminalAfter?: boolean; confirmBusyToken?: string },
+  ) => {
+    if (convertingKeysRef.current.has(entry.key)) return
+    convertingKeysRef.current.add(entry.key)
+    setConvertingKeys((prev) => new Set(prev).add(entry.key))
+    const liveBind = liveAgentsRef.current.get(entry.key)?.getLiveState()?.bind
+    const keptBind = keptConvoState(entry.s.id, entry.pane)?.bind
+    const expectedSid = liveBind?.session ?? keptBind?.session ?? entry.row?.a.session ?? ''
+    const expectedInstance = liveBind?.worker_instance_id ?? keptBind?.worker_instance_id ?? entry.row?.a.instance_id ?? ''
+    try {
+      const res = await api<{
+        ok: boolean
+        session_id: string
+        pane: string
+        acp_sid: string
+        transport: 'acp' | 'terminal'
+      }>(
+        'POST',
+        `/api/sessions/${encodeURIComponent(entry.s.id)}/agents/convert-mode`,
+        {
+          pane: entry.pane ?? (entry.s.persistence === 'acp' ? 'acp' : ''),
+          expected_sid: expectedSid,
+          ...(expectedInstance ? { expected_instance: expectedInstance } : {}),
+          target_mode: opts.targetMode,
+          ...(opts.confirmBusyToken ? { confirm_busy_token: opts.confirmBusyToken } : {}),
+        },
+        { timeoutMs: 45000 },
+      )
+      setAcpConvertPrompt(null)
+      const targetPane = res.pane || (res.transport === 'acp' ? 'acp' : '')
+      const existingSess = (sessionsRef.current ?? []).find((x) => x.id === res.session_id)
+      const targetSess: SessionInfo = existingSess ?? {
+        id: res.session_id,
+        host_id: entry.s.host_id,
+        host_name: entry.s.host_name,
+        state: 'running',
+        created_at: Math.floor(Date.now() / 1000),
+        viewers: 0,
+        cols: entry.s.cols || 160,
+        rows: entry.s.rows || 50,
+        title: entry.s.title,
+        persistence: res.transport === 'acp' ? 'acp' : 'herdr',
+        mux_session: res.transport === 'acp' ? 'acp' : '',
+        observed: res.transport === 'acp',
+        ...(res.transport === 'acp' && res.acp_sid
+          ? { source_label: `acp:${res.acp_sid.slice(0, 8)}`, inbox_server_key: `acp:${res.acp_sid}` }
+          : {}),
+      }
+      const newKey = targetSess.persistence === 'tmux' && !targetPane ? tmuxKey(targetSess) : agentKey(targetSess, targetPane)
+      // Preserve composer draft text & attachments across mode switch without auto-replaying queued/uncertain sends.
+      migrateAgentDraftKeys(entry.key, newKey, targetPane)
+      setPendingAutoSend(entry.key, null)
+      const migrated = migrateWorkspaceTabInPlace(workspaceRef.current, entry.key, {
+        key: newKey,
+        s: res.session_id,
+        pane: targetPane,
+      })
+      if (migrated.changed) putWorkspace(migrated.state)
+      if (shownKey.current === entry.key) shownKey.current = newKey
+      if (pickKey.current?.key === entry.key) {
+        pickKey.current = { key: newKey, s: res.session_id, pane: targetPane }
+      }
+      const nextPick = {
+        key: newKey,
+        s: res.session_id,
+        pane: targetPane || undefined,
+        explicit: true,
+      }
+      setPick(nextPick)
+      if (workbenchActiveRef.current) {
+        runInternalNav(() =>
+          navigate(buildAgentAddress({ s: res.session_id, pane: targetPane || undefined, session: targetSess }), true, history.state),
+        )
+      }
+      readSessionsNow()
+      toast(t(res.transport === 'acp' ? 'convo.acp.convertedToAcp' : 'convo.acp.convertedToTerminal'))
+      if (opts.openTerminalAfter && res.transport === 'terminal') {
+        const returnTo = buildAgentAddress({ s: res.session_id, pane: targetPane || undefined, session: targetSess })
+        if (res.session_id.startsWith('obs_') || isObservedSession(targetSess)) {
+          try {
+            const attached = await api<SessionInfo>('POST', `/api/sessions/${encodeURIComponent(res.session_id)}/attach`, estimateSize())
+            readSessionsNow()
+            navigate(
+              buildTerminalUrlFromChat(attached.id, {
+                pane: targetPane || undefined,
+                isHerdr: attached.persistence === 'herdr',
+                isTmux: attached.persistence === 'tmux',
+                returnTo: buildAgentAddress({ s: attached.id, pane: targetPane || undefined, session: attached }),
+              }),
+            )
+          } catch (attachErr) {
+            toast(errorText(attachErr), true)
+          }
+        } else {
+          navigate(
+            buildTerminalUrlFromChat(res.session_id, {
+              pane: targetPane || undefined,
+              isHerdr: targetSess.persistence === 'herdr',
+              isTmux: targetSess.persistence === 'tmux',
+              returnTo,
+            }),
+          )
+        }
+      }
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409 && e.code === 'agent_busy_confirm') {
+        const token = typeof e.extra.confirm_busy_token === 'string' ? e.extra.confirm_busy_token : ''
+        if (token) {
+          setAcpConvertPrompt({
+            entry,
+            targetMode: opts.targetMode,
+            openTerminalAfter: Boolean(opts.openTerminalAfter),
+            details: {
+              targetMode: opts.targetMode,
+              confirmBusyToken: token,
+              turnActive: Boolean(e.extra.turn_active),
+              pendingPermissions: typeof e.extra.pending_permissions === 'number' ? e.extra.pending_permissions : undefined,
+              activeSubagents: typeof e.extra.active_subagents === 'number' ? e.extra.active_subagents : undefined,
+              bgCmds: typeof e.extra.bg_cmds === 'number' ? e.extra.bg_cmds : undefined,
+            },
+            error: '',
+          })
+          return
+        }
+      }
+      const partialResumeSid =
+        e instanceof ApiError && typeof e.extra.acp_closed_resume_sid === 'string'
+          ? e.extra.acp_closed_resume_sid.trim()
+          : ''
+      const rollbackFailed = e instanceof ApiError && Boolean(e.extra.rollback_failed)
+      const msg = partialResumeSid
+        ? t('convo.acp.convertPartialResume', { sid: partialResumeSid })
+        : rollbackFailed
+          ? t('convo.acp.convertRollbackFailed', { why: errorText(e) })
+          : errorText(e)
+      if (partialResumeSid || rollbackFailed) {
+        readSessionsNow()
+      }
+      if (opts.confirmBusyToken) {
+        setAcpConvertPrompt((prev) => (prev ? { ...prev, error: msg } : prev))
+      } else {
+        toast(msg, true)
+      }
+    } finally {
+      convertingKeysRef.current.delete(entry.key)
+      setConvertingKeys((prev) => {
+        if (!prev.has(entry.key)) return prev
+        const next = new Set(prev)
+        next.delete(entry.key)
+        return next
+      })
+    }
+  }
+  const resolveRestartPlanFor = (
+    e: Entry,
+    opts?: { boundAgent?: string; boundSession?: string },
+  ): LiveRestartPlan => {
+    const r = e.row
+    const liveBind = liveAgentsRef.current.get(e.key)?.getLiveState()?.bind
+    const keptBind = r?.a.exited || e.s.standalone_exited ? undefined : keptConvoState(e.s.id, e.pane)?.bind
+    const boundAgent = opts?.boundAgent ?? liveBind?.agent ?? keptBind?.agent
+    const boundSession = opts?.boundSession ?? liveBind?.session ?? keptBind?.session
+    return resolveLiveRestartPlan({
+      persistence: e.s.persistence,
+      pane: e.pane ?? r?.a.pane_id,
+      lost: r?.lost,
+      reconnecting: r?.reconnecting || e.s.state === 'reconnecting',
+      exited: r?.a.exited,
+      standaloneExited: !!e.s.standalone_exited,
+      rawAgent: r?.a.agent,
+      boundAgent,
+      rowSession: r?.a.session,
+      boundSession,
+      noSessionSentinel: NO_SESSION,
+    })
+  }
+  const requestRestartEntry = (e: Entry, opts?: { boundAgent?: string; boundSession?: string }) => {
+    if (restartingKeysRef.current.has(e.key)) return
+    const plan = resolveRestartPlanFor(e, opts)
+    if (!plan.visible || !plan.enabled) return
+    setRestartingTarget({ entry: e, plan })
+  }
+  const requestRestartEntryRef = useRef(requestRestartEntry)
+  requestRestartEntryRef.current = requestRestartEntry
+  const executeRestartEntry = async (
+    entry: Entry,
+    plan: Extract<LiveRestartPlan, { enabled: true }>,
+  ) => {
+    if (restartingKeysRef.current.has(entry.key)) return
+    restartingKeysRef.current.add(entry.key)
+    setRestartingKeys((prev) => new Set(prev).add(entry.key))
+    try {
+      await api(
+        'POST',
+        `/api/sessions/${encodeURIComponent(entry.s.id)}/agents/restart`,
+        { pane: plan.pane, kind: plan.kind, session: plan.session },
+        { timeoutMs: 25000 },
+      )
+      toast(t('agent.restarted'))
+      readSessionsNow()
+      liveAgentsRef.current.get(entry.key)?.refresh?.()
+    } catch (err) {
+      const msg = errorText(err)
+      toast(msg || t('agent.restartFailed'), true)
+    } finally {
+      restartingKeysRef.current.delete(entry.key)
+      setRestartingKeys((prev) => {
+        if (!prev.has(entry.key)) return prev
+        const next = new Set(prev)
+        next.delete(entry.key)
+        return next
+      })
+    }
+  }
+  const buildRestartMenuItem = (
+    e: Entry,
+    opts?: { boundAgent?: string; boundSession?: string; separator?: boolean },
+  ): MenuItem | null => {
+    const plan = resolveRestartPlanFor(e, opts)
+    if (!plan.visible) return null
+    const isRestarting = restartingKeys.has(e.key)
+    if (!plan.enabled) {
+      return {
+        label: t('agent.restartItem'),
+        icon: <RotateCw size={16} />,
+        disabled: true,
+        hint: t(plan.disabledReasonKey),
+        separator: opts?.separator,
+      }
+    }
+    return {
+      label: t(isRestarting ? 'agent.restarting' : 'agent.restartItem'),
+      icon: <RotateCw size={16} />,
+      disabled: isRestarting,
+      separator: opts?.separator,
+      onSelect: () => requestRestartEntry(e, opts),
+    }
+  }
   const reviveEntry = async (
     e: Entry,
     opts?: { boundAgent?: string; boundSession?: string; targetGroupId?: string },
@@ -1901,10 +3009,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     revivingKeysRef.current.add(e.key)
     setRevivingKeys((prev) => new Set(prev).add(e.key))
     try {
-      const makeKey = () =>
-        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-          ? crypto.randomUUID()
-          : `revive-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+      const makeKey = () => randomUUID()
       const baseBody = {
         kind: plan.kind,
         dir: plan.dir,
@@ -2035,6 +3140,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       if (e) matched.push({ reqId, item, entry: e })
     }
     if (matched.length > 0) {
+      // P1-R2-06: Defer hidden workbench tab/draft migration & focus changes
+      // while on /inbox; effect re-runs as soon as workbenchActive becomes true.
+      if (!workbenchActiveRef.current) return
       const focusedKey = stack ? (pickKey.current?.key ?? pick?.key ?? cur?.key ?? null) : (getFocusedTab(workspaceRef.current)?.key ?? cur?.key ?? null)
       const onPhoneList = stack && screenRef.current === 'list'
       const matchedIds = new Set(matched.map((m) => m.reqId))
@@ -2044,32 +3152,45 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         return next
       })
       for (const { item, entry: e } of matched) {
-        if (e.key !== item.key) {
-          const oldBase = 'agents ' + item.key
-          const oldPane = e.pane ? oldBase + ' ' + e.pane : ''
-          const newBase = 'agents ' + e.key
-          const newPane = e.pane ? newBase + ' ' + e.pane : ''
-          const carried = getDraft(oldBase) || (oldPane ? getDraft(oldPane) : '')
-          if (carried && !getDraft(newBase) && (!newPane || !getDraft(newPane))) {
-            keepDraft(newBase, carried)
-            if (getDraft(oldBase)) keepDraft(oldBase, '')
-            if (oldPane && getDraft(oldPane)) keepDraft(oldPane, '')
+        const intermediateKey = e.s.persistence === 'tmux' ? (item.pane ? agentKey(e.s, item.pane) : tmuxKey(e.s)) : item.key
+        const upgradePane = e.pane ?? (item.pane || undefined)
+        const sourceKeys: string[] = []
+        if (item.key !== e.key) sourceKeys.push(item.key)
+        if (intermediateKey !== item.key && intermediateKey !== e.key) sourceKeys.push(intermediateKey)
+        if (sourceKeys.length > 0) {
+          let nextWs = workspaceRef.current
+          let wsChanged = false
+          for (const srcKey of sourceKeys) {
+            migrateAgentDraftKeys(srcKey, e.key, upgradePane)
+            migratePendingAutoSendKey(srcKey, e.key)
+            const mig = migrateWorkspaceKey(nextWs, srcKey, e.key)
+            if (mig.changed) {
+              nextWs = mig.state
+              wsChanged = true
+            }
           }
-          const upgraded = mapWorkspaceTabs(workspaceRef.current, (tab) =>
-            tab.key === item.key ? { ...tab, key: e.key, s: e.s.id, pane: e.pane } : tab,
-          )
-          if (upgraded.changed) putWorkspace(upgraded.state)
+          if (wsChanged) {
+            const synced = mapWorkspaceTabs(nextWs, (tab) =>
+              tab.key === e.key && (tab.s !== e.s.id || (tab.pane ?? '') !== (e.pane ?? ''))
+                ? { ...tab, s: e.s.id, pane: e.pane }
+                : tab,
+            )
+            putWorkspace(synced.changed ? synced.state : nextWs)
+          }
         }
+        const effectiveFocusedKey =
+          !item.openInSplit && (focusedKey === e.key || focusedKey === intermediateKey) ? item.key : focusedKey
         const autoFocus =
+          workbenchActiveRef.current &&
           !item.tabClosed &&
           shouldAutoFocusArriving({
             arrivingKey: item.key,
             openInSplit: item.openInSplit,
             parentKey: item.parentKey,
-            focusedKey,
+            focusedKey: effectiveFocusedKey,
             onPhoneList,
           })
-        const asSplit = item.openInSplit && canSplit && cur && cur.key !== e.key
+        const asSplit = workbenchActiveRef.current && item.openInSplit && canSplit && cur && cur.key !== e.key
         const arrivedName =
           item.label ||
           e.row?.ws ||
@@ -2081,14 +3202,25 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           if (!item.notified && !item.tabClosed) {
             toast(t('newAgent.arrivedToast', { name: arrivedName }), false, {
               label: t('newAgent.arrivedGo'),
-              run: () => choose(e, 'tab'),
+              run: () => {
+                choose(e, 'tab')
+                if (!stack && surfaceRef.current === 'inbox') {
+                  navigate(primaryNavHref('agents', getPrefs().defaultHome))
+                }
+              },
             })
           }
           continue
         }
         if (asSplit) {
-          openSplit(e)
-        } else if (cur?.key !== e.key || e.key !== item.key) {
+          const reconciledNow = reconcileWorkerLifecycleStatus(
+            liveStatusesRef.current[e.key]?.agentStatus,
+            e.row?.status,
+            true,
+          )
+          const shouldArm = Boolean(item.hasInitialPrompt) || isActiveWorkerStatus(reconciledNow)
+          openSplit(e, undefined, { armedOnOpenWhileRunning: shouldArm, parentKey: item.parentKey })
+        } else if (cur?.key !== e.key || (focusedKey !== e.key && e.key !== item.key)) {
           choose(e, 'tab')
         }
       }
@@ -2115,7 +3247,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }, 1000)
     return () => clearTimeout(tm)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [arriving, entries])
+  }, [arriving, entries, workbenchActive])
   // Back to the list: back the ladder where it came from it, else in place.
   const toList = () => {
     guardDictationUnmount(() => {
@@ -2130,7 +3262,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // (One an address named — an alert's, a link, back — not there: said so,
   // not another shown as if it were it.)
   useEffect(() => {
-    if (!active || !cur || (stack && screen === 'list') || holding) return // (behind a terminal tab: its address is not ours)
+    if (!workbenchActive || !cur || (stack && screen === 'list') || holding) return // (behind a terminal tab or inbox surface: its address is not ours)
+    const focusedNow = getFocusedTab(workspaceRef.current)
+    if ((focusedNow && isDraftTabKey(focusedNow.key) && !pick?.explicit && !named.current) || hasPendingNewAgentAsk()) return
     const curInst = entryInst(cur, exitedAgentsOn)
     if (!(pick && pick.s === cur.s.id && (pick.pane ?? '') === (cur.pane ?? '') && (pick.inst ?? '') === (curInst ?? ''))) {
       if (named.current && pick && !picked) toast(t('agents.namedGone')) // (found under another connection of it: no)
@@ -2156,61 +3290,55 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       /* not kept */
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cur?.key, cur?.s.id, pick?.s, pick?.pane, pick?.inst, pick?.explicit, screen, active, holding])
-  // Summary notification jump (/agents?group=needs): show the agents list
-  // (on phone: list screen; on desktop/tablet: sidebar/picker), clear any
-  // search filter, and scroll to the "For you / 需要你" group once.
-  const [needsJump, setNeedsJump] = useState(() => {
-    const q = new URLSearchParams(location.search)
-    return q.get('group') === 'needs' && !q.get('alert_tag')?.trim() ? 1 : 0
-  })
+  }, [cur?.key, cur?.s.id, pick?.s, pick?.pane, pick?.inst, pick?.explicit, screen, workbenchActive, holding])
+  // Summary notification jump (/agents?group=needs) & /inbox deep-link matrix:
+  // concrete session (s/pane/inst/host+mux) > alert_tag > group=needs > /inbox > default.
+  const applyInboxDeepLink = useCallback(
+    (pathname: string, search: string): boolean => {
+      const dec = resolveInboxDeepLink({
+        pathname,
+        search,
+        isPhone: stack,
+        defaultHome: getPrefs().defaultHome,
+      })
+      if (dec.action === 'desktop_inbox') {
+        runInternalNav(() => navigate('/inbox', dec.replace))
+        return true
+      }
+      if (dec.action === 'mobile_inbox_segment') {
+        setMobileView('inbox')
+        setMobileInboxDetail(false)
+        setScreen('list')
+        if (dec.replacePath) {
+          runInternalNav(() => navigate(dec.replacePath!, true))
+        }
+        return true
+      }
+      return false
+    },
+    [stack, setMobileView],
+  )
+  // Cold-start handling for /agents?group=needs or /inbox on phone.
+  useEffect(() => {
+    applyInboxDeepLink(location.pathname, location.search)
+  }, [applyInboxDeepLink])
   const [pendingAlertClick, setPendingAlertClick] = useState<CorraldAlertRequest | null>(readPendingAlertClick)
   const [alertWaitTick, setAlertWaitTick] = useState(0)
   const alertWaitStartedRef = useRef<{ req: CorraldAlertRequest; at: number } | null>(null)
-  const pendingNeedsScroll = useRef(needsJump > 0)
-  useEffect(() => {
-    if (!needsJump) return
-    pendingNeedsScroll.current = true
-    setSideQuery('')
-    if (stack) {
-      setScreen('list')
-    } else if (window.innerWidth >= 900) {
-      local.set('corral.convoSide', '1')
-      window.dispatchEvent(new Event('corral:convo-side'))
-    } else {
-      window.dispatchEvent(new Event(OPEN_PICKER))
-    }
-  }, [needsJump, stack])
-  useEffect(() => {
-    if (!pendingNeedsScroll.current) return
-    if (stack && screen !== 'list') return
-    const raf = requestAnimationFrame(() => {
-      const root = rootRef.current ?? document
-      const todo =
-        root.querySelector<HTMLElement>('[data-group="convo.group.todo"]') ??
-        root.querySelector<HTMLElement>('.convo-list-row.is-blocked') ??
-        root.querySelector<HTMLElement>('.convo-list-groups')
-      if (todo) {
-        todo.scrollIntoView({ block: 'start' })
-        if (entries.length > 0 || sessions !== null) pendingNeedsScroll.current = false
-      }
-    })
-    return () => cancelAnimationFrame(raf)
-  }, [needsJump, stack, screen, entries.length, sessions])
 
   // The address says which (and, on a phone, which screen): back and
   // forward, a link within the app, a notification tapped.
   useEffect(() => {
     const follow = () => {
       if (internalNav.current) return
-      if (location.pathname !== '/agents') return
+      if (applyInboxDeepLink(location.pathname, location.search)) return
+      if (!isAgentsWorkbenchPath(location.pathname, getPrefs().defaultHome)) return
       const q = new URLSearchParams(location.search)
       const hasTarget = hasUrlAgentTarget(q)
       if (!hasTarget && q.get('alert_tag')?.trim()) return
+      const focusedNow = getFocusedTab(workspaceRef.current)
+      if (!hasTarget && ((focusedNow && isDraftTabKey(focusedNow.key)) || hasPendingNewAgentAsk())) return
       named.current = hasTarget
-      if (q.get('group') === 'needs') {
-        setNeedsJump((n) => n + 1)
-      }
       const p = readPick(frontPick(), exitedAgentsOn)
       setPick((was) =>
         was &&
@@ -2236,10 +3364,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     // A notification tapped on a phone's list: the address it wrote in place
     // of the list's goes down the ladder instead (back comes to the list).
     const b = onOpenRequest(() => {
+      if (applyInboxDeepLink(location.pathname, location.search)) return
       const q = new URLSearchParams(location.search)
-      if (stack && screenRef.current === 'list' && location.pathname === '/agents' && hasUrlAgentTarget(q)) {
+      if (stack && screenRef.current === 'list' && isAgentsWorkbenchPath(location.pathname, getPrefs().defaultHome) && hasUrlAgentTarget(q)) {
         const at = location.pathname + location.search
-        history.replaceState(history.state, '', '/agents')
+        history.replaceState(history.state, '', primaryNavHref('agents', getPrefs().defaultHome))
         return navigate(at, false, FROM_LIST)
       }
       follow()
@@ -2248,13 +3377,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       a()
       b()
     }
-  }, [stack])
+  }, [stack, applyInboxDeepLink])
   // Track pending corrald notification clicks (?alert_tag=...) outside `follow`
   // so URL navigation/open requests keep pendingAlertClick in sync.
   useEffect(() => {
     const syncAlertClick = () => {
       if (internalNav.current) return
-      if (location.pathname !== '/agents') return
+      if (!isAgentsWorkbenchPath(location.pathname, getPrefs().defaultHome)) return
       const q = new URLSearchParams(location.search)
       const hasTarget = hasUrlAgentTarget(q)
       const alertTag = q.get('alert_tag')?.trim() ?? ''
@@ -2350,6 +3479,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // its turn (a phone's list: none is in front). Each once a status: not
   // again while it stays so. Not a view of it: nothing is marked seen.
   const [liveStatuses, setLiveStatuses] = useState<Record<string, ActivePaneLiveStatus>>({})
+  const liveStatusesRef = useRef(liveStatuses)
+  liveStatusesRef.current = liveStatuses
   const prefetched = useRef(new Set<string>())
   const curKey = cur?.key
   const listing = stack && screen === 'list'
@@ -2464,6 +3595,25 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return () => clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [missingSig, missTick]) // (each due in its turn: the next one set once the first has come)
+  useEffect(() => {
+    const sById = new Map((sessions ?? []).map((x) => [x.id, x]))
+    const reconnectingClosed = new Set(
+      closedTabs
+        .filter((e) => {
+          const s = sById.get(e.tab.s)
+          return Boolean(s && (s.state === 'reconnecting' || summaryMissing(s)))
+        })
+        .map((e) => e.tab.key),
+    )
+    syncClosedMissingSince(
+      closedTabs.map((e) => e.tab.key),
+      new Set(entries.map((e) => e.key)),
+      Boolean(sessions) && !summariesMissing,
+      closedMissingSinceRef.current,
+      Date.now(),
+      reconnectingClosed,
+    )
+  }, [entries, sessions, summariesMissing, closedTabs])
   const longMissing = (k: string) => {
     const at = missingSince.current.get(k)
     return at !== undefined && Date.now() - at >= MISSING_MS
@@ -2547,12 +3697,40 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       }
     })
   }, [])
+  const wsByKey = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const en of entries) {
+      if (en.row) map.set(en.key, en.row.wsId)
+    }
+    return map
+  }, [entries])
+  const sameWsParentOf = (en: Entry): boolean => {
+    const row = en.row
+    if (!row || row.lost || !row.a.parent_pane) return false
+    const pk = agentKey(en.s, row.a.parent_pane)
+    return wsByKey.get(pk) === row.wsId
+  }
   const buildTabView = (x: AgentTab): TabView => {
+    if (isDraftTabKey(x.key)) {
+      const draftTitle = t('newAgent.draftTabTitle')
+      return {
+        tab: x,
+        baseTitle: draftTitle,
+        title: draftTitle,
+        program: undefined,
+        status: '',
+        mark: '',
+        ended: false,
+        hasUnsavedDraft: hasUnsavedDraftContent(draftMapRef.current.get(x.key)?.snap),
+        address: primaryNavHref('agents', getPrefs().defaultHome),
+      }
+    }
     const e = entries.find((en) => en.key === x.key)
     const r = e?.row
     const arrivingForTab = !e ? [...arriving.values()].find((a) => a.key === x.key) : undefined
     const isArrivingTab = !!arrivingForTab
     let title = x.title ?? ''
+    let topic: string | undefined
     if (e && r) {
       const kept = e.row?.a.exited || e.s.standalone_exited ? undefined : keptConvoState(e.s.id, e.pane)
       const overlay = resolveHerdrKeptOverlay({
@@ -2571,10 +3749,24 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         paneName(r.a, hostShort) ||
         readPersistedAgentTitle(r.a.session) ||
         ''
+      topic = named || undefined
       title =
         e.s.persistence === 'tmux'
-          ? tmuxRowTitle({ sessionTitle: named, cwd: r.a.cwd, agent: r.a.agent })
-          : labelOf(e, named || fallbackAgentTitle(r.a.cwd, r.a.agent) || r.a.agent, hostCount(entries), !!named).title
+          ? tmuxRowTitle({
+              sessionTitle: named,
+              windowName: r.ws,
+              autoRename: r.wsAutoRename,
+              currentCmd: r.a.current_cmd,
+              cwd: r.a.cwd,
+              agent: r.a.agent,
+            })
+          : labelOf(
+              e,
+              named || fallbackAgentTitle(r.a.cwd, r.a.agent) || r.a.agent,
+              hostCount(entries),
+              !!named,
+              sameWsParentOf(e),
+            ).title
     } else if (e) {
       const kept = e.row?.a.exited || e.s.standalone_exited ? undefined : keptConvoState(e.s.id, e.pane)
       const keptFresh = !!kept?.bind && Date.now() - kept.at < TMUX_CMDS_FRESH
@@ -2676,9 +3868,16 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const tabReconnecting = !e && isTabReconnecting(x)
     const tabInst = instFromKey(x.key, exitedAgentsOn)
     const exitedInstGone = !!tabInst && isExitedAgentsSettled()
+    const autoTitle = title || t('nav.agents')
+    const branch = r?.a.worktree?.branch || (r?.a as { git_branch?: string } | undefined)?.git_branch || undefined
     return {
       tab: x,
-      title: title || t('nav.agents'),
+      baseTitle: autoTitle,
+      title: x.customTitle || autoTitle,
+      topic,
+      hostName: e?.s.host_name,
+      cwd: r?.a.cwd,
+      branch,
       program: r?.a.agent ?? (arrivingForTab ? arrivingForTab.kind : undefined) ?? x.program,
       status,
       mark: tabReconnecting ? resolveAgentDisplayStatus({ status: 'unknown', reconnecting: true }).mark : tabDisplay.mark,
@@ -2691,25 +3890,148 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   for (const x of tabs) tabViewById.set(x.id, buildTabView(x))
   // (Its name and program kept with it: what it says once its agent is gone.)
   const viewsKey = [...tabViewById.values()]
-    .map((v) => (entries.some((e) => e.key === v.tab.key) ? `${v.tab.id}\t${v.title}\t${v.program ?? ''}` : ''))
+    .map((v) => {
+      const autoTitle = v.baseTitle ?? v.title
+      return entries.some((e) => e.key === v.tab.key) ? `${v.tab.id}\t${autoTitle}\t${v.program ?? ''}` : ''
+    })
     .join('\n')
   useEffect(() => {
     const res = mapWorkspaceTabs(workspaceRef.current, (x) => {
       const v = tabViewById.get(x.id)
-      return v && entries.some((e) => e.key === x.key) && (v.title !== x.title || v.program !== x.program)
-        ? { ...x, title: v.title, program: v.program }
+      const autoTitle = v?.baseTitle ?? v?.title
+      return v && autoTitle && entries.some((e) => e.key === x.key) && (autoTitle !== x.title || v.program !== x.program)
+        ? { ...x, title: autoTitle, program: v.program }
         : x
     })
     if (res.changed) putWorkspace(res.state)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewsKey])
+
+  // MRU recent-tabs switcher (Alt+Q everywhere, Ctrl+Tab in standalone PWA, Command Palette).
+  const mruOrderRef = useRef<string[]>([])
+  const allTabIdKey = tabs.map((x) => x.id).join(',')
+  useEffect(() => {
+    mruOrderRef.current = updateMruTabOrder(
+      mruOrderRef.current,
+      front,
+      new Set(tabs.map((x) => x.id)),
+    )
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [front, allTabIdKey])
+  const [recentSwitcher, setRecentSwitcher] = useState<{
+    groupId: string
+    ids: string[]
+    index: number
+    holdKey: 'Alt' | 'Control' | null
+  } | null>(null)
+  const recentSwitcherRef = useRef(recentSwitcher)
+  recentSwitcherRef.current = recentSwitcher
+  const commitRecentSwitcherRef = useRef<(overrideIdx?: number) => void>(() => {})
+  commitRecentSwitcherRef.current = (overrideIdx) => {
+    const curSw = recentSwitcherRef.current
+    if (!curSw) return
+    const idx = overrideIdx ?? curSw.index
+    const pickId = curSw.ids[idx]
+    setRecentSwitcher(null)
+    if (!pickId) return
+    const found = findTabInWorkspace(workspaceRef.current, pickId)
+    if (found) goTab(found.tab, found.group.id)
+  }
+  const openRecentSwitcherRef = useRef<(source: 'alt-q' | 'ctrl-tab' | 'palette', dir?: 1 | -1) => void>(() => {})
+  openRecentSwitcherRef.current = (source, dir = 1) => {
+    if (!workbenchActiveRef.current || !bar || stack) return
+    const g = getFocusedGroup(workspaceRef.current)
+    if (g.tabs.length <= 1) return
+    const curSw = recentSwitcherRef.current
+    if (curSw && curSw.groupId === g.id && curSw.ids.length > 1) {
+      setRecentSwitcher({
+        ...curSw,
+        index: (curSw.index + dir + curSw.ids.length) % curSw.ids.length,
+      })
+      return
+    }
+    const orderedIds = updateMruTabOrder(
+      mruOrderRef.current,
+      g.front,
+      new Set(g.tabs.map((x) => x.id)),
+    )
+    if (orderedIds.length <= 1) return
+    const initialIndex = dir > 0 ? 1 : orderedIds.length - 1
+    setRecentSwitcher({
+      groupId: g.id,
+      ids: orderedIds,
+      index: initialIndex,
+      holdKey: source === 'alt-q' ? 'Alt' : source === 'ctrl-tab' ? 'Control' : null,
+    })
+  }
+  useEffect(() => {
+    if (!recentSwitcher) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      const curSw = recentSwitcherRef.current
+      if (!curSw) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        setRecentSwitcher(null)
+        return
+      }
+      if (e.key === 'Enter') {
+        e.preventDefault()
+        e.stopPropagation()
+        commitRecentSwitcherRef.current()
+        return
+      }
+      if (e.key === 'ArrowDown' || (e.key === 'Tab' && !e.shiftKey)) {
+        e.preventDefault()
+        e.stopPropagation()
+        setRecentSwitcher((prev) =>
+          prev && prev.ids.length ? { ...prev, index: (prev.index + 1) % prev.ids.length } : prev,
+        )
+        return
+      }
+      if (e.key === 'ArrowUp' || (e.key === 'Tab' && e.shiftKey)) {
+        e.preventDefault()
+        e.stopPropagation()
+        setRecentSwitcher((prev) =>
+          prev && prev.ids.length ? { ...prev, index: (prev.index - 1 + prev.ids.length) % prev.ids.length } : prev,
+        )
+        return
+      }
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyQ') {
+        e.preventDefault()
+        e.stopPropagation()
+        const d = e.shiftKey ? -1 : 1
+        setRecentSwitcher((prev) =>
+          prev && prev.ids.length ? { ...prev, index: (prev.index + d + prev.ids.length) % prev.ids.length } : prev,
+        )
+      }
+    }
+    const onKeyUp = (e: KeyboardEvent) => {
+      const curSw = recentSwitcherRef.current
+      if (!curSw || !curSw.holdKey) return
+      if (e.key === curSw.holdKey) {
+        e.preventDefault()
+        commitRecentSwitcherRef.current()
+      }
+    }
+    const onBlur = () => setRecentSwitcher(null)
+    window.addEventListener('keydown', onKeyDown, true)
+    window.addEventListener('keyup', onKeyUp, true)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true)
+      window.removeEventListener('keyup', onKeyUp, true)
+      window.removeEventListener('blur', onBlur)
+    }
+  }, [recentSwitcher !== null])
+
   // The tab keys, in an installed app's window (a browser keeps them for its
   // own tabs), act on the focused editor group: Ctrl+Tab / Ctrl+Shift+Tab,
   // ⌘1…⌘9, ⌘⇧[ ⌘⇧], ⌘T (Ctrl+Shift+T), Ctrl+Shift+PageUp/PageDown.
   useEffect(() => {
-    if (!active || !bar || stack || !standalone) return
+    if (!workbenchActive || !bar || stack || !standalone) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.altKey || e.isComposing || e.keyCode === 229 || modalShown()) return
+      if (recentSwitcherRef.current || e.altKey || e.isComposing || e.keyCode === 229 || modalShown()) return
       const g = getFocusedGroup(workspaceRef.current)
       const l = g.tabs
       const at = l.findIndex((x) => x.id === g.front)
@@ -2718,17 +4040,18 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const bracket = e.key === '{' || (!plain && e.code === 'BracketLeft') ? -1 : e.key === '}' || (!plain && e.code === 'BracketRight') ? 1 : 0
       const step = (d: number) => () => l.length > 1 && at >= 0 && goTab(l[(at + d + l.length) % l.length], g.id)
       let act: (() => void) | null = null
-      if (e.key === 'Tab' && e.ctrlKey && !e.metaKey) act = step(e.shiftKey ? -1 : 1)
+      if (e.key === 'Tab' && e.ctrlKey && !e.metaKey) act = () => l.length > 1 && openRecentSwitcherRef.current('ctrl-tab', e.shiftKey ? -1 : 1)
       else if (e.ctrlKey && e.shiftKey && !e.metaKey && (e.key === 'PageUp' || e.key === 'PageDown')) act = () => at >= 0 && moveTab(g.id, l[at].id, at + (e.key === 'PageUp' ? -1 : 1))
       else if (isMac && e.metaKey && !e.ctrlKey) {
         const digit = /^Digit([1-9])$/.exec(e.code)
-        if (isT && !e.shiftKey) act = () => newTab(g.id)
+        if (isT && e.shiftKey) act = () => reopenClosedTab()
+        else if (isT && !e.shiftKey) act = () => newTab(g.id)
         else if (digit && !e.shiftKey) {
           const n = Number(digit[1])
           const to = n === 9 ? l[l.length - 1] : l[n - 1]
           act = () => to && to.id !== g.front && goTab(to, g.id)
         } else if (bracket && e.shiftKey) act = step(bracket)
-      } else if (!isMac && e.ctrlKey && e.shiftKey && !e.metaKey && isT) act = () => newTab(g.id)
+      } else if (!isMac && e.ctrlKey && e.shiftKey && !e.metaKey && isT) act = () => reopenClosedTab()
       if (!act) return
       e.preventDefault()
       e.stopPropagation()
@@ -2738,10 +4061,19 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return () => window.removeEventListener('keydown', onKey, true)
   })
   // Browser-safe workspace shortcuts (work in both browser tabs and standalone PWA):
-  // ⌥[ / ⌥] (Alt+[ / Alt+]) step tabs in the focused group; ⌥\ (Alt+\) toggles split view.
+  // ⌥[ / ⌥] (Alt+[ / Alt+]) step tabs in the focused group; ⌥\ (Alt+\) toggles split view;
+  // ⌥Q (Alt+Q) opens the MRU recent-tab switcher;
+  // Cmd/Ctrl+Shift+T reopens the most recently closed tab (leaves Alt+T thinking toggle intact).
   const wsHotkeysRef = useRef<(e: KeyboardEvent) => void>(() => {})
   wsHotkeysRef.current = (e) => {
-    if (!activeRef.current || !bar || stack || modalShown()) return
+    if (!workbenchActiveRef.current || !bar || stack || recentSwitcherRef.current || modalShown()) return
+    const isShiftT = !e.altKey && e.shiftKey && (e.code === 'KeyT' || e.key.toLowerCase() === 't')
+    if (isShiftT && ((isMac && e.metaKey && !e.ctrlKey) || (!isMac && e.ctrlKey && !e.metaKey))) {
+      e.preventDefault()
+      e.stopPropagation()
+      if (!e.repeat) reopenClosedTab()
+      return
+    }
     const el = e.target instanceof Element ? e.target : null
     const inNonComposerField =
       isMac &&
@@ -2749,6 +4081,15 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       !el.classList.contains('xterm-helper-textarea') &&
       !el.closest('.composer-input') &&
       (el.isContentEditable || el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit', 'range', 'color', 'file'].includes((el as HTMLInputElement).type)))
+    if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyQ' && !e.isComposing && e.keyCode !== 229) {
+      if (terminalHasKeys(e, prefs.keysFirst) || inNonComposerField) return
+      const g = getFocusedGroup(workspaceRef.current)
+      if (g.tabs.length <= 1) return
+      e.preventDefault()
+      e.stopPropagation()
+      if (!e.repeat) openRecentSwitcherRef.current('alt-q', e.shiftKey ? -1 : 1)
+      return
+    }
     const dir = tabStepKey(e)
     if (dir !== 0) {
       if (terminalHasKeys(e, prefs.keysFirst) || inNonComposerField) return
@@ -2778,11 +4119,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }
   }
   useEffect(() => {
-    if (!active || !bar || stack) return
+    if (!workbenchActive || !bar || stack) return
     const onKey = (e: KeyboardEvent) => wsHotkeysRef.current(e)
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [active, bar, stack])
+  }, [workbenchActive, bar, stack])
   // Resolve the active Entry for each visible editor group.
   const lastGroupEntries = useRef(new Map<string, Entry>())
   const resolveGroupEntry = (g: AgentTabGroup<AgentTab>): Entry | undefined => {
@@ -2824,8 +4165,21 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         readPersistedAgentTitle(r.a.session) ||
         ''
       return focusedEntry.s.persistence === 'tmux'
-        ? tmuxRowTitle({ sessionTitle: named, cwd: r.a.cwd, agent: r.a.agent })
-        : labelOf(focusedEntry, named || fallbackAgentTitle(r.a.cwd, r.a.agent) || r.a.agent, hostCount(entries), !!named).title
+        ? tmuxRowTitle({
+            sessionTitle: named,
+            windowName: r.ws,
+            autoRename: r.wsAutoRename,
+            currentCmd: r.a.current_cmd,
+            cwd: r.a.cwd,
+            agent: r.a.agent,
+          })
+        : labelOf(
+            focusedEntry,
+            named || fallbackAgentTitle(r.a.cwd, r.a.agent) || r.a.agent,
+            hostCount(entries),
+            !!named,
+            sameWsParentOf(focusedEntry),
+          ).title
     }
     if (focusedEntry) {
       return `${focusedEntry.s.host_name} · ${sessionWhich(focusedEntry.s, sessions ?? [])}`
@@ -2833,9 +4187,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return null
   })()
   useEffect(() => {
-    if (!active) return
+    if (!workbenchActive) {
+      setScopedLocationTitle('agents', null)
+      return
+    }
     setScopedLocationTitle('agents', focusedWindowTitle)
-  }, [active, focusedWindowTitle])
+  }, [workbenchActive, focusedWindowTitle])
   useEffect(() => () => setScopedLocationTitle('agents', null), [])
 
   // Resizable splitter drag state for 2-group split layout (CSS Grid --split-pct).
@@ -2978,9 +4335,12 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const keptConvoVer = useKeptConvoVersion()
   const wtCacheVer = useSyncExternalStore(subscribeWorktreeCache, getWorktreeCacheVersion, getWorktreeCacheVersion)
   const lang = getLang()
+  const i18nRev = getI18nRev()
   const sidebarRowMenuRef = useRef<((e: Entry) => (MenuItem | null)[]) | null>(null)
   const previewTabKey = focusedGroup.tabs.find((x) => x.preview)?.key ?? tabs.find((x) => x.preview)?.key ?? null
   const [fallbackSideShown, setFallbackSideShown] = useState(true)
+  const [wbSideDrawerOpen, setWbSideDrawerOpen] = useState(false)
+  const wbDrawerSwipeRef = useRef<{ x: number; y: number } | null>(null)
   const [fallbackClosing, setFallbackClosing] = useState<Entry | null>(null)
   const [fallbackRenaming, setFallbackRenaming] = useState<RenameTarget | null>(null)
   const [placedAs, setPlacedAs] = useState<{ key: string; as: NonNullable<ConvoListRow['placeAs']> } | null>(() => {
@@ -2990,6 +4350,41 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   useEffect(() => void (carry().placed = placedAs ? { key: placedAs.key, as: placedAs.as } : undefined), [placedAs])
 
   const wbOn = wb && !!bar && !stack
+  useEffect(() => {
+    if (fallbackSideShown || stack || !wbOn || !active) {
+      setWbSideDrawerOpen(false)
+    }
+  }, [fallbackSideShown, stack, wbOn, active])
+
+  useEffect(() => {
+    if (!wbOn || stack || !active) return
+    const onOpenDrawer = () => {
+      if (!fallbackSideShown) setWbSideDrawerOpen(true)
+    }
+    const onNewAgent = () => setWbSideDrawerOpen(false)
+    window.addEventListener(WB_SIDE_DRAWER_EVENT, onOpenDrawer)
+    window.addEventListener(NEW_AGENT, onNewAgent)
+    return () => {
+      window.removeEventListener(WB_SIDE_DRAWER_EVENT, onOpenDrawer)
+      window.removeEventListener(NEW_AGENT, onNewAgent)
+    }
+  }, [wbOn, stack, active, fallbackSideShown])
+
+  useEffect(() => {
+    if (!wbSideDrawerOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return
+      const otherModal = [...document.querySelectorAll('[aria-modal="true"], [role="menu"], [role="dialog"]')].some(
+        (el) => !el.classList.contains('wb-side-drawer') && el.getClientRects().length > 0,
+      )
+      if (otherModal) return
+      e.preventDefault()
+      e.stopPropagation()
+      setWbSideDrawerOpen(false)
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [wbSideDrawerOpen])
   const focusedKey = focusedEntry?.key ?? null
   const idleScopeKey = resolveIdleExpandedScope({
     isPhone: stack,
@@ -3011,20 +4406,36 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         !stack && previewTabKey !== e.key
           ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => choose(e, 'tab') }
           : null,
+        !stack
+          ? { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, onSelect: () => openInNewAgentWindow(chatAddress(e, exitedAgentsOn)) }
+          : null,
         !e.s.standalone_exited
-          ? {
-              label: t('convo.showTerminal'),
-              icon: <SquareTerminal size={16} />,
-              onSelect: () =>
-                navigate(
-                  buildTerminalUrlFromChat(e.s.id, {
-                    pane: e.pane,
-                    isHerdr: e.s.persistence === 'herdr',
-                    isTmux: e.s.persistence === 'tmux',
-                    returnTo: chatAddress(e, exitedAgentsOn),
-                  }),
-                ),
-            }
+          ? e.s.persistence === 'acp'
+            ? (() => {
+                const conv = resolveAgyConvertFor(e)
+                if (!conv.visible || !conv.targetMode) return null
+                return {
+                  label: t('convo.acp.convertToTerminal'),
+                  icon: <ArrowLeftRight size={16} />,
+                  disabled: !conv.enabled || convertingKeysRef.current.has(e.key),
+                  title: conv.reasonKey ? t(conv.reasonKey as I18nKey) : undefined,
+                  hint: !conv.enabled && conv.reasonKey ? t(conv.reasonKey as I18nKey) : undefined,
+                  onSelect: () => void convertAgyMode(e, { targetMode: 'terminal' }),
+                }
+              })()
+            : {
+                label: t('convo.showTerminal'),
+                icon: <SquareTerminal size={16} />,
+                onSelect: () =>
+                  navigate(
+                    buildTerminalUrlFromChat(e.s.id, {
+                      pane: e.pane,
+                      isHerdr: e.s.persistence === 'herdr',
+                      isTmux: e.s.persistence === 'tmux',
+                      returnTo: chatAddress(e, exitedAgentsOn),
+                    }),
+                  ),
+              }
           : null,
       ]
     }
@@ -3060,121 +4471,153 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       setPrefs({ pinnedAgents: next, pinFixedOrder: true })
       if (autoFixed) toast(t('agents.pinFixedAuto'))
     }
-    return [
-      !stack && previewTabKey !== e.key
-        ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => choose(e, 'tab') }
-        : null,
-      revivePlan
-        ? {
-            label: t(isReviving ? 'agents.reviving' : 'agents.revive'),
-            icon: <RotateCcw size={16} />,
-            disabled: isReviving,
-            onSelect: () => void reviveEntry(e),
-          }
-        : null,
-      (e.s.persistence === 'herdr' || e.s.persistence === 'tmux') && !!r && !r.lost && r.status === 'idle' && (!!e.pane || (isStandaloneExited && !!r.a.instance_id))
-        ? {
-            label: t('agents.markUnread'),
-            icon: <CircleDot size={16} />,
-            onSelect: () => {
-              if (e.key === focusedKey) manuallyUnreadKeys.add(e.key)
-              const req = isStandaloneExited
-                ? api<{ unread?: boolean }>('POST', '/api/exited-agents/unread', {
-                    instance_id: r.a.instance_id || '',
-                    host_id: e.s.host_id,
-                    round: r.a.round ?? 0,
-                    session: r.a.session || '',
-                  })
-                : api<{ unread?: boolean }>(
-                    'POST',
-                    `/api/sessions/${encodeURIComponent(e.s.id)}/herdr/panes/${encodeURIComponent(e.pane!)}/unread`,
-                    exitedAgentsOn ? { session: r.a.session || '', instance_id: r.a.instance_id || '', round: r.a.round ?? 0 } : { session: r.a.session || '' },
-                  )
-              void req.then(
-                (res) => {
-                  if (!res?.unread) {
-                    manuallyUnreadKeys.delete(e.key)
-                    toast(t('agents.markUnreadRejected'), true)
-                    readSessionsNow()
-                    return
-                  }
-                  toast(t('agents.markedUnread'))
-                  readSessionsNow()
-                },
-                (err) => {
-                  manuallyUnreadKeys.delete(e.key)
-                  toast(errorText(err), true)
-                },
-              )
-            },
-          }
-        : null,
-      !isStandaloneExited
-        ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: () => navigate(buildTerminalUrlFromChat(e.s.id, { pane: e.pane, isHerdr: e.s.persistence === 'herdr', isTmux: e.s.persistence === 'tmux', returnTo: chatAddress(e, exitedAgentsOn) })) }
-        : null,
-      {
-        label: t(pinnedNow ? 'agents.unpin' : 'agents.pin'),
-        icon: pinnedNow ? <PinOff size={16} /> : <Pin size={16} />,
-        onSelect: () => {
-          if (pinnedNow) return setPrefs({ pinnedAgents: pins.filter((k) => k !== e.key) })
-          if (visiblePins.length >= maxPinned) return toast(t('agents.pinFull', { n: maxPinned }), true)
-          setPrefs({ pinnedAgents: makeRoom(pins, here, maxPinned - 1).concat(e.key) })
+    return joinMenuGroups([
+      [
+        !stack && previewTabKey !== e.key
+          ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => choose(e, 'tab') }
+          : null,
+        !stack
+          ? { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, onSelect: () => openInNewAgentWindow(chatAddress(e, exitedAgentsOn)) }
+          : null,
+        revivePlan
+          ? {
+              label: t(isReviving ? 'agents.reviving' : 'agents.revive'),
+              icon: <RotateCcw size={16} />,
+              disabled: isReviving,
+              onSelect: () => void reviveEntry(e),
+            }
+          : null,
+        {
+          label: t(pinnedNow ? 'agents.unpin' : 'agents.pin'),
+          icon: pinnedNow ? <PinOff size={16} /> : <Pin size={16} />,
+          onSelect: () => {
+            if (pinnedNow) return setPrefs({ pinnedAgents: pins.filter((k) => k !== e.key) })
+            if (visiblePins.length >= maxPinned) return toast(t('agents.pinFull', { n: maxPinned }), true)
+            setPrefs({ pinnedAgents: makeRoom(pins, here, maxPinned - 1).concat(e.key) })
+          },
         },
-      },
-      pinPos >= 0 && visiblePins.length >= 2
-        ? {
-            label: t('agents.pinOrder'),
-            icon: <ArrowUpDown size={16} />,
-            actions: [
-              { label: t('agents.pinTop'), icon: <ArrowUpToLine size={15} />, disabled: pinPos === 0, onSelect: movePin('top') },
-              { label: t('agents.pinUp'), icon: <ArrowUp size={15} />, disabled: pinPos === 0, onSelect: movePin('up') },
-              { label: t('agents.pinDown'), icon: <ArrowDown size={15} />, disabled: pinPos === visiblePins.length - 1, onSelect: movePin('down') },
-            ],
-          }
-        : null,
-      isHerdrLive
-        ? {
-            label: t('newAgent.subagentItem'),
-            icon: <GitFork size={16} />,
-            onSelect: () =>
-              setNewAgent({
-                sessionId: e.s.id,
-                pane: r.a.pane_id,
-                title: (r.ws && r.ws !== '~' ? r.ws : '') || dirName(r.a.cwd) || r.a.agent,
-                dir: r.a.cwd || '~/',
-                ws: r.ws,
-              }),
-          }
-        : null,
-      isHerdrLive && r.wsId
-        ? {
-            label: t('rename.item'),
-            hint: t('rename.menuHint'),
-            icon: <TextCursorInput size={16} />,
-            onSelect: () =>
-              setFallbackRenaming({
-                sessionId: e.s.id,
-                ws: { id: r.wsId, label: r.ws },
-                tab: r.a.tab ? { id: r.a.tab, label: r.a.tab_label ?? '' } : undefined,
-                pane: { id: r.a.pane_id, label: r.a.label ?? '' },
-              }),
-          }
-        : null,
-      sess && sess !== NO_SESSION
-        ? {
-            label: t('convo.copySession'),
-            icon: <Copy size={16} />,
-            onSelect: async () => {
-              const ok = await copyText(sess).catch(() => false)
-              toast(ok ? t('convo.sessionCopied', { id: sess.slice(0, 8) }) : t('convo.sessionCopyFailed'), !ok)
+        pinPos >= 0 && visiblePins.length >= 2
+          ? {
+              label: t('agents.pinOrder'),
+              icon: <ArrowUpDown size={16} />,
+              actions: [
+                { label: t('agents.pinTop'), icon: <ArrowUpToLine size={15} />, disabled: pinPos === 0, onSelect: movePin('top') },
+                { label: t('agents.pinUp'), icon: <ArrowUp size={15} />, disabled: pinPos === 0, onSelect: movePin('up') },
+                { label: t('agents.pinDown'), icon: <ArrowDown size={15} />, disabled: pinPos === visiblePins.length - 1, onSelect: movePin('down') },
+              ],
+            }
+          : null,
+        (e.s.persistence === 'herdr' || e.s.persistence === 'tmux') && !!r && !r.lost && r.status === 'idle' && (!!e.pane || (isStandaloneExited && !!r.a.instance_id))
+          ? {
+              label: t('agents.markUnread'),
+              icon: <CircleDot size={16} />,
+              onSelect: () => {
+                if (e.key === focusedKey) manuallyUnreadKeys.add(e.key)
+                const req = isStandaloneExited
+                  ? api<{ unread?: boolean }>('POST', '/api/exited-agents/unread', {
+                      instance_id: r.a.instance_id || '',
+                      host_id: e.s.host_id,
+                      round: r.a.round ?? 0,
+                      session: r.a.session || '',
+                    })
+                  : api<{ unread?: boolean }>(
+                      'POST',
+                      `/api/sessions/${encodeURIComponent(e.s.id)}/herdr/panes/${encodeURIComponent(e.pane!)}/unread`,
+                      exitedAgentsOn ? { session: r.a.session || '', instance_id: r.a.instance_id || '', round: r.a.round ?? 0 } : { session: r.a.session || '' },
+                    )
+                void req.then(
+                  (res) => {
+                    if (!res?.unread) {
+                      manuallyUnreadKeys.delete(e.key)
+                      toast(t('agents.markUnreadRejected'), true)
+                      readSessionsNow()
+                      return
+                    }
+                    toast(t('agents.markedUnread'))
+                    readSessionsNow()
+                  },
+                  (err) => {
+                    manuallyUnreadKeys.delete(e.key)
+                    toast(errorText(err), true)
+                  },
+                )
+              },
+            }
+          : null,
+      ],
+      [
+        !isStandaloneExited && e.s.persistence !== 'acp'
+          ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: () => navigate(buildTerminalUrlFromChat(e.s.id, { pane: e.pane, isHerdr: e.s.persistence === 'herdr', isTmux: e.s.persistence === 'tmux', returnTo: chatAddress(e, exitedAgentsOn) })) }
+          : null,
+        (() => {
+          const conv = resolveAgyConvertFor(e)
+          if (!conv.visible || !conv.targetMode) return null
+          const setupAct = !conv.enabled && conv.targetMode === 'acp' ? agyCorraldSetupActionForReason(conv.rawReason) : null
+          return {
+            label: t(conv.targetMode === 'terminal' ? 'convo.acp.convertToTerminal' : 'convo.acp.convertToAcp'),
+            icon: <ArrowLeftRight size={16} />,
+            disabled: (!conv.enabled && !setupAct) || convertingKeysRef.current.has(e.key),
+            title: conv.reasonKey ? t(conv.reasonKey as I18nKey) : undefined,
+            hint: setupAct
+              ? t(agyCorraldSetupCtaI18nKey(setupAct) as I18nKey)
+              : !conv.enabled && conv.reasonKey
+                ? t(conv.reasonKey as I18nKey)
+                : undefined,
+            onSelect: () => {
+              if (setupAct && conv.rawReason) {
+                openAcpCorraldSetup(e.s.host_id, e.s.host_name, conv.rawReason)
+                return
+              }
+              void convertAgyMode(e, { targetMode: conv.targetMode! })
             },
           }
-        : null,
-      canClose ? { label: t('agents.close'), icon: <Power size={16} />, danger: true, separator: true, onSelect: () => setFallbackClosing(e) } : null,
-      isExited && r?.a.instance_id
-        ? { label: t('agents.dismissExited'), icon: <Trash2 size={16} />, separator: true, onSelect: () => void dismissExitedEntry(e) }
-        : null,
-    ]
+        })(),
+        isHerdrLive
+          ? {
+              label: t('newAgent.subagentItem'),
+              icon: <GitFork size={16} />,
+              onSelect: () =>
+                setNewAgent({
+                  sessionId: e.s.id,
+                  pane: r.a.pane_id,
+                  title: (r.ws && r.ws !== '~' ? r.ws : '') || dirName(r.a.cwd) || r.a.agent,
+                  dir: r.a.cwd || '~/',
+                  ws: r.ws,
+                }),
+            }
+          : null,
+        isHerdrLive && r.wsId
+          ? {
+              label: t('rename.item'),
+              icon: <TextCursorInput size={16} />,
+              onSelect: () =>
+                setFallbackRenaming({
+                  sessionId: e.s.id,
+                  ws: { id: r.wsId, label: r.ws },
+                  tab: r.a.tab ? { id: r.a.tab, label: r.a.tab_label ?? '' } : undefined,
+                  pane: { id: r.a.pane_id, label: r.a.label ?? '' },
+                }),
+            }
+          : null,
+        sess && sess !== NO_SESSION
+          ? {
+              label: t('convo.copySession'),
+              icon: <Copy size={16} />,
+              onSelect: async () => {
+                const ok = await copyText(sess).catch(() => false)
+                toast(ok ? t('convo.sessionCopied', { id: sess.slice(0, 8) }) : t('convo.sessionCopyFailed'), !ok)
+              },
+            }
+          : null,
+      ],
+      [
+        buildRestartMenuItem(e),
+        canClose ? { label: t('agents.close'), icon: <Power size={16} />, danger: true, onSelect: () => setFallbackClosing(e) } : null,
+        isExited && r?.a.instance_id
+          ? { label: t('agents.dismissExited'), icon: <Trash2 size={16} />, onSelect: () => void dismissExitedEntry(e) }
+          : null,
+      ],
+    ])
   }
   const chooseFromListRef = useRef(chooseFromList)
   chooseFromListRef.current = chooseFromList
@@ -3198,9 +4641,674 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       exitedAgentsOn,
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessions, displayEntries, prefs.pinnedAgents, effectiveFocusedKey, splitKeysSig, arrivingKeyUpgrades, placedAs, liveStatuses, keptConvoVer, wtCacheVer, lang, exitedAgentsOn])
-  const sideEmpty = useMemo(() => <p className="agents-list-none">{t('agents.sideEmpty')}</p>, [lang])
+  }, [sessions, displayEntries, prefs.pinnedAgents, effectiveFocusedKey, splitKeysSig, arrivingKeyUpgrades, placedAs, liveStatuses, keptConvoVer, wtCacheVer, lang, i18nRev, exitedAgentsOn])
+  const sideEmpty = useMemo(() => <p className="agents-list-none">{t('agents.sideEmpty')}</p>, [lang, i18nRev])
   const focusedRow = effectiveFocusedKey ? sidebarRows.find((r) => r.key === effectiveFocusedKey) : undefined
+
+  // Inbox v2 & Host Project Tree backed by shared `displayEntries` + `sidebarRows` + `inboxStore`.
+  const inboxSnap = useInboxStore(shellActive)
+  const inboxPersisted = inboxSnap.states
+  const [inboxClockMs, setInboxClockMs] = useState(() => Date.now())
+  const [openedInboxItemKey, setOpenedInboxItemKey] = useState<string | null>(null)
+  const [inboxTab, setInboxTab] = useState<InboxTabKind>('pending')
+  const [inboxFilter, setInboxFilter] = useState<InboxFilterKind>('all')
+  const [inboxQuery, setInboxQuery] = useState('')
+  const [inboxSnoozedOpen, setInboxSnoozedOpen] = useState(false)
+  const inboxScrollTopRef = useRef(0)
+  const inboxAutoDrillCounterRef = useRef(0)
+  const [inboxAutoDrillSeq, setInboxAutoDrillSeq] = useState(0)
+  const [inboxReturnOrigin, setInboxReturnOrigin] = useState<InboxReturnOrigin | null>(null)
+
+  useEffect(() => {
+    setInboxTab('pending')
+    setInboxFilter('all')
+    setInboxQuery('')
+    setInboxSnoozedOpen(false)
+    inboxScrollTopRef.current = 0
+    setInboxAutoDrillSeq(0)
+    setInboxReturnOrigin(null)
+    setOpenedInboxItemKey(null)
+  }, [user])
+
+  useEffect(() => {
+    if (inboxActive) setInboxReturnOrigin(null)
+  }, [inboxActive])
+
+  const handleInboxScrollTopChange = useCallback((top: number) => {
+    inboxScrollTopRef.current = top
+  }, [])
+  const handleConsumeInboxAutoDrill = useCallback(() => {
+    setInboxAutoDrillSeq(0)
+  }, [])
+  const handleRetryInboxLoad = useCallback(() => {
+    void refreshInboxState()
+  }, [])
+
+  const entryByKey = useMemo(() => {
+    const map = new Map<string, Entry>()
+    for (const e of displayEntries) map.set(e.key, e)
+    return map
+  }, [displayEntries])
+
+  const inboxServerOf = useCallback((e: Entry): string => {
+    return canonicalInboxServerKey(e.s)
+  }, [])
+
+  const gitLandedOf = useCallback((e: Entry) => {
+    if (e.row?.a.git_landed) return e.row.a.git_landed
+    const cwd = e.row?.a.cwd
+    if (cwd && (e.s.meta?.t === 'herdr' || e.s.meta?.t === 'tmux') && e.s.meta.git_landed_by_cwd) {
+      return e.s.meta.git_landed_by_cwd[cwd]
+    }
+    return undefined
+  }, [])
+
+  const resolveRowWorktreeInfo = useCallback(
+    (row: ConvoListRow, e: Entry | undefined) => {
+      void wtCacheVer
+      const hostId = row.hostId ?? e?.s.host_id ?? 0
+      const cwd = e?.row?.a.cwd ?? row.projectKey ?? ''
+      const serverWt = e?.row?.a.worktree
+      const gitLanded = e ? gitLandedOf(e) : undefined
+      const fallbackBranch = gitLanded?.branch?.trim() || undefined
+      if (serverWt?.path?.trim()) {
+        return {
+          isLinked: true,
+          branch: serverWt.branch?.trim() || fallbackBranch,
+          mainDir: serverWt.main?.trim() || undefined,
+          label: row.worktree?.label,
+        }
+      }
+      const cached = hostId && cwd ? getCachedWorktreeForDir(hostId, cwd, e?.s.id) : null
+      if (cached) {
+        if (!cached.worktree) return undefined
+        return {
+          isLinked: true,
+          branch: cached.branch?.trim() || fallbackBranch,
+          mainDir: cached.mainPath?.trim() || undefined,
+          label: row.worktree?.label,
+        }
+      }
+      const detected = cwd ? detectWorktreeFromPath(cwd) : null
+      if (detected) {
+        return {
+          isLinked: true,
+          branch: fallbackBranch || detected.name,
+          mainDir: detected.mainPath,
+          label: row.worktree?.label,
+        }
+      }
+      if (row.worktree) {
+        return {
+          isLinked: true,
+          branch: fallbackBranch,
+          label: row.worktree.label,
+        }
+      }
+      return undefined
+    },
+    [wtCacheVer, gitLandedOf],
+  )
+
+  // Map each parent key to the set of pane/session IDs already materialized as
+  // independent herdr-child panes so row.tasks background counts never double-count them.
+  const childPaneIdsByParent = useMemo(() => {
+    const map = new Map<string, Set<string>>()
+    for (const r of sidebarRows) {
+      if (!r.parentKey) continue
+      const ce = entryByKey.get(r.key)
+      let ids = map.get(r.parentKey)
+      if (!ids) {
+        ids = new Set<string>()
+        map.set(r.parentKey, ids)
+      }
+      const addId = (v?: string) => {
+        const s = v?.trim().toLowerCase()
+        if (s) ids!.add(s)
+      }
+      addId(ce?.pane)
+      addId(ce?.row?.a.pane_id)
+      addId(ce?.row?.a.session)
+    }
+    return map
+  }, [sidebarRows, entryByKey])
+
+  const resolveRowBgSummary = useCallback(
+    (row: ConvoListRow) => {
+      const childIds = childPaneIdsByParent.get(row.key)
+      let removedAgents = 0
+      const filteredTasks = row.tasks?.filter((x) => {
+        if (x.kind === 'agent' && childIds && childIds.size > 0) {
+          const idLow = x.id?.trim().toLowerCase()
+          const taskLow = x.task?.trim().toLowerCase()
+          if ((idLow && childIds.has(idLow)) || (taskLow && childIds.has(taskLow))) {
+            if (x.live !== false) removedAgents++
+            return false
+          }
+        }
+        return true
+      })
+      const adjBgN = row.bgN !== undefined ? Math.max(0, row.bgN - removedAgents) : undefined
+      const counts = countBgWork({
+        bgN: adjBgN,
+        cmds: row.cmds,
+        tasks: filteredTasks,
+        bgOverflow: row.bgOverflow,
+      })
+      const liveCmd = filteredTasks?.find((x) => x.live !== false && x.kind === 'cmd')
+      const liveCmdLabel = (liveCmd?.name || liveCmd?.cmd || row.cmds?.list?.[0]?.desc || row.cmds?.list?.[0]?.title || '').trim()
+      let bgNote = ''
+      if (counts.total > 0) {
+        const base = formatBgRunningNote(counts, t)
+        bgNote = liveCmdLabel ? `${base} · ${liveCmdLabel}` : base
+      }
+      return {
+        bgCmdCount: counts.total,
+        bgNote,
+      }
+    },
+    [childPaneIdsByParent, i18nRev],
+  )
+
+  const inboxInputs = useMemo((): InboxAgentInput[] => {
+    return sidebarRows.map((row) => {
+      const e = entryByKey.get(row.key)
+      const server = e ? inboxServerOf(e) : ''
+      const pane = e?.pane ?? e?.row?.a.pane_id ?? ''
+      const sourceLabel = e ? observedSourceLabel(e.s) : ''
+      const bgSummary = resolveRowBgSummary(row)
+      const wtInfo = resolveRowWorktreeInfo(row, e)
+      const gl = e ? gitLandedOf(e) : undefined
+      const liveGlance = e ? glanceOf(e.s.id, e.pane, row.liveStatus ?? row.status, row.since) : ''
+      return {
+        key: row.key,
+        hostId: row.hostId ?? e?.s.host_id ?? 0,
+        hostName: row.hostName ?? e?.s.host_name ?? '',
+        server,
+        pane,
+        sessionId: e?.s.id ?? '',
+        agentSession: e?.row?.a.session ?? '',
+        instanceId: e?.row?.a.instance_id ?? '',
+        sourceLabel,
+        cwd: e?.row?.a.cwd ?? row.projectKey ?? '',
+        branch: wtInfo?.branch || gl?.branch || '',
+        title: row.title,
+        where: row.where,
+        program: row.program,
+        mux: row.mux,
+        status: row.status,
+        liveStatus: row.liveStatus,
+        waitKind: row.waitKind,
+        now: row.now,
+        waitSummary: e?.row?.a.wait_summary ?? '',
+        lastSummary: e?.row?.a.last_summary ?? '',
+        liveGlance,
+        failed: row.failed,
+        exited: row.exited,
+        exitAbnormal: row.exitAbnormal,
+        interrupted: row.interrupted,
+        lost: row.lost,
+        reconnecting: row.reconnecting,
+        parentKey: row.parentKey,
+        since: row.since,
+        waitingSince: row.waitingSince,
+        createdAt: row.createdAt,
+        mark: e?.row?.a.turn_mark ?? '',
+        round: e?.row?.a.round ?? 0,
+        bg: row.bg,
+        bgN: row.bgN,
+        cmdsCount: row.cmds?.n ?? 0,
+        bgCmdCount: bgSummary.bgCmdCount,
+        bgNote: bgSummary.bgNote,
+        worktreeInfo: wtInfo,
+        gitLanded: gl,
+      }
+    })
+  }, [sidebarRows, entryByKey, inboxServerOf, gitLandedOf, resolveRowBgSummary, resolveRowWorktreeInfo, keptConvoVer])
+
+  const translateInboxKey = useCallback((k: string) => t(k as I18nKey), [i18nRev])
+
+  const inboxV2 = useMemo(
+    () =>
+      buildInboxV2Projection(inboxInputs, inboxSnap.deliveries, inboxClockMs, {
+        persistedByKey: inboxPersisted,
+        openedItemKey: inboxActive ? openedInboxItemKey : null,
+        translate: translateInboxKey,
+      }),
+    [inboxInputs, inboxSnap.deliveries, inboxClockMs, inboxPersisted, inboxActive, openedInboxItemKey, translateInboxKey],
+  )
+
+  // Schedule wall-clock wakeup timer for snoozed delivery expirations.
+  useEffect(() => {
+    const nextMs = inboxV2.nextSnoozeWakeMs
+    if (typeof nextMs !== 'number' || !Number.isFinite(nextMs) || nextMs <= 0) return
+    const timer = window.setTimeout(() => {
+      setInboxClockMs(Date.now())
+      void refreshInboxState()
+    }, Math.min(nextMs, 60_000))
+    return () => window.clearTimeout(timer)
+  }, [inboxV2.nextSnoozeWakeMs])
+
+  const outcomeKeySet = useMemo(() => {
+    const s = new Set<string>()
+    for (const d of inboxV2.pendingDeliveries) {
+      if (!d.pinnedCompleted && d.liveMatch.liveKey) s.add(d.liveMatch.liveKey)
+    }
+    return s
+  }, [inboxV2.pendingDeliveries])
+
+  const treeInputs = useMemo((): HostTreeAgentInput[] => {
+    return sidebarRows.map((row) => {
+      const e = entryByKey.get(row.key)
+      const server = e ? inboxServerOf(e) : ''
+      const pane = e?.pane ?? e?.row?.a.pane_id ?? ''
+      const persisted = lookupInboxPersistedState(inboxPersisted, row.hostId ?? e?.s.host_id ?? 0, server, pane)
+      const bgSummary = resolveRowBgSummary(row)
+      return {
+        key: row.key,
+        hostId: row.hostId ?? e?.s.host_id ?? 0,
+        hostName: row.hostName ?? e?.s.host_name ?? '',
+        cwd: e?.row?.a.cwd ?? row.projectKey ?? '',
+        title: row.title,
+        titleSource: row.titleSource,
+        where: row.where,
+        program: row.program,
+        mux: row.mux,
+        sourceLabel: e ? observedSourceLabel(e.s) : '',
+        status: row.status,
+        liveStatus: row.liveStatus,
+        lost: row.lost,
+        reconnecting: row.reconnecting,
+        exited: row.exited,
+        exitAbnormal: row.exitAbnormal,
+        failed: row.failed,
+        interrupted: row.interrupted,
+        parentKey: row.parentKey,
+        createdAt: row.createdAt,
+        since: row.since,
+        current: row.current,
+        inSplit: row.inSplit,
+        pinned: row.pinned,
+        snoozedUntil: persisted?.snoozedUntil ?? 0,
+        gitLanded: e ? gitLandedOf(e) : undefined,
+        isOutcomeUnread: outcomeKeySet.has(row.key),
+        bg: row.bg,
+        cmdsCount: row.cmds?.n ?? 0,
+        bgCmdCount: bgSummary.bgCmdCount,
+        bgNote: bgSummary.bgNote,
+        worktreeInfo: resolveRowWorktreeInfo(row, e),
+        now: row.now,
+        waitKind: row.waitKind,
+      }
+    })
+  }, [sidebarRows, entryByKey, inboxServerOf, inboxPersisted, gitLandedOf, outcomeKeySet, resolveRowBgSummary, resolveRowWorktreeInfo])
+
+  const handleSnoozeByKey = useCallback(
+    (key: string, durationMs: number) => {
+      const e = entryByKey.get(key)
+      if (!e) return
+      const pane = e.pane ?? e.row?.a.pane_id ?? ''
+      if (!pane) return
+      void snoozeInboxAgent({
+        hostId: e.s.host_id,
+        server: inboxServerOf(e),
+        pane,
+        session: e.row?.a.session ?? '',
+        durationMs,
+      }).then(
+        () => {
+          setInboxClockMs(Date.now())
+          toast(t(durationMs > 0 ? 'inbox.snoozedToast' : 'inbox.unsnoozedToast'))
+        },
+        (err) => {
+          if (err instanceof ApiError && err.code === 'cannot_snooze_blocked') {
+            toast(t('inbox.cannotSnoozeBlocked'), true)
+          } else {
+            toast(errorText(err), true)
+          }
+        },
+      )
+    },
+    [entryByKey, inboxServerOf, toast],
+  )
+
+  const handleAskResolvedInChat = useCallback((_resolvedKey: string) => {
+    void refreshInboxState()
+  }, [])
+
+  const resolveInboxLiveBinding = useCallback(
+    (opts: {
+      key?: string
+      hostId: number
+      server: string
+      pane: string
+      sessionId?: string
+      instanceId?: string
+    }): InboxLiveBinding | null => {
+      if (opts.key) {
+        const direct = entryByKey.get(opts.key)
+        if (direct) return { session: direct.s, pane: direct.pane, row: direct.row }
+      }
+      if (opts.instanceId) {
+        const byInst = displayEntries.find((e) => e.row?.a.instance_id === opts.instanceId)
+        if (byInst) return { session: byInst.s, pane: byInst.pane, row: byInst.row }
+      }
+      const normSrv = (opts.server ?? '').trim()
+      const byPane = displayEntries.find((e) => {
+        if (e.s.host_id !== opts.hostId) return false
+        const p = e.pane ?? e.row?.a.pane_id ?? ''
+        if (!p || p !== opts.pane) return false
+        if (!normSrv) return true
+        return inboxServerOf(e) === normSrv
+      })
+      if (byPane) return { session: byPane.s, pane: byPane.pane, row: byPane.row }
+      if (opts.sessionId) {
+        const bySid = displayEntries.find(
+          (e) => e.s.id === opts.sessionId && (!opts.pane || (e.pane ?? e.row?.a.pane_id ?? '') === opts.pane),
+        )
+        if (bySid) return { session: bySid.s, pane: bySid.pane, row: bySid.row }
+      }
+      return null
+    },
+    [entryByKey, displayEntries, inboxServerOf],
+  )
+
+  const handleOpenInboxInWorkbench = useCallback(
+    (item: InboxQueueItem, explicitTargetKey?: string, meta?: InboxOpenWorkbenchMeta) => {
+      const targetKey =
+        explicitTargetKey ??
+        (item.kind === 'ask' ? item.askTargets[0]?.key ?? item.key : item.liveMatch.liveKey ?? undefined)
+      const binding = resolveInboxLiveBinding({
+        key: targetKey,
+        hostId: item.hostId,
+        server: item.server,
+        pane: item.pane,
+        sessionId: item.sessionId,
+        instanceId: item.kind === 'delivery' ? item.instanceId : undefined,
+      })
+      const entry = targetKey ? entryByKey.get(targetKey) : undefined
+      const resolvedEntry =
+        entry ??
+        (binding
+          ? displayEntries.find(
+              (e) => e.s.id === binding.session.id && (e.pane ?? e.row?.a.pane_id ?? '') === (binding.pane ?? ''),
+            )
+          : undefined)
+      const originExpectedItems: InboxReturnExpectedItem[] =
+        meta?.expectedItems ??
+        (item.kind === 'delivery' && !item.isLocalTransient && item.id > 0 && !item.pinnedCompleted && item.state === 'pending'
+          ? [
+              {
+                id: item.id,
+                initialVersion: item.version,
+                initialReadAt: item.readAt,
+                outcomeKind: item.outcomeKind,
+                agentSession: item.agentSession,
+              },
+            ]
+          : [])
+      const originAgentSession = item.agentSession || resolvedEntry?.row?.a.session || ''
+      const nextOriginKey = meta?.nextItemKey ?? null
+      if (resolvedEntry) {
+        setInboxReturnOrigin({
+          targetKey: resolvedEntry.key,
+          agentSession: originAgentSession,
+          expectedItems: originExpectedItems,
+          nextItemKey: nextOriginKey,
+        })
+        choose(resolvedEntry, 'tab')
+        if (stack) {
+          setMobileInboxDetail(false)
+          setScreen('chat')
+        } else {
+          navigate(primaryNavHref('agents', getPrefs().defaultHome))
+        }
+        return
+      }
+      if (binding) {
+        setInboxReturnOrigin({
+          targetKey: targetKey ?? `${binding.session.id}:${binding.pane ?? ''}`,
+          agentSession: item.agentSession || binding.row?.a.session || '',
+          expectedItems: originExpectedItems,
+          nextItemKey: nextOriginKey,
+        })
+        const addr = buildAgentAddress({ s: binding.session.id, pane: binding.pane, session: binding.session })
+        if (stack) {
+          setMobileInboxDetail(false)
+          setScreen('chat')
+        }
+        navigate(addr)
+        return
+      }
+      toast(t('inbox.sessionUnavailable'), true)
+    },
+    [resolveInboxLiveBinding, entryByKey, displayEntries, stack, toast],
+  )
+
+  const handleReturnToInbox = useCallback(() => {
+    setInboxReturnOrigin(null)
+    if (stack) {
+      setMobileView('inbox')
+      setScreen('list')
+    } else {
+      navigate('/inbox')
+    }
+  }, [stack, setMobileView])
+
+  const handleCompleteInboxReturn = useCallback(
+    (nextItemKey: string | null) => {
+      setOpenedInboxItemKey(nextItemKey)
+      if (stack && nextItemKey) {
+        inboxAutoDrillCounterRef.current += 1
+        setInboxAutoDrillSeq(inboxAutoDrillCounterRef.current)
+      }
+      setInboxReturnOrigin(null)
+      if (stack) {
+        setMobileView('inbox')
+        setScreen('list')
+      } else {
+        navigate('/inbox')
+      }
+    },
+    [stack, setMobileView],
+  )
+
+  const handleCloseInboxReturn = useCallback(() => {
+    setInboxReturnOrigin(null)
+  }, [])
+
+  const inboxReturnBar =
+    inboxReturnOrigin && workbenchActive ? (
+      <LazyDialogSlot reset={LazyInboxReturnBar.reset} fallback={null}>
+        <LazyInboxReturnBar
+          origin={inboxReturnOrigin}
+          isPhone={stack}
+          currentKey={cur?.key}
+          currentAgentSession={cur?.row?.a.session || ''}
+          pendingDeliveries={inboxV2.pendingDeliveries}
+          pendingTotal={inboxV2.pendingTotal}
+          onReturnToInbox={handleReturnToInbox}
+          onCompleteAndReturn={handleCompleteInboxReturn}
+          onClose={handleCloseInboxReturn}
+          toast={toast}
+        />
+      </LazyDialogSlot>
+    ) : null
+
+  const handleSelectTreeKey = useCallback(
+    (key: string, how?: 'tab' | 'split' | 'pin') => {
+      const e = entryByKey.get(key)
+      if (!e) return
+      setInboxReturnOrigin((prev) => (prev && prev.targetKey !== key ? null : prev))
+      chooseFromListRef.current(e, how)
+      if (stack) setScreen('chat')
+      setWbSideDrawerOpen(false)
+    },
+    [entryByKey, stack],
+  )
+
+  // Desktop `/agents` sidebar header: pure Projects header + optional compact pending Inbox pill + `+` button.
+  // Phone `< 760px` list header: segmented `[ 收件箱 (N) | 项目 ]` stored in per-user sessionStorage.
+  const sidebarViewSwitcher = useMemo(() => {
+    if (!stack) {
+      return (
+        <div className="wb-side-top wb-side-top-projects">
+          <span className="wb-side-heading">{t('wb.view.tree')}</span>
+          <div className="wb-side-top-acts">
+            {inboxV2.pendingTotal > 0 && (
+              <button
+                type="button"
+                className={'wb-side-inbox-pill' + (inboxV2.hasUrgentAsks ? ' is-urgent' : '')}
+                title={t('wb.openInboxN', { n: inboxV2.pendingTotal })}
+                onClick={() => navigate('/inbox')}
+              >
+                <span>{t('inbox.pendingPill', { n: inboxV2.pendingTotal > 99 ? '99+' : inboxV2.pendingTotal })}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-btn wb-side-new-btn wb-tree-new-btn"
+              title={t('newAgent.title')}
+              aria-label={t('newAgent.title')}
+              onClick={() => askNewAgent()}
+            >
+              <Plus size={15} strokeWidth={2} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )
+    }
+    if (mobileInboxDetail) return null
+    return (
+      <div className="wb-side-top">
+        <div className="wb-view-switch" role="tablist" aria-label={t('wb.viewSwitchAria')}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mobileView === 'inbox'}
+            className={'wb-view-switch-btn' + (mobileView === 'inbox' ? ' is-on' : '')}
+            onClick={(e) => {
+              if (e.detail > 0) e.currentTarget.blur()
+              setMobileView('inbox')
+            }}
+          >
+            <span className="wb-view-switch-label">{t('wb.view.inbox')}</span>
+            {inboxV2.pendingTotal > 0 && (
+              <span className={'wb-view-switch-badge' + (inboxV2.hasUrgentAsks ? ' is-urgent' : '')}>
+                {inboxV2.pendingTotal > 99 ? '99+' : inboxV2.pendingTotal}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mobileView === 'tree'}
+            className={'wb-view-switch-btn' + (mobileView === 'tree' ? ' is-on' : '')}
+            onClick={(e) => {
+              if (e.detail > 0) e.currentTarget.blur()
+              setMobileView('tree')
+            }}
+          >
+            <span className="wb-view-switch-label">{t('wb.view.tree')}</span>
+          </button>
+        </div>
+      </div>
+    )
+  }, [stack, mobileView, mobileInboxDetail, setMobileView, inboxV2.pendingTotal, inboxV2.hasUrgentAsks, i18nRev])
+
+  const treeTotalHostCount = useMemo(
+    () => Math.max(hostCount(entries), emptyHostsLoaded ? emptyHosts.length : 0),
+    [entries, emptyHostsLoaded, emptyHosts.length],
+  )
+
+  const desktopTreeBody = useMemo(
+    () => (
+      <HostProjectTree
+        items={treeInputs}
+        totalHostCount={treeTotalHostCount}
+        query={sideQuery}
+        onQuery={setSideQuery}
+        onSelect={handleSelectTreeKey}
+        menuOf={(key) => {
+          const e = entryByKey.get(key)
+          if (!e) return []
+          return sidebarRowMenuRef.current ? sidebarRowMenuRef.current(e) : fallbackRowMenuRef.current(e)
+        }}
+        onSnoozeKey={(key) => handleSnoozeByKey(key, DEFAULT_SNOOZE_MS)}
+        onUnsnoozeKey={(key) => handleSnoozeByKey(key, 0)}
+        showNew={false}
+      />
+    ),
+    [treeInputs, treeTotalHostCount, sideQuery, handleSelectTreeKey, entryByKey, handleSnoozeByKey, i18nRev],
+  )
+
+  const sidebarCustomBody = useMemo(() => {
+    if (stack && mobileView === 'inbox') {
+      return (
+        <LazyDialogSlot
+          reset={LazyInboxWorkspaceView.reset}
+          onError={(err) => toast(errorText(err), true)}
+          fallback={
+            <div className="inbox-ws-empty" role="status">
+              <p className="hint">{t('common.loading')}</p>
+            </div>
+          }
+        >
+          <LazyInboxWorkspaceView
+            projection={inboxV2}
+            active={inboxActive}
+            isPhone={true}
+            singleHostMode={treeTotalHostCount <= 1}
+            loaded={inboxSnap.loaded}
+            loadError={inboxSnap.loadError}
+            onRetryLoad={handleRetryInboxLoad}
+            tab={inboxTab}
+            onTabChange={setInboxTab}
+            filter={inboxFilter}
+            onFilterChange={setInboxFilter}
+            query={inboxQuery}
+            onQueryChange={setInboxQuery}
+            snoozedOpen={inboxSnoozedOpen}
+            onSnoozedOpenChange={setInboxSnoozedOpen}
+            initialScrollTop={inboxScrollTopRef.current}
+            onScrollTopChange={handleInboxScrollTopChange}
+            autoDrillSeq={inboxAutoDrillSeq}
+            onConsumeAutoDrill={handleConsumeInboxAutoDrill}
+            openedItemKey={openedInboxItemKey}
+            onChangeOpenedItemKey={setOpenedInboxItemKey}
+            onPhoneDetailChange={setMobileInboxDetail}
+            resolveLiveBinding={resolveInboxLiveBinding}
+            onOpenInWorkbench={handleOpenInboxInWorkbench}
+            onAskResolved={handleAskResolvedInChat}
+          />
+        </LazyDialogSlot>
+      )
+    }
+    return desktopTreeBody
+  }, [
+    stack,
+    mobileView,
+    inboxV2,
+    inboxActive,
+    inboxSnap.loaded,
+    inboxSnap.loadError,
+    handleRetryInboxLoad,
+    inboxTab,
+    inboxFilter,
+    inboxQuery,
+    inboxSnoozedOpen,
+    handleInboxScrollTopChange,
+    inboxAutoDrillSeq,
+    handleConsumeInboxAutoDrill,
+    treeTotalHostCount,
+    openedInboxItemKey,
+    resolveInboxLiveBinding,
+    handleOpenInboxInWorkbench,
+    handleAskResolvedInChat,
+    desktopTreeBody,
+    toast,
+    i18nRev,
+  ])
   // Resolve a corrald push notification click (/agents?group=needs&alert_tag=...)
   // once sessions are loaded: jump directly to the matching agent if present,
   // wait for /api/exited-agents or pending herdr summaries before giving up,
@@ -3242,7 +5350,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     alertWaitStartedRef.current = null
     setPendingAlertClick(null)
     const clearAlertParams = (fallbackEntry?: Entry) => {
-      if (location.pathname !== '/agents') return
+      if (!isAgentsWorkbenchPath(location.pathname, getPrefs().defaultHome)) return
       const u = new URL(location.href)
       if (
         !u.searchParams.has('alert_tag') &&
@@ -3273,10 +5381,17 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       return
     }
     clearAlertParams(cur)
-    if (entries.some((e) => e.row?.status === 'blocked')) {
-      setNeedsJump((n) => n + 1)
-    }
-    toast(t('push.alertTargetGone'))
+    toast(t('push.alertTargetGone'), false, {
+      label: t('wb.openInbox'),
+      run: () => {
+        if (stack) {
+          setMobileView('inbox')
+          setScreen('list')
+        } else {
+          navigate('/inbox')
+        }
+      },
+    })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, pendingAlertClick, sessions, entries, sidebarRows, stack, exitedAgentsOn, cur, toast, alertWaitTick])
   const focusedRowKnown = !!focusedRow && focusedRow.status !== 'unknown'
@@ -3562,11 +5677,212 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       if (drawn.current.size > DRAWN_MAX) bumpUploadEvict()
     }
   }, [])
+  // Sync secondary split worker auto-close state machine with live status & input blockers.
+  useEffect(() => {
+    if (!isSplitVisible || visibleGroups.length !== 2) return
+    const primaryGroup = visibleGroups[0]
+    const secondaryGroup = visibleGroups[1]
+    const primaryFront = primaryGroup.tabs.find((x) => x.id === primaryGroup.front)
+    const secondaryFront = secondaryGroup.tabs.find((x) => x.id === secondaryGroup.front)
+    if (!primaryFront || !secondaryFront) return
+    const secEntry = entries.find((e) => e.key === secondaryFront.key)
+    const reconciledSync = reconcileWorkerLifecycleStatus(
+      liveStatuses[secondaryFront.key]?.agentStatus,
+      secEntry?.row?.status,
+      Boolean(secEntry),
+    )
+    const lost = Boolean(!secEntry || secEntry.row?.lost || secEntry.row?.reconnecting || secEntry.s.state === 'reconnecting')
+    const blockedInput = Boolean(workerBlockedTabs[secondaryFront.id]) || lost
+    setWorkerSplitState((prev) =>
+      syncWorkerSplitStatus(prev, {
+        identity: {
+          tabId: secondaryFront.id,
+          groupId: secondaryGroup.id,
+          childKey: secondaryFront.key,
+          parentKey: primaryFront.key,
+        },
+        status: reconciledSync,
+        isBlockedOnInput: blockedInput,
+        nowMs: Date.now(),
+      }),
+    )
+  }, [isSplitVisible, visibleGroups, entries, liveStatuses, workerBlockedTabs])
+
+  // Lightweight 1s timer running ONLY while an active secondary split countdown
+  // is armed and the page is visible. Re-validates workspace state AND live child
+  // status synchronously right before commit (P1-4), calling frontend closeTabs only.
+  const activeSecondaryCountdown = (() => {
+    if (!active || !isSplitVisible || visibleGroups.length !== 2) return null
+    const g1 = visibleGroups[1]
+    const secFront = g1.tabs.find((x) => x.id === g1.front)
+    if (!secFront) return null
+    const entry = getWorkerSplitEntry(workerSplitState, secFront.id, secFront.key)
+    if (!entry || !entry.autoCloseEligible || !entry.observedActive || entry.keptOpen || entry.deadlineMs === null) {
+      return null
+    }
+    const secEntry = entries.find((e) => e.key === secFront.key)
+    const lost = Boolean(!secEntry || secEntry.row?.lost || secEntry.row?.reconnecting || secEntry.s.state === 'reconnecting')
+    if (workerBlockedTabs[secFront.id] || lost) return null
+    return entry
+  })()
+  const activeCountdownKey = activeSecondaryCountdown
+    ? `${activeSecondaryCountdown.identity.tabId}\0${activeSecondaryCountdown.identity.childKey}\0${activeSecondaryCountdown.deadlineMs}`
+    : ''
+  const closeTabsRef = useRef(closeTabs)
+  closeTabsRef.current = closeTabs
+  useEffect(() => {
+    if (!activeCountdownKey) return
+    const checkTick = () => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      const now = Date.now()
+      setWorkerNowMs(now)
+      const ws = workspaceRef.current
+      const vis = getVisibleGroups(ws, canSplit)
+      if (vis.length !== 2) return
+      const secFront = vis[1].tabs.find((x) => x.id === vis[1].front)
+      if (!secFront) return
+      const entry = getWorkerSplitEntry(workerSplitStateRef.current, secFront.id, secFront.key)
+      if (!entry || entry.deadlineMs === null || now < entry.deadlineMs) return
+      const secEntry = entriesRef.current.find((e) => e.key === secFront.key)
+      const reconciledCommit = reconcileWorkerLifecycleStatus(
+        liveStatusesRef.current[secFront.key]?.agentStatus,
+        secEntry?.row?.status,
+        Boolean(secEntry),
+      )
+      const lost = Boolean(!secEntry || secEntry.row?.lost || secEntry.row?.reconnecting || secEntry.s.state === 'reconnecting')
+      const isBlockedOnInput = Boolean(workerBlockedTabsRef.current[secFront.id]) || lost
+      // If child resumed working/blocked or became unknown before the status-sync effect ran,
+      // immediately suspend instead of closing (P1-4).
+      if (!isSettledWorkerStatus(reconciledCommit)) {
+        const primaryFront = vis[0].tabs.find((x) => x.id === vis[0].front)
+        setWorkerSplitState((prev) =>
+          syncWorkerSplitStatus(prev, {
+            identity: {
+              tabId: secFront.id,
+              groupId: vis[1].id,
+              childKey: secFront.key,
+              parentKey: primaryFront?.key ?? entry.identity.parentKey,
+            },
+            status: reconciledCommit,
+            isBlockedOnInput,
+            nowMs: now,
+          }),
+        )
+        return
+      }
+      const snapshot: WorkerSplitWorkspaceSnapshot = {
+        visibleGroups: vis.map((vg) => ({
+          id: vg.id,
+          frontTabId: vg.front,
+          tabs: vg.tabs.map((t) => ({ id: t.id, key: t.key })),
+        })),
+        primaryGroupId: vis[0].id,
+        isBlockedOnInput,
+        currentChildStatus: reconciledCommit,
+      }
+      if (workbenchActiveRef.current && shouldCommitWorkerSplitClose(entry, snapshot, now)) {
+        setWorkerSplitState((prev) => removeWorkerSplitEntry(prev, entry.identity.tabId, entry.identity.childKey))
+        closeTabsRef.current(new Set([entry.identity.tabId]))
+      }
+    }
+    checkTick()
+    const timer = window.setInterval(checkTick, 1000)
+    const onVis = () => {
+      if (!document.hidden) checkTick()
+    }
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVis)
+    }
+  }, [activeCountdownKey, canSplit])
   const renderGroupContent = (g: AgentTabGroup<AgentTab>, gEntry: Entry | undefined, gFrontTab: AgentTab | undefined, viewSlotId?: string): ReactNode => {
     const isFocused = g.id === focusedGroup.id
     const ownsSidebar = g.id === sidebarOwnerGroupId
     const gView = gFrontTab ? tabViewById.get(gFrontTab.id) : undefined
-    if (stack && screen === 'list' && sessions !== null && displayEntries.length) {
+    if (!stack && gFrontTab && isDraftTabKey(gFrontTab.key)) {
+      let draftEntry = draftMapRef.current.get(gFrontTab.key)
+      if (!draftEntry) {
+        draftEntry = { snap: createFreshDraftState() }
+        draftMapRef.current.set(gFrontTab.key, draftEntry)
+      }
+      const ask = draftEntry.ask
+      const tabIdToClose = gFrontTab.id
+      const tabKey = gFrontTab.key
+      return (
+        <LazyDialogSlot
+          reset={NewAgentDraftPane.reset}
+          fallback={
+            <div className="new-agent-draft-loading" role="status" aria-live="polite">
+              <p className="hint">{t('common.loading')}</p>
+            </div>
+          }
+          onError={(err) => {
+            toast(errorText(err), true)
+            if (!workbenchActiveRef.current) {
+              deferredCloseTabsRef.current.add(tabIdToClose)
+            } else {
+              closeTabs(new Set([tabIdToClose]))
+            }
+          }}
+        >
+          <NewAgentDraftPane
+            key={tabKey}
+            initialDraft={draftEntry.snap}
+            onDraftChange={(nextSnap) => {
+              const curRec = draftMapRef.current.get(tabKey)
+              const prevDirty = hasUnsavedDraftContent(curRec?.snap)
+              const nextDirty = hasUnsavedDraftContent(nextSnap)
+              if (curRec) curRec.snap = nextSnap
+              else draftMapRef.current.set(tabKey, { snap: nextSnap })
+              if (prevDirty !== nextDirty) setDraftDirtyEpoch((n) => n + 1)
+              writeCurrentWindowDraftTabs(user, workspaceRef.current, collectDraftTabForms(workspaceRef.current))
+            }}
+            sessions={sessions ?? []}
+            sessionsLoaded={sessions !== null}
+            initialHosts={emptyHosts.length > 0 ? emptyHosts : readCachedHosts()}
+            onHostsLoaded={noteCachedHosts}
+            currentSessionId={draftEntry.originSessionId ?? focusedEntry?.s.id ?? cur?.s.id ?? lastCur.current?.s.id}
+            currentDir={ask?.skipCurrentDir ? undefined : (draftEntry.originDir ?? currentConvoDir ?? lastCur.current?.row?.a.cwd)}
+            initialHostId={ask?.hostId}
+            initialHostName={ask?.hostName}
+            initialSessionId={ask?.sessionId}
+            terminalSessionId={ask?.terminalSessionId}
+            initialDir={ask?.dir}
+            initialKind={ask?.kind}
+            initialTab={ask?.initialTab}
+            initialResumeQuery={ask?.initialResumeQuery}
+            initialAgyTransport={ask?.agyTransport}
+            lockHost={ask?.lockHost}
+            onDone={(s, pane, first, p, meta) => {
+              started(s, pane, first, p, { ...meta, originFocusedKey: tabKey, originOnPhoneList: false })
+              if (!workbenchActiveRef.current) {
+                deferredCloseTabsRef.current.add(tabIdToClose)
+              } else {
+                closeTabs(new Set([tabIdToClose]))
+              }
+            }}
+            onOpen={(s, pane) => {
+              choose({ s, pane, key: agentKey(s, pane) }, 'tab')
+              closeTabs(new Set([tabIdToClose]))
+            }}
+            onSessionCreated={() => {
+              void readSessionsNow()
+            }}
+            onViewList={() => {
+              closeTabs(new Set([tabIdToClose]))
+              void readSessionsNow()
+              showConvoSidebar()
+            }}
+            onInstallHerdr={(host) => {
+              setInstallHerdrHost(host)
+            }}
+            onClose={() => closeTabs(new Set([tabIdToClose]))}
+          />
+        </LazyDialogSlot>
+      )
+    }
+    if (stack && screen === 'list' && sessions !== null && displayEntries.length && !(isFocused && coldStartOnboardingHold)) {
       return (
         <PhoneList
           entries={displayEntries}
@@ -3575,6 +5891,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           onQuery={setSideQuery}
           onPick={choose}
           menuOf={(e) => (sidebarRowMenuRef.current ? sidebarRowMenuRef.current(e) : fallbackRowMenuRef.current(e))}
+          viewSwitcher={sidebarViewSwitcher}
+          customListBody={sidebarCustomBody}
+          viewKey={mobileView}
         />
       )
     }
@@ -3623,12 +5942,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         pickKey.current = null
         runInternalNav(() => navigate('/agents', true))
       }
-      if (window.innerWidth >= 900) {
-        local.set('corral.convoSide', '1')
-        window.dispatchEvent(new Event('corral:convo-side'))
+      const wbLayoutW = rootRef.current?.querySelector<HTMLElement>('.wb-agent-layout')?.clientWidth ?? (wbOn ? window.innerWidth - 48 : window.innerWidth)
+      if (wbLayoutW >= 900) {
+        writeConvoSideFolded(false)
         requestAnimationFrame(() => {
           rootRef.current?.querySelector<HTMLElement>('.convo-side .convo-list-row, .convo-side .list-search input')?.focus()
         })
+      } else if (wbOn) {
+        setWbSideDrawerOpen(true)
       } else {
         requestAnimationFrame(() => {
           window.dispatchEvent(new Event(OPEN_PICKER))
@@ -3659,6 +5980,16 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         </div>
       )
     }
+    const dismissMissingBtn = (cls: string) =>
+      stack ? (
+        <button type="button" className={cls} onClick={backToPhoneList}>
+          {t('agents.backToList')}
+        </button>
+      ) : gFrontTab ? (
+        <button type="button" className={cls} onClick={() => closeTabs(new Set([gFrontTab.id]))}>
+          {t('agentTabs.close')}
+        </button>
+      ) : null
     if (missingKind === 'reconnecting') {
       const reconnectSid = isFocused ? pick?.s : gFrontTab?.s
       return (
@@ -3678,15 +6009,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
                 {t('term.retryNow')}
               </button>
             )}
-            {stack ? (
-              <button type="button" className="btn btn-ghost" onClick={backToPhoneList}>
-                {t('agents.backToList')}
-              </button>
-            ) : gFrontTab ? (
-              <button type="button" className="btn btn-ghost" onClick={() => closeTabs(new Set([gFrontTab.id]))}>
-                {t('agentTabs.close')}
-              </button>
-            ) : null}
+            {dismissMissingBtn('btn btn-ghost')}
           </div>
         </div>
       )
@@ -3699,15 +6022,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
             <button type="button" className="btn btn-primary" onClick={() => readSessionsNow()}>
               {t('agents.refreshStatus')}
             </button>
-            {stack ? (
-              <button type="button" className="btn btn-ghost" onClick={backToPhoneList}>
-                {t('agents.backToList')}
-              </button>
-            ) : gFrontTab ? (
-              <button type="button" className="btn btn-ghost" onClick={() => closeTabs(new Set([gFrontTab.id]))}>
-                {t('agentTabs.close')}
-              </button>
-            ) : null}
+            {dismissMissingBtn('btn btn-ghost')}
           </div>
         </div>
       )
@@ -3717,51 +6032,109 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         <div className="agents-chat-empty">
           <p>{t(stack ? 'agents.phoneEnded' : 'agentTabs.endedShort')}</p>
           <div className="agents-chat-empty-acts">
-            {stack ? (
-              <button type="button" className="btn btn-primary" onClick={backToPhoneList}>
-                {t('agents.backToList')}
-              </button>
-            ) : gFrontTab ? (
-              <button type="button" className="btn btn-primary" onClick={() => closeTabs(new Set([gFrontTab.id]))}>
-                {t('agentTabs.close')}
-              </button>
-            ) : null}
+            {dismissMissingBtn('btn btn-primary')}
           </div>
         </div>
       )
     }
     if (missingKind === 'empty_tabs') {
-      return (
-        <div className="agents-chat-empty">
-          <p>{t('agentTabs.emptyNote')}</p>
-          {!fallbackSideShown && (
-            <button
-              type="button"
-              className="btn btn-ghost"
-              onClick={() => {
-                if (window.innerWidth >= 900) {
-                  local.set('corral.convoSide', '1')
-                  window.dispatchEvent(new Event('corral:convo-side'))
-                } else {
-                  window.dispatchEvent(new Event(OPEN_PICKER))
-                }
-              }}
-            >
-              {t('convo.openSide')}
-            </button>
-          )}
-        </div>
-      )
+      if (!(isFocused && coldStartOnboardingHold)) {
+        const wbSessions = sessions !== null ? filterWorkbenchSessions(sessions) : null
+        const canNew = wbSessions !== null && canCreateAgentInSessions(wbSessions)
+        return (
+          <div className="agents-chat-empty is-empty-card">
+            <div className="agents-empty-card-wrap">
+              <div className="agents-empty-perch" aria-hidden="true">
+                <CorralMascot variant="perch" mood="resting" height={48} />
+              </div>
+              <div className="agents-empty-card">
+                <p>{t('agentTabs.emptyNote')}</p>
+                {(canNew || !fallbackSideShown) && (
+                  <div className="agents-chat-empty-acts">
+                    {canNew && (
+                      <button type="button" className="btn btn-primary" onClick={() => openDraftTab(g.id)}>
+                        {t('workbench.coldStart.newConvo')}
+                      </button>
+                    )}
+                    {!fallbackSideShown && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        onClick={() => {
+                          const wbLayoutW = rootRef.current?.querySelector<HTMLElement>('.wb-agent-layout')?.clientWidth ?? (wbOn ? window.innerWidth - 48 : window.innerWidth)
+                          if (wbLayoutW >= 900) {
+                            writeConvoSideFolded(false)
+                          } else if (wbOn) {
+                            setWbSideDrawerOpen(true)
+                          } else {
+                            window.dispatchEvent(new Event(OPEN_PICKER))
+                          }
+                        }}
+                      >
+                        {t('convo.openSide')}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )
+      }
     }
-    if (!gEntry || (stack && screen === 'list')) {
+    const holdColdStart = isFocused && coldStartOnboardingHold
+    if (holdColdStart || !gEntry || (stack && screen === 'list')) {
       const held = missingKind === 'holding'
-      const emptyKind = sessions !== null ? classifyAgentsEmptyState(sessions) : 'none'
-      const canNew = sessions !== null && canCreateAgentInSessions(sessions)
+      const wbSessions = sessions !== null ? filterWorkbenchSessions(sessions) : null
+      const emptyKind = wbSessions !== null ? classifyAgentsEmptyState(wbSessions) : 'none'
+      const canNew = wbSessions !== null && canCreateAgentInSessions(wbSessions)
+      const coldStart =
+        sessions !== null && missingKind === 'empty_sessions' && isFocused
+          ? classifyWorkbenchColdStart({
+              hosts: emptyHostsLoaded ? emptyHosts : null,
+              gatewayHerdrAvailable,
+            })
+          : null
+      const coldStartMode: 'no_hosts' | 'needs_host_repair' | null = holdColdStart
+        ? 'no_hosts'
+        : coldStart && (coldStart.kind === 'no_hosts' || coldStart.kind === 'needs_host_repair')
+          ? coldStart.kind
+          : null
+      if (coldStartMode) {
+        const renderAuthGen = authGen()
+        return (
+          <div className="agents-chat-empty is-cold-start">
+            <LazyDialogSlot
+              fallback={<p className="loading">{t('common.loading')}</p>}
+              reset={ColdStartHostCard.reset}
+              onError={(err) => toast(errorText(err), true)}
+            >
+              <ColdStartHostCard
+                mode={coldStartMode}
+                unreadyHosts={!holdColdStart && coldStartMode === 'needs_host_repair' ? emptyHosts : undefined}
+                corraldStep={coldStartCorraldStep}
+                onCorraldStepChange={handleColdStartCorraldStepChange}
+                onOnboardingHoldChange={setColdStartSavingHold}
+                onConnected={(created) => {
+                  if (authGen() !== renderAuthGen) return
+                  setColdStartSavingHold(false)
+                  setActiveColdStartCorraldStep(userKey, null)
+                  setColdStartCorraldStep(null)
+                  setEmptyHosts((prev) => (prev.some((h) => h.id === created.id) ? prev : [...prev, created]))
+                  setEmptyHostsLoaded(true)
+                  noteCachedHosts([...emptyHosts, created])
+                  void readSessionsNow()
+                }}
+              />
+            </LazyDialogSlot>
+          </div>
+        )
+      }
       const emptyPlan =
-        sessions !== null
+        wbSessions !== null
           ? resolveAgentsEmptyPlan({
               hosts: emptyHostsLoaded ? emptyHosts : null,
-              sessions,
+              sessions: wbSessions,
               gatewayHerdrAvailable,
             })
           : null
@@ -3785,105 +6158,132 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       const showAddFirstHost = emptyPlan?.step === 'add_host'
       const showOpenTmux = emptyPlan?.step === 'open_tmux' && !!emptyPlan.hostId
       const showOpenReadiness = emptyPlan?.step === 'open_readiness' && !!emptyPlan.hostId
+      const readyForDraft = coldStart?.kind === 'ready_for_draft'
       const showInstallHerdr =
         !canNew &&
+        !readyForDraft &&
         !showAddFirstHost &&
         !showOpenTmux &&
         !showOpenReadiness &&
-        (emptyKind === 'plain_only' || herdrReadyHosts.length === 0) &&
+        coldStart?.kind === 'needs_mux_install' &&
+        coldStart.canInstallHerdr &&
         !!installHerdrTarget
       const hasPrimaryCta =
         canNew ||
+        readyForDraft ||
         showAddFirstHost ||
         showOpenTmux ||
         showOpenReadiness ||
         (emptyKind === 'plain_only' && !plainOnlyNeedsMuxInstall(sessions, emptyHosts)) ||
         (emptyKind === 'none' && herdrReadyHosts.length > 0) ||
         showInstallHerdr
-      return (
-        <div className="agents-chat-empty">
-          <p>{emptyMessageText}</p>
-          {emptyDiagHint && (
-            <p className="agents-diag-hint">
-              <span>
-                {emptyDiagIssueText
-                  ? t('hostDiag.emptyWithIssue', { host: emptyDiagHint.hostName, issue: emptyDiagIssueText })
-                  : t('hostDiag.emptyFallback')}
-              </span>
-              <AppLink className="agents-diag-link" href={hostDiagnosticsHref(emptyDiagHint.hostId)}>
-                {emptyDiagIssueText ? t('hostDiag.viewLink') : t('hostDiag.viewHostLink', { host: emptyDiagHint.hostName })}
-              </AppLink>
-            </p>
-          )}
-          {sessions !== null && held && (
-            <button type="button" className="btn btn-ghost" onClick={() => setGaveUp(true)}>
-              {t('agents.holdStop')}
-            </button>
-          )}
-          {sessions !== null && missingKind === 'empty_sessions' && isFocused && (
-            <div className="agents-chat-empty-acts">
-              {showAddFirstHost && (
-                <button type="button" className="btn btn-primary" onClick={() => navigate('/hosts/new')}>
-                  {t('hosts.addFirst')}
-                </button>
-              )}
-              {canNew && (
-                <button type="button" className="btn btn-primary" onClick={() => askNewAgent()}>
-                  {t('newAgent.title')}
-                </button>
-              )}
-              {emptyKind === 'plain_only' && !plainOnlyNeedsMuxInstall(sessions, emptyHosts) && (
-                <button type="button" className="btn btn-primary" disabled={reopening || reopenConnect.busyHost !== null} onClick={() => void reopenPlainHost()}>
-                  {t('agents.reopenMux')}
-                </button>
-              )}
-              {!canNew && emptyKind === 'none' && herdrReadyHosts.length > 0 && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={reopening || reopenConnect.busyHost !== null}
-                  onClick={() => openHerdrOnReadyHost()}
-                >
-                  {t('agents.openHerdr')}
-                </button>
-              )}
-              {showOpenTmux && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={reopening || reopenConnect.busyHost !== null}
-                  onClick={() => void connectHostById(emptyPlan.hostId!, 'tmux')}
-                >
-                  {t('agents.openTmux')}
-                </button>
-              )}
-              {showOpenReadiness && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => navigate(`/hosts/${emptyPlan.hostId}/diagnostics`)}
-                >
-                  {t('agents.openReadiness')}
-                </button>
-              )}
-              {showInstallHerdr && (
-                <button
-                  type="button"
-                  className={emptyKind === 'plain_only' && !plainOnlyNeedsMuxInstall(sessions, emptyHosts) ? 'btn' : 'btn btn-primary'}
-                  onClick={() => setInstallHerdrHost(installHerdrTarget)}
-                >
-                  {t('agents.installHerdr')}
-                </button>
-              )}
-              <button
-                type="button"
-                className={hasPrimaryCta ? 'btn btn-ghost' : 'btn btn-primary'}
-                onClick={() => navigate('/')}
-              >
-                {t('agents.toHosts')}
+      const isQuietEmptySessions = sessions !== null && missingKind === 'empty_sessions'
+      if (!isQuietEmptySessions) {
+        return (
+          <div className="agents-chat-empty">
+            <p>{emptyMessageText}</p>
+            {sessions !== null && held && (
+              <button type="button" className="btn btn-ghost" onClick={() => setGaveUp(true)}>
+                {t('agents.holdStop')}
               </button>
+            )}
+          </div>
+        )
+      }
+      return (
+        <div className="agents-chat-empty is-empty-card">
+          <div className="agents-empty-card-wrap">
+            <div className="agents-empty-perch" aria-hidden="true">
+              <CorralMascot variant="perch" mood="resting" height={48} />
             </div>
-          )}
+            <div className="agents-empty-card">
+              <p>{emptyMessageText}</p>
+              {discoveredShellCount > 0 && (
+                <p className="agents-diag-hint">
+                  <span>{t('workbench.coldStart.divertedShells', { n: discoveredShellCount })}</span>
+                  <AppLink className="agents-diag-link" href="/t">
+                    {t('workbench.coldStart.openTerminals')}
+                  </AppLink>
+                </p>
+              )}
+              {emptyDiagHint && (
+                <p className="agents-diag-hint">
+                  <span>
+                    {emptyDiagIssueText
+                      ? t('hostDiag.emptyWithIssue', { host: emptyDiagHint.hostName, issue: emptyDiagIssueText })
+                      : t('hostDiag.emptyFallback')}
+                  </span>
+                  <AppLink className="agents-diag-link" href={hostDiagnosticsHref(emptyDiagHint.hostId)}>
+                    {emptyDiagIssueText ? t('hostDiag.viewLink') : t('hostDiag.viewHostLink', { host: emptyDiagHint.hostName })}
+                  </AppLink>
+                </p>
+              )}
+              {isFocused && (
+                <div className="agents-chat-empty-acts">
+                  {showAddFirstHost && (
+                    <button type="button" className="btn btn-primary" onClick={() => navigate('/hosts/new?from=workbench')}>
+                      {t('hosts.addFirst')}
+                    </button>
+                  )}
+                  {(canNew || readyForDraft) && (
+                    <button type="button" className="btn btn-primary" onClick={() => openDraftTab(g.id)}>
+                      {t('workbench.coldStart.newConvo')}
+                    </button>
+                  )}
+                  {emptyKind === 'plain_only' && !plainOnlyNeedsMuxInstall(sessions, emptyHosts) && (
+                    <button type="button" className="btn btn-primary" disabled={reopening || reopenConnect.busyHost !== null} onClick={() => void reopenPlainHost()}>
+                      {t('agents.reopenMux')}
+                    </button>
+                  )}
+                  {!canNew && !readyForDraft && emptyKind === 'none' && herdrReadyHosts.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={reopening || reopenConnect.busyHost !== null}
+                      onClick={() => openHerdrOnReadyHost()}
+                    >
+                      {t('agents.openHerdr')}
+                    </button>
+                  )}
+                  {!readyForDraft && showOpenTmux && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={reopening || reopenConnect.busyHost !== null}
+                      onClick={() => void connectHostById(emptyPlan.hostId!, 'tmux')}
+                    >
+                      {t('agents.openTmux')}
+                    </button>
+                  )}
+                  {showOpenReadiness && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => navigate(`/hosts/${emptyPlan.hostId}/diagnostics`)}
+                    >
+                      {t('agents.openReadiness')}
+                    </button>
+                  )}
+                  {showInstallHerdr && (
+                    <button
+                      type="button"
+                      className={emptyKind === 'plain_only' && !plainOnlyNeedsMuxInstall(sessions, emptyHosts) ? 'btn' : 'btn btn-primary'}
+                      onClick={() => setInstallHerdrHost(installHerdrTarget)}
+                    >
+                      {t('agents.installHerdr')}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={hasPrimaryCta ? 'btn btn-ghost' : 'btn btn-primary'}
+                    onClick={() => navigate('/hosts')}
+                  >
+                    {t('agents.toHosts')}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       )
     }
@@ -3896,11 +6296,52 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const siblingFrontTab = siblingGroup?.tabs.find((x) => x.id === siblingGroup.front)
     const chatTabId = !stack && gFrontTab && gEntry ? (g.tabs.find((x) => x.key === gEntry.key)?.id ?? gFrontTab.id) : gFrontTab?.id
     const chatProtectId = viewSlotId ?? chatTabId
+    const isSecondaryWorkerGroup = isSplitVisible && visibleGroups.length === 2 && visibleGroups[1]?.id === g.id
+    const secondaryWorkerEntry =
+      isSecondaryWorkerGroup && chatTabId ? getWorkerSplitEntry(workerSplitState, chatTabId, gEntry.key) : null
+    const secondaryLost = Boolean(gEntry.row?.lost || gEntry.row?.reconnecting || gEntry.s.state === 'reconnecting')
+    const secondaryBlockedInput = Boolean((chatTabId && workerBlockedTabs[chatTabId]) || secondaryLost)
+    const workerBannerView = secondaryWorkerEntry
+      ? getWorkerSplitBannerView(secondaryWorkerEntry, workerNowMs, secondaryBlockedInput)
+      : null
+    const workerAutoCloseBanner =
+      workerBannerView && secondaryWorkerEntry ? (
+        <LazyDialogSlot reset={WorkerAutoCloseBanner.reset} fallback={null}>
+          <WorkerAutoCloseBanner
+            mode={workerBannerView.mode}
+            remainingMs={workerBannerView.remainingMs}
+            onKeepOpen={() => setWorkerSplitState((prev) => keepWorkerSplitOpen(prev, secondaryWorkerEntry.identity))}
+            onCloseNow={() => {
+              setWorkerSplitState((prev) =>
+                removeWorkerSplitEntry(prev, secondaryWorkerEntry.identity.tabId, secondaryWorkerEntry.identity.childKey),
+              )
+              closeTabs(new Set([secondaryWorkerEntry.identity.tabId]))
+            }}
+          />
+        </LazyDialogSlot>
+      ) : undefined
+    const statusBarShowsCurHost = Boolean(wbOn && surface === 'workbench' && cur)
+    const splitCrossHost =
+      isSplitVisible &&
+      new Set(visibleGroups.map((vg) => groupEntries.get(vg.id)?.s.host_id).filter((id): id is number => id !== undefined)).size > 1
+    const splitCrossCwd =
+      isSplitVisible &&
+      new Set(
+        visibleGroups
+          .map((vg) => groupEntries.get(vg.id)?.row?.a.cwd)
+          .filter((c): c is string => Boolean(c)),
+      ).size > 1
     return (
       <AgentChat
         key={ident.view + ' ' + gEntry.s.id}
         cur={gEntry}
+        statusBarHostId={statusBarShowsCurHost ? cur!.s.host_id : undefined}
+        splitCrossHost={splitCrossHost}
+        splitCrossCwd={splitCrossCwd}
         tabId={chatProtectId}
+        workerTabId={chatTabId}
+        onWorkerInputBlockChange={handleWorkerInputBlockChange}
+        workerAutoCloseBanner={workerAutoCloseBanner}
         onUploadingChange={handleTabUploadingChange}
         entries={entries}
         all={sessions ?? []}
@@ -3913,11 +6354,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         previewTabKey={stack ? null : previewTabKey}
         onPinTab={stack ? undefined : pinTabByKey}
         onInteract={() => pinTabByKey(k)}
-        active={active}
-        keysActive={active && isFocused}
+        active={workbenchActive}
+        keysActive={workbenchActive && isFocused}
         isSecondary={!ownsSidebar}
         isInSplit={isSplitVisible}
         externalSide={wbOn}
+        externalSideDrawerOpen={wbSideDrawerOpen}
+        onOpenExternalSide={wbOn && !fallbackSideShown ? () => setWbSideDrawerOpen((v) => !v) : undefined}
         sharedRows={sidebarRows}
         sidebarRowMenuRef={ownsSidebar ? sidebarRowMenuRef : undefined}
         tabTitle={gFrontTab?.title}
@@ -3930,6 +6373,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         onSplitClose={isSplitVisible && siblingFrontTab ? () => closeTabs(new Set([siblingFrontTab.id])) : undefined}
         onSplitSwap={isSplitVisible ? swapSplit : undefined}
         onSplitExpand={isSplitVisible ? () => expandSplit(gFrontTab?.id) : undefined}
+        onMoveToNewWindow={!stack && gFrontTab && !isDraftTabKey(gFrontTab.key) ? () => moveTabToNewWindow(gFrontTab) : undefined}
         onNewSubagent={(p) => setNewAgent(p)}
         onHead={isFocused ? onHead : undefined}
         onLiveMark={onLiveMark}
@@ -3952,11 +6396,27 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           else showConvoSidebar()
         }}
         onClosed={handleAgentClosed}
+        onAskResolved={handleAskResolvedInChat}
+        onSendPeer={async (peerKey, text, initialIdentity) => {
+          const pinned = await pinBroadcastTarget(peerKey, initialIdentity)
+          if (!pinned || (!broadcastIdentityHasProcess(pinned) && !pinned.session)) {
+            return { ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged') }
+          }
+          return sendBroadcastOne(peerKey, text, pinned)
+        }}
         revivingKeys={revivingKeys}
         onReviveEntry={reviveEntry}
+        restartingKeys={restartingKeys}
+        onRequestRestartEntry={requestRestartEntry}
         onDismissExited={dismissExitedEntry}
+        convertingKeys={convertingKeys}
+        onConvertAgyMode={convertAgyMode}
+        onSetupCorraldForAcp={openAcpCorraldSetup}
+        resolveAgyConvertFor={resolveAgyConvertFor}
         liveAgentsRef={liveAgentsRef}
         starting={[...arriving.values()].find((a) => a.key === gEntry.key)}
+        pendingAutoSend={pendingAutoSendByKey.get(gEntry.key)}
+        onUpdatePendingAutoSend={updatePendingAutoSend}
         lead={
           stack ? (
             <button type="button" className="icon-btn agents-chat-back" onClick={toList} aria-label={t('agents.backToList')} title={t('agents.backToList')}>
@@ -3981,6 +6441,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     committedDrawnOrderRef.current = []
     protectedSlotIdsRef.current.clear()
     viewIdentity.current.clear()
+    if (pendingAutoSendRef.current.size > 0) {
+      pendingAutoSendRef.current = new Map()
+    }
   }
 
   const activeBodyByGroup = new Map<string, { tabId: string | null; node: ReactNode }>()
@@ -4100,21 +6563,23 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           >
             {t('newAgent.again')}
           </button>
-          <button
-            type="button"
-            className="link-btn agents-chat-stale-act"
-            onClick={() =>
-              navigate(
-                buildTerminalUrlFromChat(item.s.id, {
-                  pane: item.pane,
-                  isHerdr: item.s.persistence === 'herdr',
-                  returnTo: '/agents',
-                }),
-              )
-            }
-          >
-            {t('convo.showTerminal')}
-          </button>
+          {item.s.persistence !== 'acp' && (
+            <button
+              type="button"
+              className="link-btn agents-chat-stale-act"
+              onClick={() =>
+                navigate(
+                  buildTerminalUrlFromChat(item.s.id, {
+                    pane: item.pane,
+                    isHerdr: item.s.persistence === 'herdr',
+                    returnTo: '/agents',
+                  }),
+                )
+              }
+            >
+              {t('convo.showTerminal')}
+            </button>
+          )}
           <button
             type="button"
             className="link-btn agents-chat-stale-act"
@@ -4139,10 +6604,38 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     focusGroup(groupId)
   }
 
+  const isZeroHostColdStart =
+    !stack &&
+    (coldStartOnboardingHold ||
+      (sessions !== null && emptyHostsLoaded && emptyHosts.length === 0 && displayEntries.length === 0)) &&
+    visibleGroups.every((g) => g.tabs.length === 0)
+
   const renderGroupHeader = (g: AgentTabGroup<AgentTab>, idx: number) => {
-    if (!bar) return null
+    if (!bar || isZeroHostColdStart) return null
     const isFocused = g.id === focusedGroup.id
-    const groupTabViews = g.tabs.map((x) => tabViewById.get(x.id) ?? buildTabView(x))
+    const rawGroupViews = g.tabs.map((x) => tabViewById.get(x.id) ?? buildTabView(x))
+    const resolvedLabels = resolveDisambiguatedTabLabels(
+      rawGroupViews.map((v) => ({
+        id: v.tab.id,
+        customTitle: v.tab.customTitle,
+        primary: v.baseTitle ?? v.title,
+        topic: v.topic,
+        branch: v.branch,
+        cwdDir: v.cwd ? dirName(v.cwd) : undefined,
+        hostName: v.hostName,
+        isDraft: isDraftTabKey(v.tab.key),
+      })),
+    )
+    const groupTabViews = rawGroupViews.map((v) => {
+      const res = resolvedLabels.get(v.tab.id)
+      if (!res) return v
+      return {
+        ...v,
+        title: res.primary,
+        subtitle: res.subtitle || undefined,
+        hasCollision: res.hasCollision,
+      }
+    })
     const isTabBarDropTarget =
       crossDrag?.target?.kind === 'move' &&
       crossDrag.target.targetGroupId === g.id &&
@@ -4163,7 +6656,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         onFocusCapture={(e) => handleGroupFocusEvent(g.id, e)}
       >
         {!wbOn && idx === 0 && (
-          <button type="button" className="icon-btn" onClick={() => navigate('/')} aria-label={t('term.backToHosts')} title={t('term.backToHosts')}>
+          <button type="button" className="icon-btn" onClick={() => navigate('/hosts')} aria-label={t('term.backToHosts')} title={t('term.backToHosts')}>
             <ChevronLeft size={20} />
           </button>
         )}
@@ -4180,17 +6673,43 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           front={isFocused && !!pick?.explicit && unresolved ? null : g.front}
           onGo={(tab) => goTab(tab, g.id)}
           onPin={(tab) => pinTab(tab.id)}
+          onToggleTruePin={(tab) => toggleTruePinTab(tab.id)}
+          onRename={(tab, customTitle) => renameTab(tab.id, customTitle)}
+          onSetColor={(tab, color) => setTabColor(tab.id, color)}
           onClose={(tab) => closeTabs(new Set([tab.id]))}
-          onCloseMany={(list) => closeTabs(new Set(list.map((x) => x.id)))}
+          onCloseMany={(list) => {
+            const safe = list.filter((x) => !isLiveUnsavedDraftTab(x))
+            if (safe.length) closeTabs(new Set(safe.map((x) => x.id)))
+          }}
+          onReopenClosed={reopenClosedTab}
+          canReopenClosed={closedTabs.length > 0}
           onMove={(id, to) => moveTab(g.id, id, to)}
           onSplitRight={(tab) => splitTab(tab, 'row')}
           onSplitDown={(tab) => splitTab(tab, 'col')}
           onMoveToOther={(tab) => moveTabToOther(tab)}
+          onMoveToNewWindow={moveTabToNewWindow}
           onExternalDragMove={(info) => handleExternalDragMove(g.id, info)}
           onExternalDragEnd={(info) => handleExternalDragEnd(g.id, info)}
           dropInsertIndex={dropInsertIndex}
           onNew={(el) => newTab(g.id, el)}
           newKey={standalone && isFocused ? (isMac ? '⌘T' : 'Ctrl+Shift+T') : undefined}
+          extraMenuItems={(tab) => {
+            const entry = entries.find((e) => e.key === tab.key)
+            if (!entry) return []
+            const r = entry.row
+            const isHerdrLive = entry.s.persistence === 'herdr' && !!r && !r.lost && !r.a.exited && !entry.s.standalone_exited
+            return [
+              buildRestartMenuItem(entry),
+              isHerdrLive
+                ? {
+                    label: t('agents.close'),
+                    icon: <Power size={16} />,
+                    danger: true,
+                    onSelect: () => setFallbackClosing(entry),
+                  }
+                : null,
+            ]
+          }}
           endExtra={
             showDirToggle ? (
               <button
@@ -4358,6 +6877,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     </button>
   )
   const phoneHeaderBar =
+    stack && screen === 'list' && mobileView === 'inbox' && mobileInboxDetail ? null :
     stack && screen === 'chat' && cur ? null : stack && screen === 'chat' ? (
       <header className="term-bar">
         <button type="button" className="icon-btn" onClick={toList} aria-label={t('agents.backToList')} title={t('agents.backToList')}>
@@ -4380,49 +6900,77 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     <div className={'term-root agents-chat ' + (scheme.dark ? 'dark' : 'light') + (active ? '' : ' inactive') + (stack ? ' is-stack is-' + screen : '') + (wbOn ? ' wb-on' : '')} inert={!active} aria-hidden={active ? undefined : true} style={chromeVars(scheme) as React.CSSProperties} ref={rootRef}>
       {corraldHintDialog}
       {reopenConnect.dialogs}
-      {broadcastOpen && sessions !== null && (
-        <BroadcastDialog
-          targets={broadcastTargets}
-          onPinTarget={pinBroadcastTarget}
-          onSendOne={sendBroadcastOne}
-          onClose={() => setBroadcastOpen(false)}
+      {recentSwitcher && (
+        <RecentTabSwitcherDialog
+          ids={recentSwitcher.ids}
+          index={recentSwitcher.index}
+          tabViewById={tabViewById}
+          onHoverIndex={(idx) => setRecentSwitcher((prev) => (prev ? { ...prev, index: idx } : prev))}
+          onCommit={(idx) => commitRecentSwitcherRef.current(idx)}
+          onClose={() => setRecentSwitcher(null)}
         />
       )}
+      {broadcastOpen && sessions !== null && (
+        <LazyDialogSlot
+          reset={BroadcastDialog.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setBroadcastOpen(false)
+          }}
+        >
+          <BroadcastDialog
+            targets={broadcastTargets}
+            onPinTarget={pinBroadcastTarget}
+            onSendOne={sendBroadcastOne}
+            onClose={() => setBroadcastOpen(false)}
+          />
+        </LazyDialogSlot>
+      )}
       {newAgent && (sessions || (typeof newAgent === 'object' && 'terminalSessionId' in newAgent && !!newAgent.terminalSessionId)) && (
-        <NewAgentDialog
-          sessions={sessions ?? []}
-          sessionsLoaded={sessions !== null}
-          initialHosts={emptyHosts.length > 0 ? emptyHosts : readCachedHosts()}
-          onHostsLoaded={noteCachedHosts}
-          parent={typeof newAgent === 'object' && 'pane' in newAgent ? newAgent : undefined}
-          currentSessionId={focusedEntry?.s.id ?? cur?.s.id}
-          currentDir={typeof newAgent === 'object' && 'skipCurrentDir' in newAgent && newAgent.skipCurrentDir ? undefined : currentConvoDir}
-          initialHostId={typeof newAgent === 'object' && 'hostId' in newAgent ? newAgent.hostId : undefined}
-          initialHostName={typeof newAgent === 'object' && 'hostName' in newAgent ? newAgent.hostName : undefined}
-          initialSessionId={typeof newAgent === 'object' && !('pane' in newAgent) && 'sessionId' in newAgent ? newAgent.sessionId : undefined}
-          terminalSessionId={typeof newAgent === 'object' && 'terminalSessionId' in newAgent ? newAgent.terminalSessionId : undefined}
-          initialDir={typeof newAgent === 'object' && 'dir' in newAgent ? newAgent.dir : undefined}
-          initialKind={typeof newAgent === 'object' && 'kind' in newAgent ? newAgent.kind : undefined}
-          initialTab={typeof newAgent === 'object' && 'initialTab' in newAgent ? newAgent.initialTab : undefined}
-          initialResumeQuery={typeof newAgent === 'object' && 'initialResumeQuery' in newAgent ? newAgent.initialResumeQuery : undefined}
-          lockHost={typeof newAgent === 'object' && 'lockHost' in newAgent ? newAgent.lockHost : undefined}
-          onDone={started}
-          onOpen={(s, pane) => (setNewAgent(false), choose({ s, pane, key: agentKey(s, pane) }, 'tab'))}
-          onSessionCreated={() => {
-            void readSessionsNow()
-          }}
-          onViewList={() => {
+        <LazyDialogSlot
+          reset={NewAgentDialog.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
             setNewAgent(false)
-            void readSessionsNow()
-            if (stack) setScreen('list')
-            else showConvoSidebar()
           }}
-          onInstallHerdr={(host) => {
-            setNewAgent(false)
-            setInstallHerdrHost(host)
-          }}
-          onClose={() => setNewAgent(false)}
-        />
+        >
+          <NewAgentDialog
+            sessions={sessions ?? []}
+            sessionsLoaded={sessions !== null}
+            initialHosts={emptyHosts.length > 0 ? emptyHosts : readCachedHosts()}
+            onHostsLoaded={noteCachedHosts}
+            parent={typeof newAgent === 'object' && 'pane' in newAgent ? newAgent : undefined}
+            currentSessionId={focusedEntry?.s.id ?? cur?.s.id}
+            currentDir={typeof newAgent === 'object' && 'skipCurrentDir' in newAgent && newAgent.skipCurrentDir ? undefined : currentConvoDir}
+            initialHostId={typeof newAgent === 'object' && 'hostId' in newAgent ? newAgent.hostId : undefined}
+            initialHostName={typeof newAgent === 'object' && 'hostName' in newAgent ? newAgent.hostName : undefined}
+            initialSessionId={typeof newAgent === 'object' && !('pane' in newAgent) && 'sessionId' in newAgent ? newAgent.sessionId : undefined}
+            terminalSessionId={typeof newAgent === 'object' && 'terminalSessionId' in newAgent ? newAgent.terminalSessionId : undefined}
+            initialDir={typeof newAgent === 'object' && 'dir' in newAgent ? newAgent.dir : undefined}
+            initialKind={typeof newAgent === 'object' && 'kind' in newAgent ? newAgent.kind : undefined}
+            initialTab={typeof newAgent === 'object' && 'initialTab' in newAgent ? newAgent.initialTab : undefined}
+            initialResumeQuery={typeof newAgent === 'object' && 'initialResumeQuery' in newAgent ? newAgent.initialResumeQuery : undefined}
+            initialFirst={typeof newAgent === 'object' && 'initialDraft' in newAgent ? newAgent.initialDraft : undefined}
+            initialAgyTransport={typeof newAgent === 'object' && 'agyTransport' in newAgent ? newAgent.agyTransport : undefined}
+            lockHost={typeof newAgent === 'object' && 'lockHost' in newAgent ? newAgent.lockHost : undefined}
+            onDone={started}
+            onOpen={(s, pane) => (setNewAgent(false), choose({ s, pane, key: agentKey(s, pane) }, 'tab'))}
+            onSessionCreated={() => {
+              void readSessionsNow()
+            }}
+            onViewList={() => {
+              setNewAgent(false)
+              void readSessionsNow()
+              if (stack) setScreen('list')
+              else showConvoSidebar()
+            }}
+            onInstallHerdr={(host) => {
+              setNewAgent(false)
+              setInstallHerdrHost(host)
+            }}
+            onClose={() => setNewAgent(false)}
+          />
+        </LazyDialogSlot>
       )}
       {hostPickerMode && (() => {
         const pickerHosts =
@@ -4463,24 +7011,32 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         )
       })()}
       {installHerdrHost && (
-        <HerdrInstallDialog
-          hostId={installHerdrHost.id}
-          hostName={installHerdrHost.name}
-          auth={installHerdrHost.auth}
-          hostTarget={`${installHerdrHost.username}@${installHerdrHost.address}`}
-          expectedVersion={installHerdrHost.version}
-          onInstalled={(st) => {
-            if (st.host) {
-              setEmptyHosts((list) => list.map((h) => (h.id === st.host!.id ? st.host! : h)))
-            }
-          }}
-          onOpenHerdr={() => {
-            const h = installHerdrHost
+        <LazyDialogSlot
+          reset={HerdrInstallDialog.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
             setInstallHerdrHost(null)
-            reopenConnect.connect(h, { kind: 'herdr_new' })
           }}
-          onClose={() => setInstallHerdrHost(null)}
-        />
+        >
+          <HerdrInstallDialog
+            hostId={installHerdrHost.id}
+            hostName={installHerdrHost.name}
+            auth={installHerdrHost.auth}
+            hostTarget={`${installHerdrHost.username}@${installHerdrHost.address}`}
+            expectedVersion={installHerdrHost.version}
+            onInstalled={(st) => {
+              if (st.host) {
+                setEmptyHosts((list) => list.map((h) => (h.id === st.host!.id ? st.host! : h)))
+              }
+            }}
+            onOpenHerdr={() => {
+              const h = installHerdrHost
+              setInstallHerdrHost(null)
+              reopenConnect.connect(h, { kind: 'herdr_new' })
+            }}
+            onClose={() => setInstallHerdrHost(null)}
+          />
+        </LazyDialogSlot>
       )}
       {dictationLeaveAction && (
         <Confirm
@@ -4496,7 +7052,17 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           onClose={() => setDictationLeaveAction(null)}
         />
       )}
-      {fallbackRenaming && <RenameDialog target={fallbackRenaming} onClose={() => setFallbackRenaming(null)} />}
+      {fallbackRenaming && (
+        <LazyDialogSlot
+          reset={RenameDialog.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setFallbackRenaming(null)
+          }}
+        >
+          <RenameDialog target={fallbackRenaming} onClose={() => setFallbackRenaming(null)} />
+        </LazyDialogSlot>
+      )}
       {fallbackClosing?.row && (
         <Confirm
           title={t('agents.closeTitleNamed', { name: sidebarRows.find((r) => r.key === fallbackClosing.key)?.title ?? '' })}
@@ -4514,31 +7080,193 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           onClose={() => setFallbackClosing(null)}
         />
       )}
-      {/* (On the workbench: one persistent sidebar runs full-height on the left beside the rail, never unmounting across session/tab switches.) */}
+      {acpCorraldSetup && (
+        <LazyDialogSlot
+          reset={AgyCorraldSetupDialog.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setAcpCorraldSetup(null)
+          }}
+        >
+          <AgyCorraldSetupDialog
+            request={acpCorraldSetup}
+            onReady={() => void handleAcpCorraldSetupReady()}
+            onClose={() => setAcpCorraldSetup(null)}
+          />
+        </LazyDialogSlot>
+      )}
+      {acpConvertPrompt && (
+        <LazyDialogSlot
+          reset={AgyAcpConvertDialog.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setAcpConvertPrompt(null)
+          }}
+        >
+          <AgyAcpConvertDialog
+            details={acpConvertPrompt.details}
+            busy={convertingKeys.has(acpConvertPrompt.entry.key)}
+            error={acpConvertPrompt.error}
+            onConfirm={() =>
+              void convertAgyMode(acpConvertPrompt.entry, {
+                targetMode: acpConvertPrompt.targetMode,
+                openTerminalAfter: acpConvertPrompt.openTerminalAfter,
+                confirmBusyToken: acpConvertPrompt.details.confirmBusyToken,
+              })
+            }
+            onClose={() => setAcpConvertPrompt(null)}
+          />
+        </LazyDialogSlot>
+      )}
+      {restartingTarget && (
+        <Confirm
+          title={(() => {
+            const nm = sidebarRows.find((r) => r.key === restartingTarget.entry.key)?.title?.trim() ?? ''
+            return nm ? t('agent.restartTitleNamed', { name: nm }) : t('agent.restartTitle')
+          })()}
+          body={(() => {
+            const liveRow = entries.find((e) => e.key === restartingTarget.entry.key)?.row ?? restartingTarget.entry.row
+            const liveState = liveAgentsRef.current.get(restartingTarget.entry.key)?.getLiveState()
+            const isWorkingNow = liveRow?.status === 'working' || liveState?.agentStatus === 'busy'
+            return t(isWorkingNow ? 'agent.restartBodyWorking' : 'agent.restartBody')
+          })()}
+          confirm={t('agent.restartConfirm')}
+          busyLabel={t('agent.restarting')}
+          onConfirm={() => executeRestartEntry(restartingTarget.entry, restartingTarget.plan)}
+          onClose={() => setRestartingTarget(null)}
+        />
+      )}
+      {/* (On the workbench: one persistent sidebar runs full-height on the left beside the rail, never unmounting across session/tab switches or /inbox <-> /agents transitions.) */}
       {wbOn ? (
-        <div className="wb-agent-layout">
-          <div className="wb-side-slot">
-            {sessions !== null && (
-              <AgentSidePane rows={sidebarRows} query={sideQuery} onQuery={setSideQuery} active={active} hasConversation={!!sidebarOwnerGroupId} onShownChange={setFallbackSideShown} empty={sideEmpty} />
+        <>
+          <div
+            className={
+              'wb-agent-layout' +
+              (isZeroHostColdStart ? ' is-cold-start-root' : '') +
+              (surface === 'inbox' ? ' is-surface-hidden' : '')
+            }
+            inert={!workbenchActive}
+            aria-hidden={surface === 'inbox' ? true : undefined}
+          >
+            {!isZeroHostColdStart && (
+              <div className="wb-side-slot">
+                {sessions !== null && (
+                  <AgentSidePane rows={sidebarRows} query={sideQuery} onQuery={setSideQuery} active={workbenchActive} hasConversation={!!sidebarOwnerGroupId} onShownChange={setFallbackSideShown} empty={sideEmpty} sidebarHeader={sidebarViewSwitcher} customBody={desktopTreeBody} isInboxView={false} />
+                )}
+              </div>
             )}
+            {!isZeroHostColdStart && !fallbackSideShown && wbSideDrawerOpen && sessions !== null && surface === 'workbench' && (
+              <>
+                <div
+                  className="wb-side-drawer-scrim"
+                  aria-hidden="true"
+                  onClick={() => setWbSideDrawerOpen(false)}
+                />
+                <aside
+                  className="convo-side is-drawer wb-side-drawer"
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label={t('convo.agents')}
+                  onTouchStart={(e) => {
+                    if (e.touches.length === 1) {
+                      wbDrawerSwipeRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY }
+                    } else {
+                      wbDrawerSwipeRef.current = null
+                    }
+                  }}
+                  onTouchEnd={(e) => {
+                    const start = wbDrawerSwipeRef.current
+                    wbDrawerSwipeRef.current = null
+                    if (!start || e.changedTouches.length !== 1) return
+                    const dx = e.changedTouches[0].clientX - start.x
+                    const dy = e.changedTouches[0].clientY - start.y
+                    if (dx < -56 && Math.abs(dx) > 2 * Math.abs(dy)) {
+                      setWbSideDrawerOpen(false)
+                    }
+                  }}
+                  onTouchCancel={() => {
+                    wbDrawerSwipeRef.current = null
+                  }}
+                >
+                  {sidebarViewSwitcher}
+                  {desktopTreeBody}
+                </aside>
+              </>
+            )}
+            <div className="wb-agent-main">
+              {inboxReturnBar}
+              {banners}
+              {!isZeroHostColdStart && !fallbackSideShown && corraldHintBanner && <div className="convo-corrald-hint-top">{corraldHintBanner}</div>}
+              {groupsContent}
+            </div>
           </div>
-          <div className="wb-agent-main">
-            {banners}
-            {!fallbackSideShown && corraldHintBanner && <div className="convo-corrald-hint-top">{corraldHintBanner}</div>}
-            {groupsContent}
-          </div>
-        </div>
+          {surface === 'inbox' && (
+            <div className="wb-inbox-surface">
+              <LazyDialogSlot
+                reset={LazyInboxWorkspaceView.reset}
+                onError={(err) => toast(errorText(err), true)}
+                fallback={
+                  <div className="inbox-ws-empty" role="status">
+                    <p className="hint">{t('common.loading')}</p>
+                  </div>
+                }
+              >
+                <LazyInboxWorkspaceView
+                  projection={inboxV2}
+                  active={inboxActive}
+                  isPhone={false}
+                  singleHostMode={treeTotalHostCount <= 1}
+                  loaded={inboxSnap.loaded}
+                  loadError={inboxSnap.loadError}
+                  onRetryLoad={handleRetryInboxLoad}
+                  tab={inboxTab}
+                  onTabChange={setInboxTab}
+                  filter={inboxFilter}
+                  onFilterChange={setInboxFilter}
+                  query={inboxQuery}
+                  onQueryChange={setInboxQuery}
+                  snoozedOpen={inboxSnoozedOpen}
+                  onSnoozedOpenChange={setInboxSnoozedOpen}
+                  initialScrollTop={inboxScrollTopRef.current}
+                  onScrollTopChange={handleInboxScrollTopChange}
+                  openedItemKey={openedInboxItemKey}
+                  onChangeOpenedItemKey={setOpenedInboxItemKey}
+                  resolveLiveBinding={resolveInboxLiveBinding}
+                  onOpenInWorkbench={handleOpenInboxInWorkbench}
+                  onAskResolved={handleAskResolvedInChat}
+                />
+              </LazyDialogSlot>
+            </div>
+          )}
+        </>
       ) : stack ? (
         <>
           {phoneHeaderBar}
+          {screen === 'chat' && inboxReturnBar}
           {banners}
           <div className="term-body">{phoneBody}</div>
-          {screen === 'list' && <PhoneTabBar active="agents" />}
+          {shouldShowMobileNewAgentFab({
+            isPhone: stack,
+            screen,
+            isColdStart: coldStartOnboardingHold || (emptyHostsLoaded && emptyHosts.length === 0 && displayEntries.length === 0),
+            mobileView,
+          }) && (
+            <button
+              type="button"
+              className="agents-phone-fab"
+              onClick={() => askNewAgent()}
+              aria-label={t('newAgent.title')}
+              title={t('newAgent.title')}
+            >
+              <Plus size={22} strokeWidth={2} aria-hidden="true" />
+            </button>
+          )}
+          {screen === 'list' && !(mobileView === 'inbox' && mobileInboxDetail) && <PhoneTabBar active="agents" />}
         </>
       ) : (
         <>
-          {!sidebarOwnerGroupId && sessions !== null && (
-            <AgentSidePane rows={sidebarRows} query={sideQuery} onQuery={setSideQuery} active={active} hasConversation={false} onShownChange={setFallbackSideShown} empty={sideEmpty} />
+          {!sidebarOwnerGroupId && !isZeroHostColdStart && sessions !== null && (
+            <AgentSidePane rows={sidebarRows} query={sideQuery} onQuery={setSideQuery} active={workbenchActive} hasConversation={false} onShownChange={setFallbackSideShown} empty={sideEmpty} sidebarHeader={sidebarViewSwitcher} customBody={desktopTreeBody} isInboxView={false} />
           )}
           {banners}
           {groupsContent}
@@ -4554,36 +7282,126 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           <span>{crossDrag.title}</span>
         </div>
       )}
-      {wbOn && <Rail active="agents" shown={active} />}
+      {wbOn && <Rail active={surface === 'inbox' ? 'inbox' : 'agents'} shown={shellActive} />}
       {wbOn && (
-        <StatusBar>
-          {cur && (() => {
-            const parts = sessionOptionParts(cur.s)
-            const tip = failed ? t('agents.failed') : parts.fullText
-            return (
-              <StatusItem className="wb-status-session" mark={failed ? 'trouble' : 'on'} title={tip}>
-                <span className="wb-status-session-main mux-name">
-                  {parts.host}
-                  {parts.name ? (
-                    <>
-                      <span aria-hidden="true"> · </span>
-                      <span className="sr-only">, </span>
-                      {parts.name}
-                    </>
-                  ) : null}
-                </span>
-                {parts.mux && (
-                  <>
-                    <span className="sr-only">, </span>
-                    <MuxBadge kind={parts.mux} size={11} className="wb-status-session-kind" />
-                  </>
-                )}
+        <StatusBar
+          right={
+            !stack && surface === 'workbench' && cur ? (
+              <GlobalQuotaOverviewChip compact />
+            ) : undefined
+          }
+        >
+          {surface === 'inbox' ? (
+            <>
+              <StatusItem className="wb-status-session is-inbox-ready" mark={failed ? 'trouble' : 'on'} title={t('inbox.statusShortcutHint')}>
+                <span className="wb-status-session-main">{t('inbox.statusShortcutHint')}</span>
               </StatusItem>
-            )
-          })()}
-          {cur && <CorraldStatusBarItem hostId={cur.s.host_id} hostName={cur.s.host_name} />}
-          {/* (The focused conversation fills this: its branch, the quota.) */}
-          <span className="wb-status-slot" />
+              <GlobalQuotaOverviewChip />
+            </>
+          ) : (
+            <>
+              {cur && (() => {
+                const parts = sessionOptionParts(cur.s)
+                const tip = failed ? t('agents.failed') : parts.fullText
+                const curConv = resolveAgyConvertFor(cur)
+                const isAgyStatusInteractive = curConv.visible
+                const curKept = keptConvoState(cur.s.id, cur.pane)
+                const curLiveBind = liveAgentsRef.current.get(cur.key)?.getLiveState()?.bind
+                const curSandbox = curLiveBind?.sandbox ?? curKept?.bind?.sandbox
+                return (
+                  <div ref={statusSessionBtnRef} className="wb-status-session-wrap">
+                    <StatusItem
+                      className="wb-status-session"
+                      mark={failed ? 'trouble' : 'on'}
+                      title={tip}
+                      onClick={
+                        isAgyStatusInteractive
+                          ? () => {
+                              const rect = statusSessionBtnRef.current?.getBoundingClientRect()
+                              if (rect) setAcpStatusMenu(rect)
+                            }
+                          : undefined
+                      }
+                    >
+                      <span className="wb-status-session-main mux-name">
+                        {parts.host}
+                        {parts.name ? (
+                          <>
+                            <span aria-hidden="true"> · </span>
+                            <span className="sr-only">, </span>
+                            {parts.name}
+                          </>
+                        ) : null}
+                      </span>
+                      {parts.mux && (
+                        <>
+                          <span className="sr-only">, </span>
+                          <MuxBadge kind={parts.mux} size={11} className="wb-status-session-kind" />
+                        </>
+                      )}
+                    </StatusItem>
+                    {acpStatusMenu && isAgyStatusInteractive && (
+                      <MenuLayer
+                        label={t('convo.acp.modeMenuLabel')}
+                        note={
+                          cur.s.persistence === 'acp'
+                            ? curSandbox === 'enabled'
+                              ? `${t('convo.acp.modeAcp')} · ${t('convo.acp.sandboxOn')}`
+                              : curSandbox === 'disabled'
+                                ? `${t('convo.acp.modeAcp')} · ${t('convo.acp.sandboxOff')}`
+                                : t('convo.acp.modeAcp')
+                            : t('convo.acp.modeTerminal')
+                        }
+                        anchor={new DOMRect(acpStatusMenu.left, acpStatusMenu.top - 4, 0, 0)}
+                        at="point"
+                        sheet={false}
+                        trigger={() => statusSessionBtnRef.current?.querySelector('button') ?? null}
+                        items={
+                          curConv.targetMode
+                            ? (() => {
+                                const setupAct =
+                                  !curConv.enabled && curConv.targetMode === 'acp'
+                                    ? agyCorraldSetupActionForReason(curConv.rawReason)
+                                    : null
+                                return [
+                                  {
+                                    label: t(
+                                      curConv.targetMode === 'terminal'
+                                        ? 'convo.acp.convertToTerminal'
+                                        : 'convo.acp.convertToAcp',
+                                    ),
+                                    icon: <ArrowLeftRight size={15} />,
+                                    disabled: (!curConv.enabled && !setupAct) || convertingKeys.has(cur.key),
+                                    title: curConv.reasonKey ? t(curConv.reasonKey as I18nKey) : undefined,
+                                    hint: setupAct
+                                      ? t(agyCorraldSetupCtaI18nKey(setupAct) as I18nKey)
+                                      : !curConv.enabled && curConv.reasonKey
+                                        ? t(curConv.reasonKey as I18nKey)
+                                        : undefined,
+                                    onSelect: () => {
+                                      if (setupAct && curConv.rawReason) {
+                                        openAcpCorraldSetup(cur.s.host_id, cur.s.host_name, curConv.rawReason)
+                                        return
+                                      }
+                                      void convertAgyMode(cur, { targetMode: curConv.targetMode! })
+                                    },
+                                  },
+                                ]
+                              })()
+                            : []
+                        }
+                        onClose={() => setAcpStatusMenu(null)}
+                      />
+                    )}
+                  </div>
+                )
+              })()}
+              {cur && <CorraldStatusBarItem hostId={cur.s.host_id} hostName={cur.s.host_name} />}
+              {!cur && <GlobalQuotaOverviewChip />}
+              {/* (The focused conversation fills this: its branch, the quota.) */}
+              <span className="wb-status-slot" />
+            </>
+          )}
         </StatusBar>
       )}
     </div>
@@ -4596,7 +7414,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
 // afterTs: the time of the log's last entry when it went; read anew (other
 // seqs), only a turn after that can be it.)
 // (wentSeen: when one found gone to a subagent was first shown, its note let go of WENT_SHOWN_MS after.)
-type Sent = ConvoPending & { bind: string; after: number; gen: number; at: number; idleSinceMs?: number; was?: string; afterTs?: string; beforeQueued?: number[]; looked?: boolean; wentSeen?: number; sinceAt?: number /* (the agent's state's time as the gateway said it when sent) */; relook?: number /* (looked at again: a queued one, its turn over) */ }
+type Sent = ConvoPending & { bind: string; after: number; gen: number; at: number; idleSinceMs?: number; was?: string; fromSending?: boolean; afterTs?: string; beforeQueued?: number[]; looked?: boolean; wentSeen?: number; sinceAt?: number /* (the agent's state's time as the gateway said it when sent) */; relook?: number /* (looked at again: a queued one, its turn over) */ }
 
 // What was sent and not seen in the log yet, as this tab kept it (the page
 // reloaded meanwhile): looked for again in all of the log, by its time as
@@ -4629,14 +7447,24 @@ const WENT_SHOWN_MS = 10 * 60 * 1000
 const OP_ICONS = { compact: <FoldVertical size={16} />, rename: <Pencil size={16} />, clear: <MessageSquarePlus size={16} /> }
 // ('unseen': as a tab kept it before 11-06.)
 const SENT_STATES: readonly string[] = ['sending', 'waiting', 'stuck', 'unseen']
+const SENT_WAITING_RESTORE_MAX_MS = 10 * 60 * 1000
 function restoreSent(): Record<string, Sent[]> {
   const out: Record<string, Sent[]> = {}
+  const now = Date.now()
   for (const [k, v] of Object.entries(keptSent())) {
     const ps = (v as Partial<Sent>[])
-      .filter((p) => !!p && typeof p.id === 'number' && typeof p.text === 'string' && typeof p.bind === 'string' && typeof p.at === 'number' && Date.now() - p.at < SENT_KEPT_MS && SENT_STATES.includes(p.state as string))
+      .filter((p) => {
+        if (!p || typeof p.id !== 'number' || typeof p.text !== 'string' || typeof p.bind !== 'string' || typeof p.at !== 'number') return false
+        if (!SENT_STATES.includes(p.state as string)) return false
+        const age = now - p.at
+        if (age >= SENT_KEPT_MS) return false
+        const isProtectedRestore = Boolean(p.unknownResult || p.was !== undefined || p.fromSending || p.state === 'stuck' || p.state === 'sending')
+        if (!isProtectedRestore && age > SENT_WAITING_RESTORE_MAX_MS) return false
+        return true
+      })
       // (A look at the screen under way when the page went is not asked again: the
       // screen of a later moment says nothing of that one.)
-      .map((p) => ({ ...(p as Sent), state: p.state === 'stuck' ? ('stuck' as const) : ('waiting' as const), look: p.look && typeof p.look === 'object' && p.look.went ? p.look : undefined, looked: true, gen: -1, after: -Infinity }))
+      .map((p) => ({ ...(p as Sent), ...(p.fromSending || p.state === 'sending' ? { fromSending: true } : {}), state: p.state === 'stuck' ? ('stuck' as const) : ('waiting' as const), look: p.look && typeof p.look === 'object' && p.look.went ? p.look : undefined, looked: true, gen: -1, after: -Infinity }))
     if (ps.length) out[k] = ps
   }
   return out
@@ -4933,7 +7761,22 @@ function buildAgentListRows(opts: {
             undefined
       const rowLabel =
         e.s.persistence === 'tmux'
-          ? tmuxLabels.get(e.key) ?? { title: tmuxRowTitle({ sessionTitle: named, cwd: r.a.cwd, agent: r.a.agent }), where: '' }
+          ? (() => {
+              const info = tmuxRowTitleWithSource({
+                sessionTitle: named,
+                windowName: r.ws,
+                autoRename: r.wsAutoRename,
+                currentCmd: r.a.current_cmd,
+                cwd: r.a.cwd,
+                agent: r.a.agent,
+              })
+              const resolved = tmuxLabels.get(e.key)
+              return {
+                title: resolved?.title ?? info.title,
+                where: resolved?.where ?? '',
+                titleSource: info.titleSource,
+              }
+            })()
           : labelOf(e, said, hosts, !!named, sameWsParent)
       return {
         key: e.key,
@@ -4982,7 +7825,7 @@ function buildAgentListRows(opts: {
         parentKey,
         lineageSource: r.lost ? undefined : r.a.lineage_source,
         waitKind,
-        worktree: resolveAgentWorktreeBadge(r.a.cwd, getCachedWorktreeForDir(e.s.host_id, r.a.cwd), r.a.worktree) ?? undefined,
+        worktree: resolveAgentWorktreeBadge(r.a.cwd, getCachedWorktreeForDir(e.s.host_id, r.a.cwd, e.s.id), r.a.worktree) ?? undefined,
         onPick: (how) => onPick(e, how),
         ...(menuOf ? { menu: () => menuOf(e) } : {}),
       }
@@ -5023,6 +7866,7 @@ function buildAgentListRows(opts: {
     return {
       key: e.key,
       title,
+      titleSource: keptFresh && (kept.title || kept.bind?.title) ? 'session' : 'fallback',
       where: whereOf(e, hosts, title),
       now: legacyNow,
       program: keptFresh ? kept.bind?.agent : undefined,
@@ -5055,12 +7899,18 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onStarted, onViewList, revivingKeys, onReviveEntry, onDismissExited, liveAgentsRef, starting, query, onQuery }: {
+function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId, workerTabId, onWorkerInputBlockChange, workerAutoCloseBanner, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, externalSideDrawerOpen, onOpenExternalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onMoveToNewWindow, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, restartingKeys, onRequestRestartEntry, onDismissExited, convertingKeys, onConvertAgyMode, onSetupCorraldForAcp, resolveAgyConvertFor, liveAgentsRef, starting, pendingAutoSend, onUpdatePendingAutoSend, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: ({ key: string; clear: true } | ({ key: string; clear?: false } & LiveTabMark)) | null) => void
   onLiveStatus?: (s: ({ key: string; clear: true } | ({ key: string; clear?: false } & ActivePaneLiveStatus)) | null) => void
   cur: Entry
+  statusBarHostId?: number
+  splitCrossHost?: boolean
+  splitCrossCwd?: boolean
   tabId?: string
+  workerTabId?: string
+  onWorkerInputBlockChange?: (tabId: string, blocked: boolean) => void
+  workerAutoCloseBanner?: ReactNode
   onUploadingChange?: (tabId: string, uploading: boolean) => void
   entries: Entry[]
   all: SessionInfo[]
@@ -5073,13 +7923,29 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   ambiguousImageSubs: Map<string, Map<number, number>> // sticky latch for unresolved [Image #N] conflicts
   lead?: ReactNode
   onClosed: (key: string) => void // (a pane closed from here: this one's, or another's from its row's menu)
+  onAskResolved?: (key: string) => void
+  onSendPeer?: (key: string, text: string, initialIdentity?: BroadcastTargetIdentity) => Promise<ConversationSendOutcome>
   onStarted: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void // (a copy of one started: gone to, its first message in its composer)
   onViewList?: () => void
   revivingKeys?: ReadonlySet<string>
   onReviveEntry?: (e: Entry, opts?: { boundAgent?: string; boundSession?: string; targetGroupId?: string }) => void | Promise<void>
+  restartingKeys?: ReadonlySet<string>
+  onRequestRestartEntry?: (e: Entry, opts?: { boundAgent?: string; boundSession?: string }) => void
   onDismissExited?: (e: Entry) => void | Promise<void>
+  convertingKeys?: Set<string>
+  onConvertAgyMode?: (
+    e: Entry,
+    opts: { targetMode: 'acp' | 'terminal'; openTerminalAfter?: boolean; confirmBusyToken?: string },
+  ) => void | Promise<void>
+  onSetupCorraldForAcp?: (hostId: number, hostName: string, reason: string) => void
+  resolveAgyConvertFor?: (
+    e: Entry,
+    opts?: { boundAgent?: string; boundSession?: string; bindTransport?: 'terminal' | 'acp' },
+  ) => AgyConvertEligibility
   liveAgentsRef?: { current: Map<string, LiveAgentHandle> }
   starting?: ArrivingAgentState<SessionInfo>
+  pendingAutoSend?: PendingAutoSendRecord
+  onUpdatePendingAutoSend?: (key: string, reqId: string, updater: (cur: PendingAutoSendRecord | undefined) => PendingAutoSendRecord | null) => void
   query: string // the side list's search
   onQuery: (q: string) => void
   onPick: (e: Entry, how?: PickHow) => void
@@ -5092,6 +7958,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   isSecondary?: boolean
   isInSplit?: boolean
   externalSide?: boolean
+  externalSideDrawerOpen?: boolean
+  onOpenExternalSide?: () => void
   sharedRows: ConvoListRow[]
   sidebarRowMenuRef?: { current: ((e: Entry) => (MenuItem | null)[]) | null }
   tabTitle?: string
@@ -5104,6 +7972,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   onSplitClose?: () => void
   onSplitSwap?: () => void
   onSplitExpand?: () => void
+  onMoveToNewWindow?: () => void
   onNewSubagent?: (parent: NewSubagentParent) => void
   toast: (s: string, error?: boolean, action?: ToastAction) => void
   composerEnter: string
@@ -5127,7 +7996,15 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const herdr = latestSession.persistence === 'herdr'
   const isStandaloneExited = !!cur.s.standalone_exited
   const isExitedRow = isStandaloneExited || (exitedAgentsOn && !!cur.row?.a.exited)
-  const rawConvo = useConversation(isExitedRow ? '' : sid, active && !isExitedRow, isExitedRow ? undefined : cur.pane, cur.s.host_id)
+  const [curInlineTermShown, setCurInlineTermShown] = useState(
+    () => cur.s.persistence === 'herdr' && isInlineTermViewShown(cur.key),
+  )
+  useEffect(() => {
+    const sync = () => setCurInlineTermShown(cur.s.persistence === 'herdr' && isInlineTermViewShown(cur.key))
+    sync()
+    return subscribeInlineTermViews(sync)
+  }, [cur.s.persistence, cur.key])
+  const rawConvo = useConversation(isExitedRow ? '' : sid, active && !isExitedRow, isExitedRow ? undefined : cur.pane, cur.s.host_id, curInlineTermShown)
   const convo = useMemo(
     () =>
       isExitedRow
@@ -5207,16 +8084,31 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         (e) => n === actN.current && toast(rel ? (e instanceof Error ? e.message : String(e)) : t('convo.path.noHome'), true),
       )
     }
-    // (Looked at: a picture as one, anything else as text — the host says if it is. One at a time.)
-    const look = (q: string, end = false, group?: string[], at?: LineSpan) => (IMAGE_EXT.test(q) ? (setReading(null), setViewSet(group && group.length > 1 ? group : null), setViewing(q)) : dock.current && !end ? dock.current.file(q, at) : (setViewing(null), setReadingEnd(end), setReadingAt(at), setReading(q)))
+    // (Looked at: when a right dock exists and not tailing/log-image, route all file previews —
+    // including raster images & SVGs — into the non-blocking right dock; on narrow/mobile without dock,
+    // route .svg to TextPreview so it never hits /files/view 415, and preserve :line jumps for SVG source.)
+    const look = (q: string, end = false, group?: string[], at?: LineSpan) =>
+      !isLogPic(q) && dock.current && !end
+        ? dock.current.file(q, at, group && group.length > 1 ? { group } : undefined)
+        : IMAGE_EXT.test(q)
+          ? (setReading(null), setViewSet(group && group.length > 1 ? group : null), setViewing(q))
+          : (setViewing(null), setReadingEnd(end), setReadingAt(at), setReading(q))
     // (A picture of the log alone: no file to make whole, a picture whatever its name.)
-    const showPic = (q: string, group?: string[]) => (setReading(null), setViewSet(group && group.length > 1 ? group : null), setViewing(q))
+    const showPic = (q: string, group?: string[]) =>
+      !isLogPic(q) && dock.current
+        ? dock.current.file(q, undefined, group && group.length > 1 ? { group } : undefined)
+        : isSvgPath(q)
+          ? (setViewing(null), setReadingEnd(false), setReadingAt(undefined), setReading(q))
+          : (setReading(null), setViewSet(group && group.length > 1 ? group : null), setViewing(q))
     return {
       logPic: (from) => logPic(cur.pane ?? '', from),
       reveal: (p) => whole(p, (q) => (dock.current ? dock.current.files(q, false) : (setFilesIn(false), setFilesAt(q)))),
       open: (p) => whole(p, (q) => (dock.current ? dock.current.files(q, true) : (setFilesIn(true), setFilesAt(q)))),
       download: (p) => (isLogPic(p) ? download(sid, p) : whole(p, (q) => download(sid, q))),
-      view: (p, group, at) => (isLogPic(p) ? showPic(p, group) : whole(p, (q) => (IMAGE_EXT.test(q) ? showPic(q, group) : look(q, false, group, at)))),
+      view: (p, group, at) =>
+        isLogPic(p)
+          ? showPic(p, group)
+          : whole(p, (q) => (isSvgPath(q) && at ? look(q, false, group, at) : isDockImagePath(q) ? showPic(q, group) : look(q, false, group, at))),
       tail: (p) => whole(p, (q) => look(q, true)),
       thumb: (p, signal) => lookAt(sid, p, { signal }),
     }
@@ -5354,10 +8246,29 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       paneName(row.a, hostShort) ||
       readPersistedAgentTitle(row.a.session) ||
       ''
+    const parentKey = row.lost || !row.a.parent_pane ? undefined : agentKey(cur.s, row.a.parent_pane)
+    const sameWsParent = !!parentKey && entries.some((en) => en.key === parentKey && en.row?.wsId === row.wsId)
+    const herdrIdentity =
+      row.s.persistence === 'tmux'
+        ? null
+        : labelOf(
+            cur,
+            namedTitle || fallbackAgentTitle(row.a.cwd, row.a.agent) || row.a.agent,
+            hostCount(entries),
+            !!namedTitle,
+            sameWsParent,
+          )
     const title =
       row.s.persistence === 'tmux'
-        ? tmuxRowTitle({ sessionTitle: namedTitle, cwd: row.a.cwd, agent: row.a.agent })
-        : namedTitle || fallbackAgentTitle(row.a.cwd, row.a.agent) || row.a.agent
+        ? tmuxRowTitle({
+            sessionTitle: namedTitle,
+            windowName: row.ws,
+            autoRename: row.wsAutoRename,
+            currentCmd: row.a.current_cmd,
+            cwd: row.a.cwd,
+            agent: row.a.agent,
+          })
+        : herdrIdentity!.title
     const where =
       row.s.persistence === 'tmux'
         ? tmuxSingleSubtitle({
@@ -5368,9 +8279,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
             currentCmd: row.a.current_cmd,
             title,
           })
-        : row.ws === '~'
-          ? ''
-          : row.ws
+        : herdrIdentity!.where
     const rowUnavailable = row.lost || row.reconnecting
     const stConvo = !convo.failing && convo.agentStatus
     const logBound = !rowUnavailable && !convo.failing && (!cur.pane || convo.bind?.pane === row.a.pane_id)
@@ -5550,7 +8459,12 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   // so a cross-generation `available: false` response cannot mark a newer round seen before
   // its own conversation check completes; leaving early before a slow read finishes is
   // handled by doneVisit -> seenIfNone below.)
-  const canSeen = (herdr || cur.s.persistence === 'tmux') && !!row
+  const seenRound = row?.a.round ?? 0
+  const canSeen =
+    (herdr || cur.s.persistence === 'tmux') &&
+    !!row &&
+    seenRound > 0 &&
+    (isStandaloneExited || !cur.s.id.startsWith('obs_'))
   const doneStatus = row ? agent?.status === 'done' : !agent || agent.status === 'idle' || agent.status === 'unknown'
   const heldUnreadHere = manuallyUnreadKeys.has(cur.key)
   useEffect(() => {
@@ -5589,6 +8503,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         .catch(() => {})
       return
     }
+    if (!sid || sid.startsWith('obs_') || !(round > 0)) return
     api(
       'POST',
       `/api/sessions/${sid}/herdr/panes/${encodeURIComponent(pane)}/seen`,
@@ -5607,10 +8522,15 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const seenSent = useRef('')
   const convoStatus = useRef(convo.status)
   convoStatus.current = convo.status
+  const activeNowRef = useRef(active)
+  activeNowRef.current = active
   useEffect(() => {
     if (!doneVisit) return
     const began = Date.now()
     return () => {
+      // P1-07: when cleanup fires because workbench froze (switched to /inbox or /t),
+      // activeNowRef.current is already false — never auto-mark hidden workbench panes seen.
+      if (!activeNowRef.current) return
       // (Whatever showed instead of a conversation — reading, none, a read
       // refused while the host was busy — is read afresh: only one shown is
       // left to the view's own rule.)
@@ -5729,7 +8649,10 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   // (A Codex's first message goes before its session is known: sent to the
   // zero one, it is of the session the same process then has.)
   const zeroKey = convo.bind ? `${convo.bind.pane} ${convo.bind.pid} ${convo.bind.start} ${NO_SESSION}` : ''
+  const procBindKey = convo.bind ? `${convo.bind.pane} ${convo.bind.pid} ${convo.bind.start}` : ''
   const ofThis = (bind: string) => bind === bindKey || (!!zeroKey && bind === zeroKey)
+  const ofThisNow = useRef(ofThis)
+  ofThisNow.current = ofThis
 
   const pins = usePrefs().pinnedAgents
   const rowMenu = useRef<(e: Entry) => (MenuItem | null)[]>(() => [])
@@ -5788,6 +8711,17 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     },
     [],
   )
+  const openSubagentPane = useCallback((sessionId: string, pane: string) => {
+    const { entries: curEntries, all: curAll, onPick: curOnPick } =
+      typeof openPeerCtxRef !== 'undefined' ? openPeerCtxRef.current : { entries, all, onPick }
+    const target = resolveAgentDeepLink(curEntries, curAll, { s: sessionId, pane }, { exitedAgentsOn: true, tmuxKey })
+    if (target) {
+      curOnPick(target)
+      return
+    }
+    const href = peerHref(sessionId, pane)
+    if (href) navigate(href)
+  }, [])
 
   // Stop and "send now": pressed by the gateway in the agent's pane, for the
   // process the conversation shows; what became of it is said for a while.
@@ -5823,7 +8757,32 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const interruptOfThisNow = useRef(ofThis)
   interruptOfThisNow.current = ofThis
   const interruptPressBodyNow = useRef<() => Record<string, unknown>>(() => ({}))
-  const applyLive = (code: string | undefined, agentKind?: string, extra?: Record<string, unknown> | ScreenBlocker): { action?: ToastAction; decision: ReturnType<typeof decideLiveTerminal> } => {
+  const openCurInlineTermView = (): boolean => {
+    if (
+      cur.s.persistence !== 'herdr' ||
+      isAcpSessionLike(cur.s, convo.bind) ||
+      !liveFor(convo.bind?.agent) ||
+      !convo.bind ||
+      !convo.of
+    ) {
+      return false
+    }
+    setSendErr((c) => (c && c.bind === bindKey ? null : c))
+    setModelSwitchErr((c) => (c && c.bind === bindKey ? null : c))
+    setLiveOf(null)
+    setBlocker((b) => (b && b.bind === bindKey ? { ...b, mode: 'dismissed' } : b))
+    setInlineTermViewShown(cur.key, true)
+    return true
+  }
+  const clearSurveyBlockerForBind = (targetBind: string) => {
+    setBlocker((cur) => (cur && cur.bind === targetBind && cur.reason === 'proactive_feedback' ? null : cur))
+  }
+  const applyLive = (
+    code: string | undefined,
+    agentKind?: string,
+    extra?: Record<string, unknown> | ScreenBlocker,
+    opts?: { nonBlocking?: boolean },
+  ): { action?: ToastAction; decision: ReturnType<typeof decideLiveTerminal> } => {
     const extraObj = extra as Record<string, unknown> | undefined
     const draftText = typeof extraObj?.draft === 'string' ? extraObj.draft : undefined
     const digest = typeof extraObj?.digest === 'string' ? extraObj.digest : undefined
@@ -5888,6 +8847,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         mode: 'survey_card',
         surveyDigest,
         screenDigest,
+        nonBlocking: !!opts?.nonBlocking,
         openedEndSeq: endSeqNow.current,
       })
     } else if (decision === 'trust_card' && code === 'workspace_trust') {
@@ -5913,6 +8873,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         openedEndSeq: endSeqNow.current,
       })
     } else if (decision === 'open' && isLiveReason(code)) {
+      setSendErr((cur) => (cur && cur.bind === bindKey ? null : cur))
+      setModelSwitchErr((cur) => (cur && cur.bind === bindKey ? null : cur))
       setBlocker({
         bind: bindKey,
         reason: code,
@@ -5956,6 +8918,9 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         action: {
           label: t('convo.showTerminal'),
           run: () => {
+            if ((agentKind ?? convo.bind?.agent) === 'agy' && openCurInlineTermView()) return
+            setSendErr((cur) => (cur && cur.bind === bindKey ? null : cur))
+            setModelSwitchErr((cur) => (cur && cur.bind === bindKey ? null : cur))
             if (activeBlockerNow.current && activeBlockerNow.current.bind === bindKey) {
               setBlocker((cur) => (cur && cur.bind === bindKey ? { ...cur, mode: 'terminal' } : cur))
             } else {
@@ -5979,13 +8944,14 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       convo.refresh() // (read at once: the gateway looks again for what the pane runs)
       readSessionsNow()
     }
-    const agentKind = codex ? 'codex' : opencode ? 'opencode' : devin ? 'devin' : convo.bind?.agent
+    const agentKind = codex ? 'codex' : agy ? 'agy' : opencode ? 'opencode' : devin ? 'devin' : convo.bind?.agent
     return describeConversationRefusal(e, { agent: agentKind, hasDialog: !!agent?.dialog, forModel })
   }
   const toastRefusal = (e: unknown, forModel = false) => {
     const res = e instanceof ApiError ? applyLive(e.code, convo.bind?.agent, e.extra) : undefined
-    if (res?.decision === 'draft_card' || res?.decision === 'survey_card' || res?.decision === 'trust_card') return
+    if (res?.decision === 'draft_card' || res?.decision === 'survey_card' || res?.decision === 'trust_card' || res?.decision === 'open') return res
     toast(refusal(e, false, forModel), true, res?.action)
+    return res
   }
   const [recentInterrupt, setRecentInterrupt] = useState<RecentInterrupt | null>(null)
   const recentInterruptRef = useRef<RecentInterrupt | null>(null)
@@ -6085,9 +9051,13 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       },
       { timeoutMs: PRESS_MS },
     )
-      .then(settle)
+      .then(() => {
+        setBlockerClearedBind(bindKey)
+        settle()
+      })
       .catch((e) => {
-        if (!(e instanceof ApiError && e.code === 'no_dialog')) toastRefusal(e) // (closed already: the read says so)
+        if (e instanceof ApiError && e.code === 'no_dialog') setBlockerClearedBind(bindKey)
+        else toastRefusal(e) // (closed already: the read says so)
         settle()
       })
   }
@@ -6151,6 +9121,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     api<{ ok: boolean; mode?: string; pressed?: boolean; missing?: boolean; incomplete?: boolean }>('POST', `/api/sessions/${sid}/conversation/mode`, { pane: b.pane, pid: b.pid, start: b.start, session: b.session, mode: target }, { timeoutMs: MODE_MS })
       .then((r) => {
         if (!r.pressed && !r.mode) return toast(t('convo.modeUnread'), true)
+        clearSurveyBlockerForBind(bind)
         if (r.mode) shown(r.mode)
         else unknown()
         if (r.missing) toast(t('convo.modeMissing', { mode: name(target) }), true)
@@ -6170,28 +9141,59 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   // only. Only while it is at rest: the picker takes over its input.
   const [models, setModels] = useState<{ list: ModelOpt[] | null; bind: string; at?: number; unread?: boolean; error?: string; byLog?: boolean } | null>(null)
   const [modelBusy, setModelBusy] = useState(false)
-  const [modelSwitchErr, setModelSwitchErr] = useState<{ bind: string; text: string; model: string; effort: string } | null>(null)
+  const [modelSwitchErr, setModelSwitchErr] = useState<{
+    bind: string
+    text: string
+    model: string
+    effort: string
+    endSeq?: number
+    entryCount?: number
+    blockerBacked?: boolean
+  } | null>(null)
   const [sendErr, setSendErr] = useState<{ bind: string; text: string; action?: ToastAction; endSeq: number; entryCount: number } | null>(null)
+  const sendErrMetaRef = useRef<{ bind: string; text: string; blockerBacked?: boolean; code?: string; stage?: string } | null>(null)
+  const [blockerClearedBind, setBlockerClearedBind] = useState('')
+  const prevBlockerPresentRef = useRef<{ bind: string; present: boolean }>({ bind: '', present: false })
+  const isBlockerBackedCode = (code?: string) => !!code && (isLiveReason(code) || code === 'dialog_open' || code === 'opencode_picker_open')
   const metaNowRef = useRef({ model: convo.meta?.model ?? '', effort: convo.meta?.effort ?? '' })
   metaNowRef.current = { model: convo.meta?.model ?? '', effort: convo.meta?.effort ?? '' }
-  if (sendErr && sendErr.bind !== bindKey) setSendErr(null)
+  if (sendErr && sendErr.bind !== bindKey) {
+    sendErrMetaRef.current = null
+    setSendErr(null)
+  }
   const bindKeyNow = useRef(bindKey)
   bindKeyNow.current = bindKey
   const agySlashProbeRef = useRef<{ cancel: () => void } | null>(null)
-  const firstMsgRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const firstMsgRefreshTimersRef = useRef<ReturnType<typeof setTimeout>[]>([])
+  const firstMsgSessionTimersRef = useRef<ReturnType<typeof setTimeout>[]>([])
   const inlineAnswerRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const pressRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   useEffect(() => () => {
     agySlashProbeRef.current?.cancel()
     agySlashProbeRef.current = null
-    clearTimeout(firstMsgRefreshTimerRef.current)
     clearTimeout(inlineAnswerRefreshTimerRef.current)
     clearTimeout(pressRefreshTimerRef.current)
   }, [bindKey, sid])
-  const reportSendError = (sentBind: string, msg: string, action?: ToastAction) => {
+  useEffect(() => () => {
+    for (const tm of firstMsgRefreshTimersRef.current) clearTimeout(tm)
+    firstMsgRefreshTimersRef.current = []
+    for (const tm of firstMsgSessionTimersRef.current) clearTimeout(tm)
+    firstMsgSessionTimersRef.current = []
+  }, [procBindKey, sid])
+  const reportSendError = (
+    sentBind: string,
+    msg: string,
+    action?: ToastAction,
+    meta?: { blockerBacked?: boolean; code?: string; stage?: string },
+  ) => {
     if (shouldToastSendError({ sameBind: bindKeyNow.current === sentBind, active: activeNow.current })) {
       toast(msg, true, action)
     } else {
+      setBlockerClearedBind('')
+      sendErrMetaRef.current =
+        meta && (meta.blockerBacked || meta.code)
+          ? { bind: sentBind, text: msg, blockerBacked: meta.blockerBacked, code: meta.code, stage: meta.stage }
+          : null
       setSendErr({
         bind: sentBind,
         text: msg,
@@ -6276,14 +9278,31 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     setEffortBusy(true)
     own(api<{ effort?: string }>('POST', `/api/sessions/${sid}/conversation/effort`, { ...pressBody(), effort: level }, { timeoutMs: MODEL_MS }))
       .then((r) => {
+        clearSurveyBlockerForBind(bind)
         const took = r.effort || level
         setEffortNow({ effort: took, bind, was })
         toast(t('convo.effortSet', { e: t(`convo.effort.${took}` as I18nKey) }))
       })
       .catch((e) => {
-        const why = refusal(e, false, true)
-        setModelSwitchErr({ bind, text: why, model: metaNowRef.current.model, effort: metaNowRef.current.effort })
-        toastRefusal(e, true)
+        const liveRes = toastRefusal(e, true)
+        if (
+          liveRes?.decision !== 'open' &&
+          liveRes?.decision !== 'draft_card' &&
+          liveRes?.decision !== 'survey_card' &&
+          liveRes?.decision !== 'trust_card'
+        ) {
+          const why = refusal(e, false, true)
+          setBlockerClearedBind('')
+          setModelSwitchErr({
+            bind,
+            text: why,
+            model: metaNowRef.current.model,
+            effort: metaNowRef.current.effort,
+            endSeq: endSeqNow.current,
+            entryCount: interruptEntriesNow.current.length,
+            blockerBacked: e instanceof ApiError && isBlockerBackedCode(e.code),
+          })
+        }
       })
       .finally(() => setEffortBusy(false))
   }
@@ -6341,7 +9360,14 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         const liveRes = e instanceof ApiError ? applyLive(e.code, convo.bind?.agent, e.extra) : undefined
         const why = refusal(e, false, true)
         setModels((m) => (m?.bind === bind ? { list: null, bind, unread: true, error: why } : m))
-        if (liveRes?.decision !== 'draft_card') toast(why, true, liveRes?.action)
+        if (
+          liveRes?.decision !== 'draft_card' &&
+          liveRes?.decision !== 'survey_card' &&
+          liveRes?.decision !== 'trust_card' &&
+          liveRes?.decision !== 'open'
+        ) {
+          toast(why, true, liveRes?.action)
+        }
       })
       .finally(() => setModelBusy(false))
   }
@@ -6366,6 +9392,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       ),
     )
       .then((r) => {
+        clearSurveyBlockerForBind(bind)
         const effVal = r.effort || effort || ''
         const effKey = effVal ? (`convo.effort.${effVal.toLowerCase()}` as I18nKey) : null
         const effShown = effVal ? (['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effVal.toLowerCase()) ? t(effKey!) : effVal) : ''
@@ -6393,9 +9420,25 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         convo.refresh()
       })
       .catch((e) => {
-        const why = refusal(e, false, true)
-        setModelSwitchErr({ bind, text: why, model: metaNowRef.current.model, effort: metaNowRef.current.effort })
-        toastRefusal(e, true)
+        const liveRes = toastRefusal(e, true)
+        if (
+          liveRes?.decision !== 'open' &&
+          liveRes?.decision !== 'draft_card' &&
+          liveRes?.decision !== 'survey_card' &&
+          liveRes?.decision !== 'trust_card'
+        ) {
+          const why = refusal(e, false, true)
+          setBlockerClearedBind('')
+          setModelSwitchErr({
+            bind,
+            text: why,
+            model: metaNowRef.current.model,
+            effort: metaNowRef.current.effort,
+            endSeq: endSeqNow.current,
+            entryCount: interruptEntriesNow.current.length,
+            blockerBacked: e instanceof ApiError && isBlockerBackedCode(e.code),
+          })
+        }
       })
       .finally(() => setModelBusy(false))
   }
@@ -6693,6 +9736,21 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   // empty <-> non-empty boolean needed for askHides / stop placement.
   const baseKey = 'agents ' + cur.key
   const draftKey = baseKey + (!herdr && convo.bind ? ' ' + convo.bind.pane : '')
+  // Migrate any initial launch draft stored under `baseKey` (before `convo.bind`
+  // resolved or written by an arriving/key-upgrade effect) into the bound pane's
+  // `draftKey` so tmux standalone and `in_session` prompts never vanish.
+  useLayoutEffect(() => {
+    if (draftKey === baseKey) return
+    const migrate = () => {
+      const carried = getDraft(baseKey)
+      if (carried && !getDraft(draftKey)) {
+        keepDraft(draftKey, carried)
+        keepDraft(baseKey, '')
+      }
+    }
+    migrate()
+    return subscribeDraftKey(baseKey, migrate)
+  }, [baseKey, draftKey])
   // (The box in front: what another agent's send puts back is not shown over this one's.)
   const draftKeyNow = useRef(draftKey)
   draftKeyNow.current = draftKey
@@ -6707,6 +9765,17 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const composerRef = useRef<ComposerController | null>(null)
   const [hasActiveUpload, setHasActiveUpload] = useState(false)
   const [hasHistoryOnlyDraft, setHasHistoryOnlyDraft] = useState(false)
+  const [dictationActive, setDictationActive] = useState(false)
+  const workerBlockedNow =
+    hasNonEmptyDraft ||
+    hasActiveUpload ||
+    dictationActive ||
+    Boolean(cur.row?.lost || cur.row?.reconnecting || cur.s.state === 'reconnecting')
+  useEffect(() => {
+    if (!workerTabId || !onWorkerInputBlockChange) return
+    onWorkerInputBlockChange(workerTabId, workerBlockedNow)
+    return () => onWorkerInputBlockChange(workerTabId, false)
+  }, [workerTabId, onWorkerInputBlockChange, workerBlockedNow])
   const alive = useRef(true)
   const kept = useWhenGone()
   useEffect(() => {
@@ -6729,6 +9798,16 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       keepDraft(k, getDraft(k) + quoted + ' ')
     }
   }
+  const quoteSelection = pi
+    ? undefined
+    : (quote: string) => {
+        onInteract?.()
+        const d = composerRef.current ? composerRef.current.getLatestDraft() : getDraft(draftKeyNow.current)
+        const next = d.trim() ? d.replace(/\s*$/, '\n\n') + quote : quote
+        if (composerRef.current) composerRef.current.setDraftAndFocusEnd(next)
+        else keepDraft(draftKeyNow.current, next)
+        toast(t('preview.quotedToast'))
+      }
   const insertPathNow = useRef(insertPath)
   insertPathNow.current = insertPath
   const dockSink = useMemo(() => ({ set: (s: DockSink | null) => void (dock.current = s), insert: (p: string) => insertPathNow.current(p) }), [])
@@ -7023,9 +10102,11 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         return next
       })
       if (resolvedBy === 'corral' || resolvedBy === 'terminal') {
+        setSendErr((cur) => (cur && interruptOfThisNow.current(cur.bind) ? null : cur))
         const remaining = structuredPerms.filter((r) => r.id !== requestId)
         if (remaining.length === 0) {
           setAnswered(true)
+          onAskResolved?.(cur.key)
           const pane = cur.pane
           if (pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
         }
@@ -7078,6 +10159,49 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const showBlockerTerminal = activeBlocker?.mode === 'terminal'
   const showManualTerminal = !panelOpen && !waits && !showDraftCard && !showSurveyCard && !showTrustCard && !showBlockerTerminal && liveOf === bindKey
   const showInlineLive = showBlockerTerminal || showManualTerminal
+  const hasActiveBlocker = !!activeBlocker || showInlineLive || panelOpen
+  useEffect(() => {
+    const prev = prevBlockerPresentRef.current
+    prevBlockerPresentRef.current = { bind: bindKey, present: hasActiveBlocker }
+    if (prev.bind === bindKey && prev.present && !hasActiveBlocker) {
+      setBlockerClearedBind(bindKey)
+    }
+  }, [bindKey, hasActiveBlocker])
+  const sawBlockerClear = blockerClearedBind === bindKey
+  const hasInlineRecoveryCard = hasActiveInlineRecoveryCard(shownSent)
+  const sendErrMeta =
+    sendErr && sendErrMetaRef.current?.bind === sendErr.bind && sendErrMetaRef.current?.text === sendErr.text
+      ? sendErrMetaRef.current
+      : null
+  if (
+    sendErr &&
+    shouldClearSendError(
+      {
+        ...sendErr,
+        blockerBacked: sendErrMeta?.blockerBacked,
+        code: sendErrMeta?.code,
+        stage: sendErrMeta?.stage,
+      },
+      { bindKey, endSeq, entryCount: convo.entries.length, hasActiveBlocker, sawBlockerClear, hasInlineRecoveryCard },
+    )
+  ) {
+    sendErrMetaRef.current = null
+    setSendErr(null)
+  }
+  if (
+    modelSwitchErr &&
+    shouldClearModelSwitchError(modelSwitchErr, {
+      bindKey,
+      model: convo.meta?.model,
+      effort: convo.meta?.effort,
+      endSeq,
+      entryCount: convo.entries.length,
+      hasActiveBlocker,
+      sawBlockerClear,
+    })
+  ) {
+    setModelSwitchErr(null)
+  }
 
   const applyBlockerObs = useCallback(
     (obs: BlockerObservation) => {
@@ -7087,6 +10211,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         if (res.resolved) {
           dismissedLiveRef.current.delete(bindKey)
           setDraftCardError('')
+          setBlockerClearedBind(bindKey)
         }
         return res.next
       })
@@ -7118,6 +10243,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         putBackOnFail?: boolean
         expectedIdentity?: BroadcastTargetIdentity
         ignoreClearedDraftBlocker?: boolean
+        silentTransientStartup?: boolean
+        requireInitialSession?: boolean
       },
     ) => Promise<ConversationSendOutcome>
   >(() => Promise.resolve({ ok: false, status: 'rejected', error: '' }))
@@ -7125,6 +10252,38 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     setDraftActionBusy('')
     setDraftCardError('')
   }, [bindKey])
+  const handleDraftCardError = (e: unknown, b: NonNullable<typeof convo.bind>, startBind: string) => {
+    if (e instanceof ApiError && e.code === 'screen_changed') {
+      const nextDraft = typeof e.extra.draft === 'string' ? e.extra.draft : ''
+      const nextDigest = typeof e.extra.digest === 'string' ? e.extra.digest : ''
+      const nextComplete = typeof e.extra.complete === 'boolean' ? e.extra.complete : undefined
+      const nextTruncated = typeof e.extra.truncated === 'boolean' ? e.extra.truncated : undefined
+      if (nextDraft && nextDigest) {
+        const draftComplete = nextComplete === false || nextTruncated === true ? false : nextComplete === true ? true : undefined
+        setBlocker((prev) => {
+          if (!prev || prev.bind !== startBind) return prev
+          if (canUseDraftCard({ code: prev.reason, agent: b.agent, draft: nextDraft, digest: nextDigest, complete: nextComplete, truncated: nextTruncated })) {
+            return { ...prev, draft: nextDraft, digest: nextDigest, draftComplete }
+          }
+          return { ...prev, mode: 'terminal', draft: undefined, digest: undefined, draftComplete: false }
+        })
+      } else {
+        checkBlockerNow.current?.()
+      }
+      setDraftCardError(t('draftCard.changed'))
+      return
+    }
+    if (e instanceof ApiError) {
+      const liveRes = applyLive(e.code, b.agent, e.extra)
+      const msg = refusal(e, false)
+      setDraftCardError(msg)
+      if (liveRes.decision !== 'draft_card' && activeNow.current) toast(msg, true, liveRes.action)
+      return
+    }
+    const msg = errorText(e)
+    setDraftCardError(msg)
+    if (activeNow.current) toast(msg, true)
+  }
   const actOnDraft = (action: 'send' | 'clear') => {
     const b = convo.bind
     const cur = activeBlocker
@@ -7160,36 +10319,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           if (activeNow.current) toast(t('draftCard.alreadyGone'))
           return
         }
-        if (e instanceof ApiError && e.code === 'screen_changed') {
-          const nextDraft = typeof e.extra.draft === 'string' ? e.extra.draft : ''
-          const nextDigest = typeof e.extra.digest === 'string' ? e.extra.digest : ''
-          const nextComplete = typeof e.extra.complete === 'boolean' ? e.extra.complete : undefined
-          const nextTruncated = typeof e.extra.truncated === 'boolean' ? e.extra.truncated : undefined
-          if (nextDraft && nextDigest) {
-            const draftComplete = nextComplete === false || nextTruncated === true ? false : nextComplete === true ? true : undefined
-            setBlocker((prev) => {
-              if (!prev || prev.bind !== startBind) return prev
-              if (canUseDraftCard({ code: prev.reason, agent: b.agent, draft: nextDraft, digest: nextDigest, complete: nextComplete, truncated: nextTruncated })) {
-                return { ...prev, draft: nextDraft, digest: nextDigest, draftComplete }
-              }
-              return { ...prev, mode: 'terminal', draft: undefined, digest: undefined, draftComplete: false }
-            })
-          } else {
-            checkBlockerNow.current?.()
-          }
-          setDraftCardError(t('draftCard.changed'))
-          return
-        }
-        if (e instanceof ApiError) {
-          const liveRes = applyLive(e.code, b.agent, e.extra)
-          const msg = refusal(e, false)
-          setDraftCardError(msg)
-          if (liveRes.decision !== 'draft_card' && activeNow.current) toast(msg, true, liveRes.action)
-          return
-        }
-        const msg = errorText(e)
-        setDraftCardError(msg)
-        if (activeNow.current) toast(msg, true)
+        handleDraftCardError(e, b, startBind)
       })
       .finally(() => {
         if (alive.current && authGen() === startAccount && bindKeyNow.current === startBind) setDraftActionBusy('')
@@ -7236,104 +10366,151 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       })
       .catch((e) => {
         if (!stillHere()) return
-        if (e instanceof ApiError && e.code === 'screen_changed') {
-          const nextDraft = typeof e.extra.draft === 'string' ? e.extra.draft : ''
-          const nextDigest = typeof e.extra.digest === 'string' ? e.extra.digest : ''
-          const nextComplete = typeof e.extra.complete === 'boolean' ? e.extra.complete : undefined
-          const nextTruncated = typeof e.extra.truncated === 'boolean' ? e.extra.truncated : undefined
-          if (nextDraft && nextDigest) {
-            const draftComplete = nextComplete === false || nextTruncated === true ? false : nextComplete === true ? true : undefined
-            setBlocker((prev) => {
-              if (!prev || prev.bind !== startBind) return prev
-              if (canUseDraftCard({ code: prev.reason, agent: b.agent, draft: nextDraft, digest: nextDigest, complete: nextComplete, truncated: nextTruncated })) {
-                return { ...prev, draft: nextDraft, digest: nextDigest, draftComplete }
-              }
-              return { ...prev, mode: 'terminal', draft: undefined, digest: undefined, draftComplete: false }
-            })
-          } else {
-            checkBlockerNow.current?.()
-          }
-          setDraftCardError(t('draftCard.changed'))
-          return
-        }
-        if (e instanceof ApiError) {
-          const liveRes = applyLive(e.code, b.agent, e.extra)
-          const msg = refusal(e, false)
-          setDraftCardError(msg)
-          if (liveRes.decision !== 'draft_card' && activeNow.current) toast(msg, true, liveRes.action)
-          return
-        }
-        const msg = errorText(e)
-        setDraftCardError(msg)
-        if (activeNow.current) toast(msg, true)
+        handleDraftCardError(e, b, startBind)
       })
       .finally(() => {
         if (alive.current && authGen() === startAccount && bindKeyNow.current === startBind) setDraftActionBusy('')
       })
   }
-  const dismissAgySurvey = async () => {
-    const b = convo.bind
+  const settleAgyBlocker = (startBind: string, stillHere: () => boolean, quickCheckMs?: number) => {
+    if (!stillHere()) return
+    dismissedLiveRef.current.delete(startBind)
+    setBlocker((prev) => (prev && prev.bind === startBind ? null : prev))
+    setSendErr((prev) => (prev && prev.bind === startBind ? null : prev))
+    convo.refresh()
+    readSessionsNow()
+    checkBlockerNow.current?.()
+    if (quickCheckMs) setTimeout(() => { if (stillHere()) checkBlockerNow.current?.() }, quickCheckMs)
+    setTimeout(() => {
+      if (!stillHere()) return
+      convo.refresh()
+      readSessionsNow()
+      checkBlockerNow.current?.()
+    }, 450)
+  }
+  const dismissAgySurvey = async (choice: AgySurveyChoice = '0') => {
     const curBlocker = activeBlockerNow.current
-    if (!b || !curBlocker || !curBlocker.surveyDigest) return
-    const startBind = bindKey
-    const startAccount = authGen()
-    const stillHere = () => mountedVisible.current && alive.current && authGen() === startAccount && bindKeyNow.current === startBind
+    if (!convo.bind || !curBlocker?.surveyDigest) return
+    const startBind = bindKey, startAccount = authGen()
     onInteract?.()
     await api<{ ok?: boolean }>(
       'POST',
       `/api/sessions/${sid}/conversation/agy-dismiss-survey`,
-      { ...pressBody(), survey_digest: curBlocker.surveyDigest },
+      { ...pressBody(), survey_digest: curBlocker.surveyDigest, ...(choice && choice !== '0' ? { choice } : {}) },
       { timeoutMs: PRESS_MS },
     )
-    if (!stillHere()) return
-    dismissedLiveRef.current.delete(startBind)
-    setBlocker((prev) => (prev && prev.bind === startBind ? null : prev))
-    setSendErr((prev) => (prev && prev.bind === startBind ? null : prev))
-    convo.refresh()
-    readSessionsNow()
-    checkBlockerNow.current?.()
-    setTimeout(() => {
-      if (stillHere()) {
-        convo.refresh()
-        readSessionsNow()
-        checkBlockerNow.current?.()
-      }
-    }, 400)
+    settleAgyBlocker(startBind, () => mountedVisible.current && alive.current && authGen() === startAccount && bindKeyNow.current === startBind, 150)
   }
   const submitAgyTrust = async (action: 'trust' | 'exit') => {
-    const b = convo.bind
     const curBlocker = activeBlockerNow.current
-    if (!b || !curBlocker || !curBlocker.workspacePath || !curBlocker.trustDigest) return
-    const startBind = bindKey
-    const startAccount = authGen()
-    const stillHere = () => mountedVisible.current && alive.current && authGen() === startAccount && bindKeyNow.current === startBind
+    if (!convo.bind || !curBlocker?.workspacePath || !curBlocker.trustDigest) return
+    const startBind = bindKey, startAccount = authGen()
     onInteract?.()
     await api<{ ok?: boolean; action?: 'trust' | 'exit' }>(
       'POST',
       `/api/sessions/${sid}/conversation/agy-trust`,
-      {
-        ...pressBody(),
-        workspace_path: curBlocker.workspacePath,
-        trust_digest: curBlocker.trustDigest,
-        action,
-      },
+      { ...pressBody(), workspace_path: curBlocker.workspacePath, trust_digest: curBlocker.trustDigest, action },
       { timeoutMs: PRESS_MS },
     )
-    if (!stillHere()) return
-    dismissedLiveRef.current.delete(startBind)
-    setBlocker((prev) => (prev && prev.bind === startBind ? null : prev))
-    setSendErr((prev) => (prev && prev.bind === startBind ? null : prev))
-    convo.refresh()
-    readSessionsNow()
-    checkBlockerNow.current?.()
-    setTimeout(() => {
-      if (stillHere()) {
-        convo.refresh()
-        readSessionsNow()
-        checkBlockerNow.current?.()
-      }
-    }, 450)
+    settleAgyBlocker(startBind, () => mountedVisible.current && alive.current && authGen() === startAccount && bindKeyNow.current === startBind)
   }
+  // Quiet post-turn proactive survey detection for Antigravity CLI:
+  // when a turn finishes in Chat view, probe panel-screen once after 700ms so
+  // the 4-button rating card surfaces without waiting for a failed send.
+  const applyLiveRef = useRef(applyLive)
+  applyLiveRef.current = applyLive
+  const curInlineTermShownRef = useRef(curInlineTermShown)
+  curInlineTermShownRef.current = curInlineTermShown
+  const prevWorkingForSurveyRef = useRef<{ bind: string; working: boolean }>({ bind: bindKey, working })
+  const postTurnSurveyCancelRef = useRef<(() => void) | null>(null)
+  useEffect(() => () => postTurnSurveyCancelRef.current?.(), [])
+  useEffect(() => {
+    const prev = prevWorkingForSurveyRef.current
+    prevWorkingForSurveyRef.current = { bind: bindKey, working }
+    const sameBind = prev.bind === bindKey
+    if (!sameBind || working || !active || curInlineTermShown || panelOpen || waits || activeBlocker) {
+      postTurnSurveyCancelRef.current?.()
+      postTurnSurveyCancelRef.current = null
+    }
+    const b = convo.bind
+    if (
+      !sameBind ||
+      !prev.working ||
+      working ||
+      !active ||
+      document.hidden ||
+      !b ||
+      b.agent !== 'agy' ||
+      isAcpSessionLike(cur.s, b) ||
+      curInlineTermShown ||
+      panelOpen ||
+      waits ||
+      activeBlocker
+    ) {
+      return
+    }
+    postTurnSurveyCancelRef.current?.()
+    const account = authGen()
+    const probeBind = bindKey
+    const body = { pane: b.pane, pid: b.pid, start: b.start, session: b.session }
+    let cancelled = false
+    let ctl: AbortController | null = null
+    const timer = setTimeout(() => {
+      if (
+        cancelled ||
+        !alive.current ||
+        document.hidden ||
+        authGen() !== account ||
+        bindKeyNow.current !== probeBind ||
+        curInlineTermShownRef.current ||
+        liveUiNow.current.panelOpen ||
+        liveUiNow.current.waits ||
+        activeBlockerNow.current
+      ) {
+        return
+      }
+      const nextCtl = new AbortController()
+      ctl = nextCtl
+      void api<{ blocker?: ScreenBlocker }>(
+        'POST',
+        `/api/sessions/${sid}/conversation/panel-screen`,
+        body,
+        { timeoutMs: 8000, signal: nextCtl.signal },
+      ).then(
+        (res) => {
+          if (ctl === nextCtl) ctl = null
+          if (
+            cancelled ||
+            !alive.current ||
+            document.hidden ||
+            authGen() !== account ||
+            bindKeyNow.current !== probeBind ||
+            curInlineTermShownRef.current ||
+            liveUiNow.current.panelOpen ||
+            liveUiNow.current.waits ||
+            activeBlockerNow.current
+          ) {
+            return
+          }
+          const nb = normalizeScreenBlocker(res)
+          if (nb?.code === 'proactive_feedback') {
+            applyLiveRef.current('proactive_feedback', 'agy', nb, { nonBlocking: true })
+          }
+        },
+        () => {
+          if (ctl === nextCtl) ctl = null
+        },
+      )
+    }, 700)
+    const cancel = () => {
+      cancelled = true
+      clearTimeout(timer)
+      ctl?.abort()
+      ctl = null
+    }
+    postTurnSurveyCancelRef.current = cancel
+  }, [working, bindKey, active, curInlineTermShown, panelOpen, waits, activeBlocker, sid, convo.bind, cur.s])
+
   useEffect(() => {
     if (shouldClearLiveTerminal({ waits, panelOpen })) {
       if (liveOf === bindKey) setLiveOf(null)
@@ -7683,7 +10860,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   // Why it cannot send now, if it cannot.
   // (Waiting for an answer, a message's Enter could take an option of its
   // question, or of a permission it asks: the answer first.)
-  const activeBlockerKey = activeBlocker ? composerBlockKey(activeBlocker.reason) : null
+  const activeBlockerKey = activeBlocker && !activeBlocker.nonBlocking ? composerBlockKey(activeBlocker.reason) : null
   const hostReconnecting = latestSession.state === 'reconnecting'
   const unboundKey = composerUnboundCopyKey(convo.status, convo.reason, agent)
   const composerBlock = resolveComposerBlockState({
@@ -7786,10 +10963,18 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       putBackOnFail?: boolean
       expectedIdentity?: BroadcastTargetIdentity
       ignoreClearedDraftBlocker?: boolean
+      silentTransientStartup?: boolean
+      requireInitialSession?: boolean
       _autoContinued?: boolean
     },
   ): Promise<ConversationSendOutcome> => {
+    const rejectSend = (error: string, errorCode?: string): Promise<ConversationSendOutcome> =>
+      Promise.resolve({ ok: false, status: 'rejected', error, ...(errorCode ? { errorCode } : {}) })
+    const skipSend = (error: string, errorCode?: string): Promise<ConversationSendOutcome> =>
+      Promise.resolve({ ok: false, status: 'skipped', error, ...(errorCode ? { errorCode } : {}) })
+    const sentOk = (): Promise<ConversationSendOutcome> => Promise.resolve({ ok: true, status: 'sent' })
     const fromComposer = !!opts?.fromComposer
+    const silentTransient = !!opts?.silentTransientStartup
     const queue = opts?.queue
     const expectedIdentity = opts?.expectedIdentity
     const effBlocked = opts?.ignoreClearedDraftBlocker ? blockedIgnoreDraft : blocked
@@ -7797,28 +10982,28 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     if (fromComposer && composerRef.current?.isDictationBusy()) {
       const msg = t('speech.waitFinish')
       toast(msg, true)
-      return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+      return rejectSend(msg)
     }
     if (pi) {
       const msg = t('convo.piReadOnly')
       if (fromComposer) toast(msg, true)
-      return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+      return rejectSend(msg)
     }
     const rawBind = convo.bind
     if (sending) {
-      return Promise.resolve({ ok: false, status: 'rejected', error: t('broadcast.reason.sending') })
+      return rejectSend(t('broadcast.reason.sending'), 'sending')
     }
     if (fromComposer ? !rawText.trim() && !composerUploadActive : !rawText.trim()) {
-      return Promise.resolve({ ok: false, status: 'rejected', error: t('convo.err.textInvalid') })
+      return rejectSend(t('convo.err.textInvalid'), 'text_invalid')
     }
     if (expectedIdentity) {
       if (!rawBind) {
-        return Promise.resolve({ ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged') })
+        return skipSend(t('broadcast.skippedAgentChanged'), 'agent_changed')
       }
       const checkedBind = pinBroadcastBind(expectedIdentity, rawBind, { terminalId: cur.row?.a.terminal_id })
       if (!checkedBind) {
         convo.refresh()
-        return Promise.resolve({ ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged') })
+        return skipSend(t('broadcast.skippedAgentChanged'), 'agent_changed')
       }
     }
     const b = expectedIdentity && rawBind
@@ -7827,17 +11012,17 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     if (effBlocked || !b) {
       const msg = effBlocked ?? t('agents.cannotSend')
       if (fromComposer) toast(msg, true)
-      return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+      return rejectSend(msg, 'blocked')
     }
     if (fromComposer && composerUploadActive) {
       const msg = t('term.waitUpload')
       toast(msg, true) // (its path is not in the draft yet; nor, while it goes up, in an empty one)
-      return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+      return rejectSend(msg)
     }
     const prepared = prepareConversationSendText({ rawText, hostId: cur.s.host_id, agent: b.agent })
     if (!prepared.ok) {
       if (fromComposer) toast(prepared.message, true)
-      return Promise.resolve({ ok: false, status: 'rejected', error: prepared.message })
+      return rejectSend(prepared.message)
     }
     const { text, shown } = prepared
     const was = rawText // (what is typed meanwhile is a new draft: it stays)
@@ -7858,38 +11043,38 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
             const targetKind: AgyRunsKind = agyRoute.kind === 'effort' ? (canEffort && !canModel ? 'effort' : 'model') : agyRoute.kind
             clearComposerDraft()
             openRuns(targetKind)
-            return Promise.resolve({ ok: true, status: 'sent' })
+            return sentOk()
           }
           case 'pick_model': {
             clearComposerDraft()
             pickModel(agyRoute.model)
-            return Promise.resolve({ ok: true, status: 'sent' })
+            return sentOk()
           }
           case 'pick_effort': {
             clearComposerDraft()
             pickEffort(agyRoute.effort)
-            return Promise.resolve({ ok: true, status: 'sent' })
+            return sentOk()
           }
           case 'invalid_effort': {
             const msg = t('convo.agyInvalidEffort')
             toast(msg, true)
-            return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+            return rejectSend(msg)
           }
           case 'pick_mode': {
             clearComposerDraft()
             pickMode(agyRoute.mode)
-            return Promise.resolve({ ok: true, status: 'sent' })
+            return sentOk()
           }
           case 'invalid_mode': {
             const msg = t('convo.agyInvalidMode')
             toast(msg, true)
-            return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+            return rejectSend(msg)
           }
           case 'host_history': {
             if (canHostHistory) {
               clearComposerDraft()
               setHostHistory(true)
-              return Promise.resolve({ ok: true, status: 'sent' })
+              return sentOk()
             }
             // Fall through to Tier C when host history dialog is unavailable.
             break
@@ -7897,14 +11082,14 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           case 'rewind_hint': {
             const msg = t('convo.agyUndoHint')
             toast(msg)
-            return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+            return rejectSend(msg)
           }
         }
       } else if (agyRoute.tier === 'B') {
         if (isWorkingNow) {
           const msg = t('ops.onlyIdle')
           toast(msg, true)
-          return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+          return rejectSend(msg)
         }
         const key = draftKey
         const wentDraft = clearComposerDraft()
@@ -7939,7 +11124,9 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         )
       }
     }
+    sendErrMetaRef.current = null
     setSendErr(null)
+    setModelSwitchErr((cur) => (cur && cur.bind === sentBind && cur.blockerBacked ? null : cur))
     setSending(true)
     setSentAt(Date.now())
     const last = convo.entries.length ? convo.entries[convo.entries.length - 1] : undefined
@@ -8061,6 +11248,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         check()
       })
 
+    let didInitialRebind = false
+    let reboundSession = ''
     const attemptSend = (b: ConvoBind, sentBind: string, autoContinued: boolean): Promise<ConversationSendOutcome> =>
       postConversationSend({
         sessionId: sid,
@@ -8078,6 +11267,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           }
           // (The same words were in its box already — put back there by a stop: Enter only.)
           if (r?.in_box) toast(t('convo.inBoxSent'))
+          clearSurveyBlockerForBind(sentBind)
           recentInterruptRef.current = null
           setRecentInterrupt(null)
           // (Queued: said so once it is — Tab pressed — not before: review q-2.)
@@ -8092,12 +11282,21 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           })
           convo.refresh() // (it is in its log already: read now, not at the next tick)
           if (isFirstMessage) {
-            clearTimeout(firstMsgRefreshTimerRef.current)
-            firstMsgRefreshTimerRef.current = setTimeout(() => {
-              if (alive.current && authGen() === account && bindKeyNow.current === sentBind) {
+            for (const tm of firstMsgRefreshTimersRef.current) clearTimeout(tm)
+            firstMsgRefreshTimersRef.current = FIRST_MSG_REFRESH_DELAYS_MS.map((delayMs) =>
+              setTimeout(() => {
+                if (!alive.current || authGen() !== account || !ofThisNow.current(sentBind)) return
+                if (liveSendCtxRef.current.entries.length > 0) return
                 convo.refresh()
-              }
-            }, 650)
+              }, delayMs),
+            )
+            for (const tm of firstMsgSessionTimersRef.current) clearTimeout(tm)
+            firstMsgSessionTimersRef.current = FIRST_MSG_SESSION_REFRESH_DELAYS_MS.map((delayMs) =>
+              setTimeout(() => {
+                if (!alive.current || authGen() !== account || !ofThisNow.current(sentBind)) return
+                readSessionsNow()
+              }, delayMs),
+            )
           }
           agySlashProbeRef.current?.cancel()
           agySlashProbeRef.current = null
@@ -8243,19 +11442,37 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
                 after: nextLast ? nextLast.seq : 0,
                 afterTs: nextLast?.ts,
               })
+              didInitialRebind = true
+              reboundSession = rebound.bind.session
               return attemptSend(rebound.bind, nextBindKey, true)
             }
             drop()
-            putBack()
             const msg = t('agents.initialSessionRetry')
-            reportSendError(sentBind, msg)
-            return { ok: false, status: 'rejected', error: msg }
+            if (!silentTransient) {
+              putBack()
+              reportSendError(sentBind, msg)
+            }
+            return {
+              ok: false,
+              status: 'rejected',
+              error: msg,
+              errorCode: 'initial_session_rebind',
+              ...(verifiedSession ? { reboundSession: verifiedSession } : {}),
+            }
           }
-          const liveRes = e instanceof ApiError ? applyLive(e.code, b.agent, e.extra) : undefined
+          const errCode = e instanceof ApiError ? e.code : undefined
+          const suppressTransient = silentTransient && isTransientAutoSendStartupError(errCode)
+          const liveRes = !suppressTransient && e instanceof ApiError ? applyLive(e.code, b.agent, e.extra) : undefined
           const liveHint =
             liveRes?.action ??
             (e instanceof ApiError && needsTerminalActionOnSendError(e.code)
-              ? { label: t('convo.showTerminal'), run: openTerminal }
+              ? {
+                  label: t(isAcpSessionLike(cur.s, convo.bind) ? 'convo.convertToTerminalAndOpen' : 'convo.showTerminal'),
+                  run: () => {
+                    if ((b.agent ?? convo.bind?.agent) === 'agy' && openCurInlineTermView()) return
+                    openTerminal()
+                  },
+                }
               : undefined)
           // Whether it went is not known (the gateway lost the host on the way,
           // or the answer was lost on its way here): it is looked for as one
@@ -8272,15 +11489,16 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
                   : e.code === 'typed_check_failed'
                     ? t(e.extra.stage === 'after_enter' ? 'error.typed_check_failed_after_enter' : 'error.typed_check_failed')
                     : t('convo.err.typedOtherView')
-            reportSendError(sentBind, msg, liveHint)
+            const stage = typeof e.extra?.stage === 'string' ? e.extra.stage : undefined
+            reportSendError(sentBind, msg, liveHint, { code: e.code, stage })
             mark({ state: isStuckSendErrorCode(e.code) ? 'stuck' : 'waiting', was })
-            return { ok: false, status: 'rejected', error: msg, uncertain: true }
+            return { ok: false, status: 'rejected', error: msg, errorCode: errCode, uncertain: true }
           }
           if (isCorraldUnknownResult(e)) {
             // Helper daemon write result unconfirmed (409 corrald_unknown_result):
             // do not auto-resend; show warning right below the message in the thread.
             mark({ state: 'waiting', unknownResult: true })
-            return { ok: false, status: 'rejected', error: t('convo.pending.unknownResult'), uncertain: true }
+            return { ok: false, status: 'rejected', error: t('convo.pending.unknownResult'), errorCode: errCode, uncertain: true }
           }
           if (e instanceof ApiError && (e.code === 'unknown' || e.code === 'network')) {
             // (It is looked for as one sent; the draft comes back until it is seen.)
@@ -8288,12 +11506,20 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
             reportSendError(sentBind, msg, liveHint)
             putBack(true)
             mark({ state: 'waiting', was })
-            return { ok: false, status: 'rejected', error: msg, uncertain: true }
+            return { ok: false, status: 'rejected', error: msg, errorCode: errCode, uncertain: true }
           }
           drop()
+          if (suppressTransient) {
+            return { ok: false, status: 'rejected', error: refusal(e, false), errorCode: errCode }
+          }
           putBack() // (it never went: what was typed comes back, to be sent again)
-          if (liveRes?.decision === 'draft_card' || liveRes?.decision === 'survey_card' || liveRes?.decision === 'trust_card') {
-            return { ok: false, status: 'rejected', error: refusal(e, false) }
+          if (
+            liveRes?.decision === 'draft_card' ||
+            liveRes?.decision === 'survey_card' ||
+            liveRes?.decision === 'trust_card' ||
+            liveRes?.decision === 'open'
+          ) {
+            return { ok: false, status: 'rejected', error: refusal(e, false), errorCode: errCode }
           }
           // (A Codex read with no log, which has begun one since — its first
           // message: not typed to the one it began, which the page has not
@@ -8305,41 +11531,243 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
             convo.refresh(() => setBegunRefresh((cur) => (cur?.id === reqId ? null : cur)))
             const msg = t('agents.codexBegun')
             reportSendError(sentBind, msg)
-            return { ok: false, status: 'rejected', error: msg }
+            return { ok: false, status: 'rejected', error: msg, errorCode: errCode }
           }
           // (Words typed in its terminal input: not sent onto them — what to do, said.)
           if (e instanceof ApiError && e.code === 'draft' && (b.agent === 'codex' || b.agent === 'agy' || b.agent === 'devin')) {
             const msg = t('agents.codexDraft')
             reportSendError(sentBind, msg, liveHint)
-            return { ok: false, status: 'rejected', error: msg }
+            return { ok: false, status: 'rejected', error: msg, errorCode: errCode }
           }
           // (Another agent in the pane now: the page reads it at once — the
           // gateway looks again for it — to be seen before sending there.)
           if (e instanceof ApiError && e.code === 'agent_changed') {
             convo.refresh()
             if (expectedIdentity) {
-              return { ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged') }
+              return { ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged'), errorCode: errCode }
             }
             const msg = t('agents.changedRefresh')
             reportSendError(sentBind, msg)
-            return { ok: false, status: 'rejected', error: msg }
+            return { ok: false, status: 'rejected', error: msg, errorCode: errCode }
+          }
+          if (e instanceof ApiError && e.code === 'agent_waiting') {
+            convo.refresh()
           }
           const msg = refusal(e, false)
-          reportSendError(sentBind, msg, liveHint)
-          return { ok: false, status: 'rejected', error: msg }
+          reportSendError(sentBind, msg, liveHint, { blockerBacked: isBlockerBackedCode(errCode), code: errCode })
+          return { ok: false, status: 'rejected', error: msg, errorCode: errCode }
         })
 
-    return attemptSend(b, sentBind, !!opts?._autoContinued).finally(() => {
+    return attemptSend(b, sentBind, !!opts?._autoContinued || (!!opts?.requireInitialSession && b.session !== NO_SESSION))
+      .then((res) => (!res.ok && didInitialRebind ? { ...res, initialRebound: true, reboundSession } : res))
+      .finally(() => {
       setSending(false)
       // (Back to the box only from it, and only if the focus went nowhere meanwhile.)
       if (focused) composerRef.current?.focusIfUnfocused()
     })
   }
   sendMessageRef.current = sendMessage
+  const [autoSendRetryTick, setAutoSendRetryTick] = useState(0)
+  const autoSendRetryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const autoSendClaimedReqRef = useRef<string | null>(null)
+  const pendingAutoSendActive = isPendingAutoSendActive(pendingAutoSend)
+  const autoSendEntriesContain = (entries: readonly ConvoEntry[], text: string) =>
+    entries.some(
+      (e) =>
+        e.role === 'user' &&
+        !e.gone &&
+        sameMessage(
+          e.parts.map((p) => p.text ?? '').join(''),
+          text,
+        ),
+    )
+  const persistAutoSendRetryDraft = (text: string) => {
+    const k = draftKeyNow.current
+    const curDraft = getDraft(k)
+    if (curDraft === text) return
+    if (!curDraft.trim()) {
+      if (composerRef.current) composerRef.current.setDraft(text)
+      else keepDraft(k, text)
+    }
+  }
+  const restoreCanceledAutoSendDraft = (text: string) => {
+    const k = draftKeyNow.current
+    const curDraft = getDraft(k)
+    if (curDraft === text) return
+    const next = curDraft.trim() ? mergeResendDraft(curDraft, text) : text
+    if (next === curDraft) return
+    if (composerRef.current) composerRef.current.setDraft(next)
+    else keepDraft(k, next)
+  }
+  const clearAutoSendDraftIfMatched = (text: string) => {
+    if (getDraft(draftKeyNow.current) === text) {
+      if (composerRef.current) composerRef.current.setDraft('')
+      else keepDraft(draftKeyNow.current, '')
+    }
+    if (draftKeyNow.current !== baseKey && getDraft(baseKey) === text) {
+      keepDraft(baseKey, '')
+    }
+  }
+  useEffect(() => () => {
+    clearTimeout(autoSendRetryTimerRef.current)
+  }, [])
+  useEffect(() => {
+    if (!active || !pendingAutoSend || pendingAutoSend.inFlight || !onUpdatePendingAutoSend) return
+    const rec = pendingAutoSend
+    const accountAtEffect = authGen()
+    const handleExpire = () => {
+      if (authGen() !== accountAtEffect || !activeNowRef.current) return
+      let expired = false
+      onUpdatePendingAutoSend(cur.key, rec.reqId, (c) => {
+        if (c?.reqId === rec.reqId && !c.inFlight) {
+          expired = true
+          return null
+        }
+        return c ?? null
+      })
+      if (expired && !autoSendEntriesContain(liveSendCtxRef.current.entries, rec.text)) {
+        restoreCanceledAutoSendDraft(rec.text)
+      }
+    }
+    const rem = AUTO_SEND_ACTIVE_WINDOW_MS - (Date.now() - rec.createdAt)
+    if (rem <= 0) {
+      handleExpire()
+      return
+    }
+    const tm = setTimeout(handleExpire, rem)
+    return () => clearTimeout(tm)
+  }, [active, pendingAutoSend, cur.key, onUpdatePendingAutoSend])
+  useEffect(() => {
+    if (!active) {
+      clearTimeout(autoSendRetryTimerRef.current)
+      return
+    }
+    if (!pendingAutoSend || pendingAutoSend.inFlight || !onUpdatePendingAutoSend) return
+    if (autoSendClaimedReqRef.current === `${pendingAutoSend.reqId}:${pendingAutoSend.attempts}`) return
+    const rec = pendingAutoSend
+    const clearRec = (k: string) => onUpdatePendingAutoSend(k, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
+    if (!isPendingAutoSendActive(rec)) {
+      clearRec(cur.key)
+      if (!autoSendEntriesContain(convo.entries, rec.text)) {
+        restoreCanceledAutoSendDraft(rec.text)
+      }
+      return
+    }
+    if (rec.nextAttemptAt && Date.now() < rec.nextAttemptAt) {
+      const waitMs = Math.max(0, rec.nextAttemptAt - Date.now())
+      clearTimeout(autoSendRetryTimerRef.current)
+      autoSendRetryTimerRef.current = setTimeout(() => {
+        if (alive.current) setAutoSendRetryTick((n) => n + 1)
+      }, waitMs)
+      return
+    }
+    const curBind = convo.bind
+    const realSid = curBind?.session && curBind.session !== NO_SESSION ? curBind.session : undefined
+    if (curBind && curBind.pid > 0) {
+      if (rec.pinnedPid !== undefined && !matchesPinnedAutoSendBind(rec, curBind)) {
+        onUpdatePendingAutoSend(cur.key, rec.reqId, (c) => (c?.reqId === rec.reqId ? null : (c ?? null)))
+        restoreCanceledAutoSendDraft(rec.text)
+        return
+      }
+      if ((rec.pinnedPid === undefined || (realSid && !rec.pinnedSession)) && (!bound || blocked || waits || activeBlocker || panelOpen || sending)) {
+        onUpdatePendingAutoSend(cur.key, rec.reqId, (c) =>
+          c?.reqId === rec.reqId && (c.pinnedPid === undefined || (realSid && !c.pinnedSession))
+            ? {
+                ...c,
+                pinnedPid: c.pinnedPid ?? curBind.pid,
+                pinnedStart: c.pinnedStart ?? curBind.start,
+                pinnedAgent: c.pinnedAgent ?? curBind.agent,
+                ...(realSid && !c.pinnedSession ? { pinnedSession: realSid } : {}),
+              }
+            : (c ?? null),
+        )
+        return
+      }
+    }
+    if (!bound || !curBind || blocked || waits || activeBlocker || panelOpen || sending) return
+    if (convo.entries.length > 0) {
+      clearRec(cur.key)
+      if (autoSendEntriesContain(convo.entries, rec.text)) {
+        clearAutoSendDraftIfMatched(rec.text)
+      } else {
+        restoreCanceledAutoSendDraft(rec.text)
+      }
+      return
+    }
+    const claimedRec: PendingAutoSendRecord = {
+      ...rec,
+      attempts: rec.attempts + 1,
+      inFlight: true,
+      pinnedPid: rec.pinnedPid ?? curBind.pid,
+      pinnedStart: rec.pinnedStart ?? curBind.start,
+      pinnedAgent: rec.pinnedAgent ?? curBind.agent,
+      pinnedSession: rec.pinnedSession ?? realSid,
+    }
+    autoSendClaimedReqRef.current = `${rec.reqId}:${rec.attempts}`
+    onUpdatePendingAutoSend(cur.key, rec.reqId, (c) => (c?.reqId === rec.reqId ? claimedRec : (c ?? null)))
+    clearAutoSendDraftIfMatched(rec.text)
+    const accountAtDispatch = authGen()
+    const targetKey = cur.key
+    void sendMessageRef.current(rec.text, {
+      fromComposer: false,
+      putBackOnFail: true,
+      queueIfBusy: false,
+      silentTransientStartup: true,
+      requireInitialSession: !!claimedRec.requireInitialSession && curBind.session !== NO_SESSION,
+    }).then((outcome) => {
+      if (authGen() !== accountAtDispatch || outcome.ok) {
+        clearRec(targetKey)
+        return
+      }
+      if (
+        alive.current &&
+        shouldRetryAutoSend({
+          rec: claimedRec,
+          errorCode: outcome.errorCode,
+          uncertain: outcome.uncertain,
+        })
+      ) {
+        const nextRec: PendingAutoSendRecord = {
+          ...claimedRec,
+          inFlight: false,
+          nextAttemptAt: Date.now() + AUTO_SEND_RETRY_DELAY_MS,
+          ...(outcome.reboundSession && !claimedRec.pinnedSession ? { pinnedSession: outcome.reboundSession } : {}),
+          ...(claimedRec.requireInitialSession || outcome.initialRebound || outcome.errorCode === 'initial_session_rebind'
+            ? { requireInitialSession: true }
+            : {}),
+        }
+        onUpdatePendingAutoSend(targetKey, rec.reqId, (c) => (c?.reqId === rec.reqId ? nextRec : (c ?? null)))
+        persistAutoSendRetryDraft(rec.text)
+        return
+      }
+      clearRec(targetKey)
+      if (!outcome.uncertain) {
+        restoreCanceledAutoSendDraft(rec.text)
+        if (alive.current && isTransientAutoSendStartupError(outcome.errorCode) && outcome.error) {
+          reportSendError(bindKeyNow.current, outcome.error)
+        }
+      }
+    })
+  }, [
+    active,
+    pendingAutoSend,
+    bound,
+    convo.bind,
+    blocked,
+    waits,
+    activeBlocker,
+    panelOpen,
+    sending,
+    convo.entries,
+    autoSendRetryTick,
+    cur.key,
+    baseKey,
+    onUpdatePendingAutoSend,
+  ])
   const sendFromComposer = useCallback((rawText: string, queue?: true) => {
     void sendMessageRef.current(rawText, { queue, fromComposer: true })
   }, [])
-  const liveHandleRef = useRef<LiveAgentHandle>({
+  const liveHandle: LiveAgentHandle = {
     sendDirect: (rawText, opts) => sendMessage(rawText, { queue: opts?.queue, queueIfBusy: opts?.queueIfBusy, expectedIdentity: opts?.expectedIdentity, fromComposer: false }),
     getLiveState: () => ({
       blockerReason: activeBlocker?.reason ?? (agent?.dialog ? 'dialog_open' : null),
@@ -8353,28 +11781,17 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       bind: convo.bind,
       sending,
     }),
-  })
-  liveHandleRef.current = {
-    sendDirect: (rawText, opts) => sendMessage(rawText, { queue: opts?.queue, queueIfBusy: opts?.queueIfBusy, expectedIdentity: opts?.expectedIdentity, fromComposer: false }),
-    getLiveState: () => ({
-      blockerReason: activeBlocker?.reason ?? (agent?.dialog ? 'dialog_open' : null),
-      hasHeldPerm: structuredPerms.length > 0,
-      asking: Boolean(waits || agent?.status === 'blocked'),
-      agentStatus: convo.agentStatus,
-      waitingFor: convo.waitingFor,
-      convoAvailable: convo.status === 'ready' ? true : convo.status === 'none' ? false : undefined,
-      convoReason: convo.reason,
-      hasBind: !!convo.bind,
-      bind: convo.bind,
-      sending,
-    }),
+    refresh: () => convo.refresh(),
   }
+  const liveHandleRef = useRef<LiveAgentHandle>(liveHandle)
+  liveHandleRef.current = liveHandle
   useEffect(() => {
     if (!liveAgentsRef) return
     const key = cur.key
     const proxy: LiveAgentHandle = {
       sendDirect: (rawText, opts) => liveHandleRef.current.sendDirect(rawText, opts),
       getLiveState: () => liveHandleRef.current.getLiveState(),
+      refresh: () => liveHandleRef.current.refresh?.(),
     }
     liveAgentsRef.current.set(key, proxy)
     return () => {
@@ -8385,15 +11802,48 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const modEnter = isMac ? '⌘Return' : 'Ctrl+Enter'
   const sendKey = composerEnter === 'send' ? enterKey : modEnter
   const sendNowKey = sendNowShortcutLabel(isMac, composerEnter)
-  const terminalOf = (e: Entry) => () =>
+  const isCurAcp = isAcpSessionLike(cur.s, convo.bind)
+  const curAgyConvert = resolveAgyConvertFor
+    ? resolveAgyConvertFor(cur, {
+        boundAgent: convo.bind?.agent,
+        boundSession: convo.bind?.session,
+        bindTransport: convo.bind?.transport,
+      })
+    : { visible: false, enabled: false }
+  const terminalOf = (e: Entry) => () => {
+    if (e.s.persistence === 'acp' || (e.key === cur.key && isCurAcp)) {
+      void onConvertAgyMode?.(e, { targetMode: 'terminal', openTerminalAfter: true })
+      return
+    }
+    const targetPane = resolveOpenTerminalPane(e.pane, e.key === cur.key ? convo.bind?.pane : undefined)
+    const returnTo = chatAddress(e, exitedAgentsOn)
+    if (isObservedSession(e.s)) {
+      void api<SessionInfo>('POST', `/api/sessions/${encodeURIComponent(e.s.id)}/attach`, estimateSize())
+        .then((attached) => {
+          readSessionsNow()
+          navigate(
+            buildTerminalUrlFromChat(attached.id, {
+              pane: targetPane,
+              isHerdr: attached.persistence === 'herdr',
+              isTmux: attached.persistence === 'tmux',
+              returnTo,
+            }),
+          )
+        })
+        .catch((err) => {
+          toast(t('observer.attachFailed', { why: errorText(err) }), true)
+        })
+      return
+    }
     navigate(
       buildTerminalUrlFromChat(e.s.id, {
-        pane: resolveOpenTerminalPane(e.pane, e.key === cur.key ? convo.bind?.pane : undefined),
+        pane: targetPane,
         isHerdr: e.s.persistence === 'herdr',
         isTmux: e.s.persistence === 'tmux',
-        returnTo: chatAddress(e, exitedAgentsOn),
+        returnTo,
       }),
     )
+  }
   const openTerminal = terminalOf(cur)
   const curRevivePlan = useMemo(
     () =>
@@ -8430,122 +11880,6 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     if (!onReviveEntry) return
     void onReviveEntry(cur, { boundAgent: convo.bind?.agent, boundSession: convo.bind?.session })
   }, [onReviveEntry, cur, convo.bind?.agent, convo.bind?.session])
-  const composer = pi ? (
-    <div className="composer is-readonly">
-      <div className="composer-readonly" role="note">
-        <span className="composer-readonly-text">{t('convo.piReadOnly')}</span>
-        <button type="button" className="btn btn-ghost composer-readonly-btn" onClick={openTerminal}>
-          {t('convo.openTerminal')}
-        </button>
-      </div>
-    </div>
-  ) : (
-    <ComposerBox
-      controllerRef={composerRef}
-      sid={sid}
-      hostId={cur.s.host_id}
-      curKey={cur.key}
-      curPane={cur.pane}
-      boundPane={convo.bind?.pane}
-      tabId={tabId}
-      baseKey={baseKey}
-      draftKey={draftKey}
-      bindKey={bindKey}
-      userId={me?.id}
-      completionAgent={row?.a.agent ?? convo.bind?.agent ?? (agy ? 'agy' : codex ? 'codex' : 'claude')}
-      completionPane={herdr ? cur.pane : convo.bind?.pane}
-      cwd={row?.a.cwd}
-      active={active}
-      kActive={kActive}
-      herdr={herdr}
-      pi={pi}
-      codex={codex}
-      agy={agy}
-      notClaude={notClaude}
-      working={working}
-      agentStatus={agent?.status}
-      waits={waits}
-      answered={answered}
-      askHides={askHides}
-      panelOpen={panelOpen}
-      composerDisabled={composerDisabled}
-      composerBlock={composerBlock}
-      blocked={blocked}
-      blockedBannerActions={blockedBannerActions}
-      shutting={shutting}
-      standaloneExited={!!cur.s.standalone_exited}
-      onReviveExited={curRevivePlan && onReviveEntry ? handleReviveCur : undefined}
-      revivingExited={curReviving}
-      canPress={canPress}
-      sending={sending}
-      sentAt={sentAt}
-      interruptDisabled={interruptDisabled}
-      stopNote={stopNote}
-      steers={steers}
-      to={to}
-      suggestion={suggestion}
-      hasQueuedMine={!!convo.queued?.some((q) => !q.note)}
-      canHostHistory={canHostHistory}
-      hostHistoryOpen={hostHistory}
-      isTouch={isTouch}
-      composerEnter={composerEnter}
-      enterKey={enterKey}
-      modEnter={modEnter}
-      sendKey={sendKey}
-      sendNowKey={sendNowKey}
-      sessionHistory={sessionHistory}
-      claudeCard={claudeCard}
-      hideClaudeCard={hideClaudeCard}
-      convoBindAgent={convo.bind?.agent}
-      pressBody={pressBody}
-      showDraftCard={showDraftCard}
-      showSurveyCard={showSurveyCard}
-      showTrustCard={showTrustCard}
-      activeBlocker={activeBlocker}
-      draftActionBusy={draftActionBusy}
-      draftCardError={draftCardError}
-      showInlineLive={showInlineLive}
-      showBlockerTerminal={showBlockerTerminal}
-      onInteract={onInteract}
-      onToast={toast}
-      onSend={sendFromComposer}
-      onPress={press}
-      onOpenTerminal={openTerminal}
-      onCloseDialog={closeDialog}
-      onSetBlockerMode={(targetMode) => setBlocker((cur) => (cur && cur.bind === bindKey ? { ...cur, mode: targetMode } : cur))}
-      onOpenLive={() => setLiveOf(bindKey)}
-      onCloseInlineLive={() => setLiveOf(null)}
-      onDismissBlocker={dismissBlocker}
-      onPanelSettled={() => {
-        convo.refresh()
-        readSessionsNow()
-      }}
-      onLiveSettled={() => {
-        convo.refresh()
-        readSessionsNow()
-        checkBlockerNow.current?.()
-      }}
-      onBlockerScreenObs={(b) =>
-        applyBlockerObs({
-          waits: liveUiNow.current.waits,
-          panelOpen: liveUiNow.current.panelOpen,
-          agentStatus: agentStatusNow.current,
-          logAdvanced: !!activeBlockerNow.current && endSeqNow.current > activeBlockerNow.current.openedEndSeq,
-          screenChecked: true,
-          screenBlocker: b ?? { code: '' },
-        })
-      }
-      onActOnDraft={actOnDraft}
-      onClearDraftAndSend={clearDraftAndSend}
-      onDismissAgySurvey={dismissAgySurvey}
-      onSubmitAgyTrust={submitAgyTrust}
-      onHostHistoryOpenChange={setHostHistory}
-      onOpenAttachment={(a) => (a.image ? (setViewSet(null), setViewing(a.path)) : setFilesAt(a.path))}
-      onUploadingChange={onUploadingChange}
-      onHasActiveUploadChange={setHasActiveUpload}
-      onHasHistoryOnlyDraftChange={setHasHistoryOnlyDraft}
-    />
-  )
 
   // Closing one: its herdr pane, asked first (what runs there ends; its
   // conversation stays on the host, to be taken up again in a terminal).
@@ -8697,7 +12031,6 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     if (e.s.persistence !== 'herdr' || !r || r.lost || r.a.exited || e.s.standalone_exited || !r.wsId) return null
     return {
       label: t('rename.item'),
-      hint: t('rename.menuHint'),
       icon: <TextCursorInput size={16} />,
       onSelect: () => setRenaming({ sessionId: e.s.id, ws: { id: r.wsId, label: r.ws }, tab: r.a.tab ? { id: r.a.tab, label: r.a.tab_label ?? '' } : undefined, pane: { id: r.a.pane_id, label: r.a.label ?? '' } }),
     }
@@ -8927,6 +12260,45 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       onSelect: () => void onReviveEntry(e, shown ? { boundAgent: convo.bind?.agent, boundSession: convo.bind?.session } : undefined),
     }
   }
+  const restartItem = (e: Entry, opts?: { separator?: boolean }): MenuItem | null => {
+    if (!onRequestRestartEntry) return null
+    const r = e.row
+    const shown = e.key === cur.key && e.s.id === cur.s.id
+    const kept = r?.a.exited || e.s.standalone_exited ? undefined : keptConvoState(e.s.id, e.pane)
+    const boundAgent = (shown ? convo.bind?.agent : undefined) ?? kept?.bind?.agent
+    const boundSession = (shown ? convo.bind?.session : undefined) ?? kept?.bind?.session
+    const plan = resolveLiveRestartPlan({
+      persistence: e.s.persistence,
+      pane: e.pane ?? r?.a.pane_id,
+      lost: r?.lost,
+      reconnecting: r?.reconnecting || e.s.state === 'reconnecting',
+      exited: r?.a.exited,
+      standaloneExited: !!e.s.standalone_exited,
+      rawAgent: r?.a.agent ?? (shown ? agent?.program : undefined),
+      boundAgent,
+      rowSession: r?.a.session,
+      boundSession,
+      noSessionSentinel: NO_SESSION,
+    })
+    if (!plan.visible) return null
+    const isRestarting = !!restartingKeys?.has(e.key)
+    if (!plan.enabled) {
+      return {
+        label: t('agent.restartItem'),
+        icon: <RotateCw size={16} />,
+        disabled: true,
+        hint: t(plan.disabledReasonKey),
+        separator: opts?.separator,
+      }
+    }
+    return {
+      label: t(isRestarting ? 'agent.restarting' : 'agent.restartItem'),
+      icon: <RotateCw size={16} />,
+      disabled: isRestarting,
+      separator: opts?.separator,
+      onSelect: () => onRequestRestartEntry(e, { boundAgent, boundSession }),
+    }
+  }
   const dismissExitedItem = (e: Entry): MenuItem | null => {
     if (!onDismissExited) return null
     const r = e.row
@@ -8946,29 +12318,98 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         onOpenTab && e.key !== cur.key && previewTabKey !== e.key
           ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => onOpenTab(e) }
           : null,
-        !e.s.standalone_exited ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: terminalOf(e) } : null,
+        onOpenTab
+          ? { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, onSelect: () => openInNewAgentWindow(chatAddress(e, exitedAgentsOn)) }
+          : null,
+        !e.s.standalone_exited
+          ? e.s.persistence === 'acp'
+            ? (() => {
+                const provConv = resolveAgyConvertFor
+                  ? resolveAgyConvertFor(e, e.key === cur.key ? { boundAgent: convo.bind?.agent, boundSession: convo.bind?.session, bindTransport: convo.bind?.transport } : undefined)
+                  : { visible: false, enabled: false }
+                if (!provConv.visible || !provConv.targetMode) return null
+                return {
+                  label: t('convo.acp.convertToTerminal'),
+                  icon: <ArrowLeftRight size={16} />,
+                  disabled: !provConv.enabled || !!convertingKeys?.has(e.key),
+                  title: provConv.reasonKey ? t(provConv.reasonKey as I18nKey) : undefined,
+                  hint: !provConv.enabled && provConv.reasonKey ? t(provConv.reasonKey as I18nKey) : undefined,
+                  onSelect: () => void onConvertAgyMode?.(e, { targetMode: 'terminal' }),
+                }
+              })()
+            : {
+                label: t('convo.showTerminal'),
+                icon: <SquareTerminal size={16} />,
+                onSelect: terminalOf(e),
+              }
+          : null,
         splitRowItem(e),
       ]
     }
-    return [
-      onOpenTab && e.key !== cur.key && previewTabKey !== e.key
-        ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => onOpenTab(e) }
-        : null,
-      reviveItem(e),
-      markUnreadItem(e),
-      !e.s.standalone_exited ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: terminalOf(e) } : null,
-      splitRowItem(e),
-      pinItem(e.key),
-      ...pinReorderItems(e.key),
-      forkItem(e),
-      newSubagentItem(e),
-      renameItem(e),
-      copySessionItem(e),
-      linkItem(e),
-      unlinkItem(e),
-      closable(e) ? { label: t('agents.close'), icon: <Power size={16} />, danger: true, separator: true, onSelect: () => setClosing(e) } : null,
-      dismissExitedItem(e),
-    ]
+    const rowConv = resolveAgyConvertFor
+      ? resolveAgyConvertFor(e, e.key === cur.key ? { boundAgent: convo.bind?.agent, boundSession: convo.bind?.session, bindTransport: convo.bind?.transport } : undefined)
+      : { visible: false, enabled: false }
+    return joinMenuGroups([
+      [
+        onOpenTab && e.key !== cur.key && previewTabKey !== e.key
+          ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => onOpenTab(e) }
+          : null,
+        onOpenTab
+          ? { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, onSelect: () => openInNewAgentWindow(chatAddress(e, exitedAgentsOn)) }
+          : null,
+        reviveItem(e),
+        pinItem(e.key),
+        ...pinReorderItems(e.key),
+        markUnreadItem(e),
+      ],
+      [
+        splitRowItem(e),
+        !e.s.standalone_exited && e.s.persistence !== 'acp'
+          ? {
+              label: t('convo.showTerminal'),
+              icon: <SquareTerminal size={16} />,
+              onSelect: terminalOf(e),
+            }
+          : null,
+        rowConv.visible && rowConv.targetMode
+          ? (() => {
+              const setupAct =
+                !rowConv.enabled && rowConv.targetMode === 'acp'
+                  ? agyCorraldSetupActionForReason(rowConv.rawReason)
+                  : null
+              return {
+                label: t(rowConv.targetMode === 'terminal' ? 'convo.acp.convertToTerminal' : 'convo.acp.convertToAcp'),
+                icon: <ArrowLeftRight size={16} />,
+                disabled: (!rowConv.enabled && !setupAct) || !!convertingKeys?.has(e.key),
+                title: rowConv.reasonKey ? t(rowConv.reasonKey as I18nKey) : undefined,
+                hint: setupAct
+                  ? t(agyCorraldSetupCtaI18nKey(setupAct) as I18nKey)
+                  : !rowConv.enabled && rowConv.reasonKey
+                    ? t(rowConv.reasonKey as I18nKey)
+                    : undefined,
+                onSelect: () => {
+                  if (setupAct && rowConv.rawReason) {
+                    onSetupCorraldForAcp?.(e.s.host_id, e.s.host_name, rowConv.rawReason)
+                    return
+                  }
+                  void onConvertAgyMode?.(e, { targetMode: rowConv.targetMode! })
+                },
+              }
+            })()
+          : null,
+        ((f) => f && { ...f, separator: false })(forkItem(e)),
+        newSubagentItem(e),
+        renameItem(e),
+        copySessionItem(e),
+        linkItem(e),
+        unlinkItem(e),
+      ],
+      [
+        restartItem(e),
+        closable(e) ? { label: t('agents.close'), icon: <Power size={16} />, danger: true, onSelect: () => setClosing(e) } : null,
+        dismissExitedItem(e),
+      ],
+    ])
   }
   const rowMenuBridge = useCallback((e: Entry) => rowMenu.current(e), [])
   useLayoutEffect(() => {
@@ -9032,8 +12473,48 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         ]
       : []),
     reviveItem(cur),
-    !isStandaloneExited
-      ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, group: t('menu.group.agent'), separator: !!isInSplit && (!!onSplitSwap || !!onSplitExpand), onSelect: openTerminal }
+    !isStandaloneExited && !isCurAcp
+      ? {
+          label: t('convo.openStandaloneTerminal'),
+          icon: <SquareTerminal size={16} />,
+          group: t('menu.group.agent'),
+          separator: !!isInSplit && (!!onSplitSwap || !!onSplitExpand),
+          onSelect: openTerminal,
+        }
+      : null,
+    curAgyConvert.visible && curAgyConvert.targetMode
+      ? (() => {
+          const setupAct =
+            !curAgyConvert.enabled && curAgyConvert.targetMode === 'acp'
+              ? agyCorraldSetupActionForReason(curAgyConvert.rawReason)
+              : null
+          return {
+            label: t(curAgyConvert.targetMode === 'terminal' ? 'convo.acp.convertToTerminal' : 'convo.acp.convertToAcp'),
+            icon: <ArrowLeftRight size={16} />,
+            group: isCurAcp ? t('menu.group.agent') : undefined,
+            separator: isCurAcp ? !!isInSplit && (!!onSplitSwap || !!onSplitExpand) : undefined,
+            disabled: (!curAgyConvert.enabled && !setupAct) || !!convertingKeys?.has(cur.key),
+            title: curAgyConvert.reasonKey ? t(curAgyConvert.reasonKey as I18nKey) : undefined,
+            hint: setupAct
+              ? t(agyCorraldSetupCtaI18nKey(setupAct) as I18nKey)
+              : !curAgyConvert.enabled && curAgyConvert.reasonKey
+                ? t(curAgyConvert.reasonKey as I18nKey)
+                : undefined,
+            onSelect: () => {
+              if (setupAct && curAgyConvert.rawReason) {
+                onSetupCorraldForAcp?.(cur.s.host_id, cur.s.host_name, curAgyConvert.rawReason)
+                return
+              }
+              void onConvertAgyMode?.(cur, { targetMode: curAgyConvert.targetMode! })
+            },
+          }
+        })()
+      : null,
+    onOpenTab
+      ? { label: t('tabs.menu.window'), icon: <ExternalLink size={16} />, onSelect: () => openInNewAgentWindow(chatAddress(cur, exitedAgentsOn)) }
+      : null,
+    onMoveToNewWindow
+      ? { label: t('agentTabs.moveToNewWindow'), icon: <ArrowLeftRight size={16} />, onSelect: onMoveToNewWindow }
       : null,
     stopPlacement.inHeaderMenu
       ? {
@@ -9093,9 +12574,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
               ? i < opsOf.length - 1
                 ? undefined
                 : t(opsOf.length > 1 ? 'ops.onlyIdleGroup' : 'ops.onlyIdle')
-              : o === 'rename'
-                ? t('ops.rename.hint')
-                : undefined,
+              : undefined,
             onSelect: () => convo.bind && setOp({ op: o, bind: convo.bind, key: bindKey }),
           }
         : null,
@@ -9131,7 +12610,19 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           onSelect: () => setStoppingFleet(workingChildEntries),
         }
       : null,
-    canClose ? { label: t('agents.close'), icon: <Power size={16} />, danger: true, separator: workingChildEntries.length < 2, onSelect: () => setClosing(cur) } : null,
+    (() => {
+      const rItem = restartItem(cur, { separator: workingChildEntries.length < 2 })
+      return rItem
+    })(),
+    canClose
+      ? {
+          label: t('agents.close'),
+          icon: <Power size={16} />,
+          danger: true,
+          separator: workingChildEntries.length < 2 && !restartItem(cur),
+          onSelect: () => setClosing(cur),
+        }
+      : null,
     dismissExitedItem(cur),
   ]
   // Infrequent conversation / host actions grouped into the "More" submenu so the root ⋮ menu stays compact.
@@ -9170,14 +12661,21 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
                 }
               }
             }
+            const cachedEntries = entry ? keptEntries(entry.s.id, entry.pane)?.entries : undefined
+            const cachedSummary = extractChildReceiptSummary(cachedEntries)
             return {
               key: c.key,
               title: c.title,
               where: c.where,
+              hostName: entry?.s.host_name ?? cur.s.host_name,
+              cwd: entry?.row?.a.cwd,
+              program: entry?.row?.a.agent,
               status: c.liveStatus ?? c.status,
               lost: c.lost,
               waitKind: c.waitKind,
+              waitSummary: c.now,
               lineageSource: c.lineageSource,
+              cachedSummary,
               alertTargets,
               onPick: c.onPick,
             }
@@ -9289,6 +12787,17 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   // Stabilize callbacks passed to <ConversationView> so typing in composer does
   // not allocate new closures that break ForkAtOf/RewindAtOf/ShowTerminal context
   // memoization and pierce ListItem's React.memo boundary.
+  const waitingSubagentKeys = useMemo(() => {
+    const subs = shownConvo.waitingSubagents
+    if (!subs || subs.length === 0) return undefined
+    const keys = new Set<string>()
+    for (const sub of subs) {
+      if (!sub.session_id || !sub.pane) continue
+      const target = resolveAgentDeepLink(entries, all, { s: sub.session_id, pane: sub.pane }, { exitedAgentsOn: true, tmuxKey })
+      if (target?.key) keys.add(target.key)
+    }
+    return keys.size > 0 ? keys : undefined
+  }, [shownConvo.waitingSubagents, entries, all, tmuxKey])
   const openTerminalRef = useRef(openTerminal)
   openTerminalRef.current = openTerminal
   const stableShowTerminal = useCallback(() => openTerminalRef.current(), [])
@@ -9394,6 +12903,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       )
       // (Read now and a little later, as a send is: an answer quick enough
       // may come and go between two of herdr's words, none to wake a read.)
+      sendErrMetaRef.current = null
       setSendErr((cur) => (cur && ofThis(cur.bind) ? null : cur))
       setBlocker((cur) =>
         cur &&
@@ -9434,6 +12944,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     }
     if (authGen() !== account) return 'failed'
     setSent((ps) => ps.filter((q) => q.id !== id))
+    sendErrMetaRef.current = null
     setSendErr((cur) => (cur && ofThis(cur.bind) ? null : cur))
     setBlocker((cur) =>
       cur &&
@@ -9507,7 +13018,278 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const stableCopied = useCallback(() => toastRef.current(t('common.copied')), [])
 
   // (Files dropped on the conversation go up as picked ones do; disabled for read-only agents.)
-  const dropping = (e: React.DragEvent) => !pi && e.dataTransfer.types.includes('Files')
+  const dropping = (e: React.DragEvent) => !pi && !hasCorralFileDrag(e.dataTransfer) && e.dataTransfer.types.includes('Files')
+  const showStarting = shouldShowStartingCanvas({
+    starting: !!starting,
+    hasRow: !!row,
+    hasBind: !!convo.bind,
+    composerBlock,
+    entryCount: convo.entries.length,
+    pendingCount: shownSent.length,
+    pendingAutoSendActive: pendingAutoSendActive && !waits && !activeBlocker && !panelOpen,
+  })
+  const askNode =
+    suppressScreenCard && structuredPerms.length > 0 ? (
+      <StructuredPermissionStack
+        sessionId={sid}
+        pane={cur.pane}
+        agentSession={receiptAgentSession}
+        requests={structuredPerms}
+        receipts={receipts}
+        latestEntryMs={latestEntryMs}
+        agentRunning={agentRunningForOutcome}
+        onReceiptConfirmed={handleReceiptConfirmed}
+        onAct={handleApprovalAct}
+        onDone={handlePermDone}
+      />
+    ) : waits && replyTo ? (
+      <>
+        {permOutcome && isFallbackOutcome(permOutcome) ? (
+          <ApprovalStatusRow text={outcomeTextFor(permOutcome)} warn />
+        ) : activeDevinNotice ? (
+          <ApprovalStatusRow text={formatDevinOutcomeText({ reason: activeDevinNotice.reason, behavior: activeDevinNotice.behavior }, t)} warn />
+        ) : null}
+        {/* (One a pane, and a process in it: nothing of another's carries over. Not tied to a terminal: no size to wait for.) */}
+        <InlineReply
+          key={replyTo.key}
+          target={replyTo}
+          externalReceipt={liveReceipt}
+          agentSession={receiptAgentSession}
+          latestEntryMs={latestEntryMs}
+          agentRunning={agentRunningForOutcome}
+          resizedAt={0}
+          active={kActive}
+          visible={active}
+          held={() => false}
+          call={asked}
+          pending={pendingCall}
+          agentVersion={convo.meta?.version}
+          onTyped={handleApprovalAct}
+          onAct={handleApprovalAct}
+          onRefreshStatus={() => {
+            readSessionsNow()
+            convo.refresh()
+          }}
+          onRefreshConvo={() => convo.refresh()}
+          postAnswerGraceActive={postAnswerGraceActive}
+          onNotWaiting={() => {
+            setSendErr((cur) => (cur && ofThis(cur.bind) ? null : cur))
+            setAnswered(true)
+            const pane = cur.pane
+            if (pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
+            readSessionsNow()
+            convo.refresh()
+          }}
+          onAnswered={(yes) => {
+            invalidateClaudeCardScope(sid, convo.bind ? pressBody() : null, convo.gen)
+            setAnswered(yes)
+            // (Answered: not waiting in the list and the title either, at once — not at its next read. 11-14.)
+            const pane = cur.pane
+            if (yes) {
+              setSendErr((cur) => (cur && ofThis(cur.bind) ? null : cur))
+              onAskResolved?.(cur.key)
+              setAnsweredGrace({
+                bind: bindKey,
+                atMs: Date.now(),
+                endSeq: endSeqNow.current,
+                waitSince: currentWaitSince,
+                waitingCallId: currentWaitingCallId,
+              })
+              if (pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
+              convo.refresh()
+              readSessionsNow()
+              clearTimeout(inlineAnswerRefreshTimerRef.current)
+              const refreshBind = bindKey
+              const refreshAccount = authGen()
+              inlineAnswerRefreshTimerRef.current = setTimeout(() => {
+                if (alive.current && authGen() === refreshAccount && bindKeyNow.current === refreshBind) {
+                  convo.refresh()
+                }
+              }, 750)
+            } else {
+              setAnsweredGrace((prev) => (prev && prev.bind === bindKey ? null : prev))
+            }
+          }}
+          onFocusComposer={() => {
+            if (activeNow.current) requestAnimationFrame(() => composerRef.current?.focus())
+          }}
+          waitSince={cur.row && !cur.row.lost && cur.row.a.since ? cur.row.a.since : undefined}
+        />
+      </>
+    ) : permOutcome && !isFallbackOutcome(permOutcome) ? (
+      <>
+        {recentReceiptsNode ?? (
+          <ApprovalStatusRow text={outcomeTextFor(permOutcome)} />
+        )}
+      </>
+    ) : (permOutcome && permOutcome.agent_kind === 'devin' && isFallbackOutcome(permOutcome)) || activeDevinNotice ? (
+      <>
+        <ApprovalStatusRow
+          text={
+            permOutcome && permOutcome.agent_kind === 'devin' && isFallbackOutcome(permOutcome)
+              ? outcomeTextFor(permOutcome)
+              : formatDevinOutcomeText({ reason: activeDevinNotice!.reason, behavior: activeDevinNotice!.behavior }, t)
+          }
+          warn
+        />
+        {recentReceiptsNode}
+      </>
+    ) : recentReceiptsNode ?? undefined
+  const hideDuplicateExitedComposer =
+    !showStarting &&
+    shownConvo.status === 'none' &&
+    !!agent?.exited &&
+    composerBlock.reasonCode === 'exited' &&
+    shownSent.length === 0 &&
+    !hasVisibleDraft &&
+    !hasActiveUpload &&
+    !askNode
+  const paneGitBranch =
+    convo.meta?.branch ||
+    row?.a.worktree?.branch ||
+    (row?.a.cwd ? getCachedWorktreeForDir(cur.s.host_id, row.a.cwd, cur.s.id)?.branch : undefined) ||
+    undefined
+  const desktopStatusBar = statusBarHostId !== undefined
+  const envHostName = desktopStatusBar
+    ? isInSplit && splitCrossHost
+      ? cur.s.host_name
+      : undefined
+    : cur.s.host_name
+  const envCwd = desktopStatusBar
+    ? isInSplit && (!kActive || splitCrossCwd)
+      ? row?.a.cwd
+      : undefined
+    : row?.a.cwd
+  const envGitBranch = desktopStatusBar
+    ? isInSplit && (!kActive || splitCrossCwd)
+      ? paneGitBranch
+      : undefined
+    : paneGitBranch
+  const composer = pi ? (
+    <div className="composer is-readonly">
+      <div className="composer-readonly" role="note">
+        <span className="composer-readonly-text">{t('convo.piReadOnly')}</span>
+        <button type="button" className="btn btn-ghost composer-readonly-btn" onClick={openTerminal}>
+          {t('convo.openTerminal')}
+        </button>
+      </div>
+    </div>
+  ) : (
+    <ComposerBox
+      controllerRef={composerRef}
+      sid={sid}
+      hostId={cur.s.host_id}
+      hostName={envHostName}
+      envCwd={envCwd}
+      gitBranch={envGitBranch}
+      curKey={cur.key}
+      curPane={cur.pane}
+      boundPane={convo.bind?.pane}
+      tabId={tabId}
+      baseKey={baseKey}
+      draftKey={draftKey}
+      suppressBackupDraft={pendingAutoSendActive ? pendingAutoSend?.text : undefined}
+      bindKey={bindKey}
+      userId={me?.id}
+      completionAgent={row?.a.agent ?? convo.bind?.agent ?? (agy ? 'agy' : codex ? 'codex' : 'claude')}
+      completionPane={herdr ? cur.pane : convo.bind?.pane}
+      cwd={row?.a.cwd}
+      active={active}
+      kActive={kActive}
+      herdr={herdr}
+      isAcp={isCurAcp}
+      pi={pi}
+      codex={codex}
+      agy={agy}
+      notClaude={notClaude}
+      working={working}
+      agentStatus={agent?.status}
+      waits={waits}
+      answered={answered}
+      askHides={askHides}
+      exitedEmptyHides={hideDuplicateExitedComposer}
+      panelOpen={panelOpen}
+      composerDisabled={composerDisabled}
+      composerBlock={composerBlock}
+      blocked={blocked}
+      blockedBannerActions={blockedBannerActions}
+      shutting={shutting}
+      standaloneExited={!!cur.s.standalone_exited}
+      onReviveExited={curRevivePlan && onReviveEntry ? handleReviveCur : undefined}
+      revivingExited={curReviving}
+      canPress={canPress}
+      sending={sending}
+      sentAt={sentAt}
+      interruptDisabled={interruptDisabled}
+      stopNote={stopNote}
+      steers={steers}
+      to={to}
+      suggestion={suggestion}
+      hasQueuedMine={!!convo.queued?.some((q) => !q.note)}
+      canHostHistory={canHostHistory}
+      hostHistoryOpen={hostHistory}
+      isTouch={isTouch}
+      composerEnter={composerEnter}
+      enterKey={enterKey}
+      modEnter={modEnter}
+      sendKey={sendKey}
+      sendNowKey={sendNowKey}
+      sessionHistory={sessionHistory}
+      claudeCard={claudeCard}
+      hideClaudeCard={hideClaudeCard}
+      convoBindAgent={convo.bind?.agent}
+      pressBody={pressBody}
+      showDraftCard={showDraftCard}
+      showSurveyCard={showSurveyCard}
+      showTrustCard={showTrustCard}
+      activeBlocker={activeBlocker}
+      draftActionBusy={draftActionBusy}
+      draftCardError={draftCardError}
+      showInlineLive={showInlineLive}
+      showBlockerTerminal={showBlockerTerminal}
+      onInteract={onInteract}
+      onToast={toast}
+      onSend={sendFromComposer}
+      onPress={press}
+      onOpenTerminal={openTerminal}
+      onOpenInlineTermView={openCurInlineTermView}
+      onCloseDialog={closeDialog}
+      onSetBlockerMode={(targetMode) => setBlocker((cur) => (cur && cur.bind === bindKey ? { ...cur, mode: targetMode } : cur))}
+      onOpenLive={() => setLiveOf(bindKey)}
+      onCloseInlineLive={() => setLiveOf(null)}
+      onDismissBlocker={dismissBlocker}
+      onPanelSettled={() => {
+        convo.refresh()
+        readSessionsNow()
+      }}
+      onLiveSettled={() => {
+        convo.refresh()
+        readSessionsNow()
+        checkBlockerNow.current?.()
+      }}
+      onBlockerScreenObs={(b) =>
+        applyBlockerObs({
+          waits: liveUiNow.current.waits,
+          panelOpen: liveUiNow.current.panelOpen,
+          agentStatus: agentStatusNow.current,
+          logAdvanced: !!activeBlockerNow.current && endSeqNow.current > activeBlockerNow.current.openedEndSeq,
+          screenChecked: true,
+          screenBlocker: b ?? { code: '' },
+        })
+      }
+      onActOnDraft={actOnDraft}
+      onClearDraftAndSend={clearDraftAndSend}
+      onDismissAgySurvey={dismissAgySurvey}
+      onSubmitAgyTrust={submitAgyTrust}
+      onHostHistoryOpenChange={setHostHistory}
+      onOpenAttachment={(a) => (a.image ? (setViewSet(null), setViewing(a.path)) : setFilesAt(a.path))}
+      onInsertFilePath={(p) => insertPathNow.current(p)}
+      onDictationActiveChange={setDictationActive}
+      onUploadingChange={onUploadingChange}
+      onHasActiveUploadChange={setHasActiveUpload}
+      onHasHistoryOnlyDraftChange={setHasHistoryOnlyDraft}
+    />
+  )
   return (
     <div
       className="agents-chat-drop"
@@ -9529,6 +13311,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     >
     {dragOver && <div className="term-drop">{t('term.dropHint')}</div>}
     <ConversationView
+      statusSlotActive={statusBarHostId !== undefined}
+      fallbackBranch={paneGitBranch}
       onHostHistory={canHostHistory ? () => setHostHistory(true) : undefined}
       openRunsRequest={openRunsReq}
       convo={shownConvo}
@@ -9565,111 +13349,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       retrying={retrying}
       reviewing={reviewing}
       pending={panelOpen ? shownSent.map((p) => (p.state === 'waiting' && isCommand(p.text) ? { ...p, opened: true } : p)) : shownSent}
-      ask={
-        suppressScreenCard && structuredPerms.length > 0 ? (
-          <StructuredPermissionStack
-            sessionId={sid}
-            pane={cur.pane}
-            agentSession={receiptAgentSession}
-            requests={structuredPerms}
-            receipts={receipts}
-            latestEntryMs={latestEntryMs}
-            agentRunning={agentRunningForOutcome}
-            onReceiptConfirmed={handleReceiptConfirmed}
-            onAct={handleApprovalAct}
-            onDone={handlePermDone}
-          />
-        ) : waits && replyTo ? (
-          <>
-            {permOutcome && isFallbackOutcome(permOutcome) ? (
-              <ApprovalStatusRow text={outcomeTextFor(permOutcome)} warn />
-            ) : activeDevinNotice ? (
-              <ApprovalStatusRow text={formatDevinOutcomeText({ reason: activeDevinNotice.reason, behavior: activeDevinNotice.behavior }, t)} warn />
-            ) : null}
-            {/* (One a pane, and a process in it: nothing of another's carries over. Not tied to a terminal: no size to wait for.) */}
-            <InlineReply
-              key={replyTo.key}
-              target={replyTo}
-              externalReceipt={liveReceipt}
-              agentSession={receiptAgentSession}
-              latestEntryMs={latestEntryMs}
-              agentRunning={agentRunningForOutcome}
-              resizedAt={0}
-              active={kActive}
-              visible={active}
-              held={() => false}
-              call={asked}
-              pending={pendingCall}
-              agentVersion={convo.meta?.version}
-              onTyped={handleApprovalAct}
-              onAct={handleApprovalAct}
-              onRefreshStatus={() => {
-                readSessionsNow()
-                convo.refresh()
-              }}
-              onRefreshConvo={() => convo.refresh()}
-              postAnswerGraceActive={postAnswerGraceActive}
-              onNotWaiting={() => {
-                setAnswered(true)
-                const pane = cur.pane
-                if (pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
-                readSessionsNow()
-                convo.refresh()
-              }}
-              onAnswered={(yes) => {
-                invalidateClaudeCardScope(sid, convo.bind ? pressBody() : null, convo.gen)
-                setAnswered(yes)
-                // (Answered: not waiting in the list and the title either, at once — not at its next read. 11-14.)
-                const pane = cur.pane
-                if (yes) {
-                  setAnsweredGrace({
-                    bind: bindKey,
-                    atMs: Date.now(),
-                    endSeq: endSeqNow.current,
-                    waitSince: currentWaitSince,
-                    waitingCallId: currentWaitingCallId,
-                  })
-                  if (pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
-                  convo.refresh()
-                  readSessionsNow()
-                  clearTimeout(inlineAnswerRefreshTimerRef.current)
-                  const refreshBind = bindKey
-                  const refreshAccount = authGen()
-                  inlineAnswerRefreshTimerRef.current = setTimeout(() => {
-                    if (alive.current && authGen() === refreshAccount && bindKeyNow.current === refreshBind) {
-                      convo.refresh()
-                    }
-                  }, 750)
-                } else {
-                  setAnsweredGrace((prev) => (prev && prev.bind === bindKey ? null : prev))
-                }
-              }}
-              onFocusComposer={() => {
-                if (activeNow.current) requestAnimationFrame(() => composerRef.current?.focus())
-              }}
-              waitSince={cur.row && !cur.row.lost && cur.row.a.since ? cur.row.a.since : undefined}
-            />
-          </>
-        ) : permOutcome && !isFallbackOutcome(permOutcome) ? (
-          <>
-            {recentReceiptsNode ?? (
-              <ApprovalStatusRow text={outcomeTextFor(permOutcome)} />
-            )}
-          </>
-        ) : (permOutcome && permOutcome.agent_kind === 'devin' && isFallbackOutcome(permOutcome)) || activeDevinNotice ? (
-          <>
-            <ApprovalStatusRow
-              text={
-                permOutcome && permOutcome.agent_kind === 'devin' && isFallbackOutcome(permOutcome)
-                  ? outcomeTextFor(permOutcome)
-                  : formatDevinOutcomeText({ reason: activeDevinNotice!.reason, behavior: activeDevinNotice!.behavior }, t)
-              }
-              warn
-            />
-            {recentReceiptsNode}
-          </>
-        ) : recentReceiptsNode ?? undefined
-      }
+      ask={askNode}
       renderSubAsk={stableRenderSubAsk}
       // (The top bar's stop is only shown when the composer itself is hidden
       // behind an approval card; otherwise Stop stays anchored in the composer.)
@@ -9682,12 +13362,16 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       stop={stopNote}
       side={isSecondary ? undefined : { rows }}
       externalSide={externalSide}
+      externalSideDrawerOpen={externalSideDrawerOpen}
+      onOpenExternalSide={onOpenExternalSide}
       selfRow={curLineageRow}
       selfKey={cur.key}
       tabTitle={tabTitle}
       tabProgram={tabProgram}
       peerTitles={peerTitles}
       onOpenPeer={openPeer}
+      onOpenSubagentPane={openSubagentPane}
+      waitingSubagentKeys={waitingSubagentKeys}
       active={active}
       keysActive={kActive}
       lineageBar={lineageBar}
@@ -9705,7 +13389,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       onReturnFromTerminal={stableReturnFromTerminal}
       dockSink={dockSink}
       dockTerminal={{
-        can: liveFor(convo.bind?.agent) && !!convo.bind,
+        can: !isCurAcp && liveFor(convo.bind?.agent) && !!convo.bind,
         press: pressBody,
         onFull: stableShowTerminal,
         onSettled: () => {
@@ -9719,15 +13403,73 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       inlinePanel={panelOpen || showInlineLive}
       // (herdr's only: its pane's terminal is had live, tmux's not — review of c2ae00c.)
       viewOf={cur.s.persistence === 'herdr' ? cur.key : undefined}
-      onLook={liveFor(convo.bind?.agent) && convo.bind ? () => setLiveOf(bindKey) : undefined}
+      onLook={
+        !isCurAcp && liveFor(convo.bind?.agent) && convo.bind
+          ? () => {
+              if (convo.bind?.agent === 'agy' && openCurInlineTermView()) return
+              setLiveOf(bindKey)
+            }
+          : undefined
+      }
+      acpMode={
+        curAgyConvert.visible
+          ? (() => {
+              const setupAct =
+                !curAgyConvert.enabled && curAgyConvert.targetMode === 'acp'
+                  ? agyCorraldSetupActionForReason(curAgyConvert.rawReason)
+                  : null
+              return {
+                isAcp: isCurAcp,
+                hostName: cur.s.host_name,
+                sandbox: convo.acpSandbox ?? convo.bind?.sandbox,
+                converting: !!convertingKeys?.has(cur.key),
+                canConvert: curAgyConvert.enabled,
+                convertTarget: curAgyConvert.targetMode,
+                convertDisabledReason: curAgyConvert.reasonKey ? t(curAgyConvert.reasonKey as I18nKey) : undefined,
+                corraldSetupCta: setupAct ? t(agyCorraldSetupCtaI18nKey(setupAct) as I18nKey) : undefined,
+                onSetupCorrald:
+                  setupAct && curAgyConvert.rawReason
+                    ? () => onSetupCorraldForAcp?.(cur.s.host_id, cur.s.host_name, curAgyConvert.rawReason!)
+                    : undefined,
+                onConvert: (openTerminalAfter?: boolean) => {
+                  if (!curAgyConvert.targetMode) return
+                  void onConvertAgyMode?.(cur, { targetMode: curAgyConvert.targetMode, openTerminalAfter })
+                },
+                onRetryAuth: async () => {
+                  try {
+                    const res = await api<{ ok: boolean; auth_required: boolean }>(
+                      'POST',
+                      `/api/sessions/${encodeURIComponent(sid)}/conversation/acp-retry-auth`,
+                      { pane: cur.pane || 'acp' },
+                    )
+                    convo.refresh()
+                    readSessionsNow()
+                    if (!res.auth_required) {
+                      toast(t('convo.acp.authRetryOk'))
+                    } else {
+                      toast(t('convo.acp.authRetryStillNeeded'), true)
+                    }
+                  } catch (err) {
+                    toast(errorText(err), true)
+                  }
+                },
+              }
+            })()
+          : undefined
+      }
       onCopied={stableCopied}
       composer={composer}
+      dictationActive={dictationActive}
+      workerAutoCloseBanner={workerAutoCloseBanner}
       readOnly={pi}
       onRevive={curRevivePlan && onReviveEntry ? handleReviveCur : undefined}
       reviving={curReviving}
       sendError={sendErr?.bind === bindKey ? sendErr.text : undefined}
       sendErrorAction={sendErr?.bind === bindKey ? sendErr.action : undefined}
-      onClearSendError={() => setSendErr(null)}
+      onClearSendError={() => {
+        sendErrMetaRef.current = null
+        setSendErr(null)
+      }}
       onSendNow={!pi && canPress && (!notClaude || agy) ? () => press('now') : undefined}
       sendNow={said?.what === 'now' && said.bind === bindKey ? said.text : undefined}
       sendNowKey={!isTouch ? (!notClaude ? sendNowKey : agy && working ? 'Alt+M' : undefined) : undefined}
@@ -9760,14 +13502,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
             ? { list: null, fresh: false, busy: false, can: false, lockedNote: t('convo.opencodeModelAfterFirst'), onOpen: () => {}, onPick: () => {}, of: bindKey }
             : undefined
       }
-      starting={shouldShowStartingCanvas({
-        starting: !!starting,
-        hasRow: !!row,
-        hasBind: !!convo.bind,
-        composerBlock,
-        entryCount: convo.entries.length,
-        pendingCount: shownSent.length,
-      })}
+      starting={showStarting}
       effort={{ now: effortNow?.bind === bindKey ? effortNow.effort : undefined, busy: effortBusy, can: canEffort, onPick: pickEffort }}
       lead={lead}
       more={more}
@@ -9797,173 +13532,326 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           }
           return outcome
         },
+        onInsertDraft: pi
+          ? undefined
+          : (text) => {
+              onInteract?.()
+              const d = composerRef.current ? composerRef.current.getLatestDraft() : getDraft(draftKeyNow.current)
+              const next = d.trim() ? d.replace(/\s*$/, '\n\n') + text : text
+              if (composerRef.current) composerRef.current.setDraftAndFocusEnd(next)
+              else keepDraft(draftKeyNow.current, next)
+              toast(t('gch.review.insertedDraftToast'))
+            },
+        sameDirPeers: (() => {
+          if (!onSendPeer) return undefined
+          const curDirRaw = cur.row?.a.cwd || agent?.cwd || ''
+          const curNormDir = normalizeDirPath(curDirRaw)
+          if (!curNormDir) return undefined
+          const peers = entries
+            .filter((e) => {
+              if (e.key === cur.key) return false
+              if (e.s.host_id !== cur.s.host_id) return false
+              if (e.row?.lost || e.row?.a.exited || e.s.standalone_exited) return false
+              if (isPi(e.row?.a.agent)) return false
+              return normalizeDirPath(e.row?.a.cwd ?? '') === curNormDir
+            })
+            .map((e) => {
+              const peerRow = sharedRows?.find((r) => r.key === e.key)
+              const peerTitle = peerRow?.title || e.row?.a.title || e.s.host_name
+              const initialIdentity = broadcastIdentityFromBind(
+                liveAgentsRef?.current.get(e.key)?.getLiveState()?.bind ?? keptConvoState(e.s.id, e.pane)?.bind,
+                {
+                  pane: e.pane ?? e.row?.a.pane_id,
+                  terminalId: e.row?.a.terminal_id,
+                  session: e.row?.a.session,
+                  agent: peerRow?.program ?? e.row?.a.agent,
+                },
+              )
+              return {
+                key: e.key,
+                title: peerTitle,
+                program: e.row?.a.agent,
+                onDeliver: async (text: string) => {
+                  const outcome = await onSendPeer(e.key, text, initialIdentity)
+                  if (outcome.ok) {
+                    toast(t(outcome.status === 'queued' ? 'gch.review.peerQueuedToast' : 'gch.review.peerSentToast', { title: peerTitle }))
+                  }
+                  return outcome
+                },
+              }
+            })
+          return peers.length > 0 ? peers : undefined
+        })(),
+        onNewReviewAgent: (() => {
+          const curDirRaw = cur.row?.a.cwd || agent?.cwd || ''
+          if (!curDirRaw) return undefined
+          return (text: string) => {
+            askNewAgent({
+              hostId: cur.s.host_id,
+              hostName: cur.s.host_name,
+              dir: curDirRaw,
+              initialDraft: text,
+              skipCurrentDir: true,
+            })
+          }
+        })(),
         disabledReason: pi ? t('convo.piReadOnly') : blocked,
         sending,
       }}
     />
     {viewing && active && (
-      <PictureDialog
-        sid={sid}
-        path={viewing}
-        group={viewSet && viewSet.includes(viewing) ? viewSet : undefined}
-        onGo={setViewing}
-        onClose={() => setViewing(null)}
-        onReveal={() => {
+      <LazyDialogSlot
+        reset={PictureDialog.reset}
+        onError={(err) => {
+          toast(errorText(err), true)
           setViewing(null)
-          setFilesAt(viewing)
         }}
-      />
+      >
+        <PictureDialog
+          sid={sid}
+          path={viewing}
+          group={viewSet && viewSet.includes(viewing) ? viewSet : undefined}
+          onGo={setViewing}
+          onClose={() => setViewing(null)}
+          onReveal={() => {
+            setViewing(null)
+            setFilesAt(viewing)
+          }}
+        />
+      </LazyDialogSlot>
     )}
     {reading && active && (
-      <TextPreview
-        sid={sid}
-        path={reading}
-        tail={readingEnd}
-        lines={readingAt}
-        onClose={() => setReading(null)}
-        onReveal={() => {
+      <LazyDialogSlot
+        reset={TextPreview.reset}
+        onError={(err) => {
+          toast(errorText(err), true)
           setReading(null)
-          setFilesAt(reading)
         }}
-      />
+      >
+        <TextPreview
+          sid={sid}
+          path={reading}
+          tail={readingEnd}
+          lines={readingAt}
+          onClose={() => setReading(null)}
+          onReveal={() => {
+            setReading(null)
+            setFilesAt(reading)
+          }}
+          onQuoteSelection={quoteSelection}
+        />
+      </LazyDialogSlot>
     )}
     {filesAt && active && (
-      <FilesDialog
-        sessionId={sid}
-        start={filesIn ? filesAt : null}
-        reveal={filesIn ? undefined : filesAt}
-        insertTarget="composer"
-        onPath={() => {}}
-        onInsert={(p) => {
+      <LazyDialogSlot
+        reset={FilesDialog.reset}
+        onError={(err) => {
+          toast(errorText(err), true)
           setFilesAt(null)
-          insertPath(p)
         }}
-        onClose={() => setFilesAt(null)}
-      />
+      >
+        <FilesDialog
+          sessionId={sid}
+          start={filesIn ? filesAt : null}
+          reveal={filesIn ? undefined : filesAt}
+          insertTarget="composer"
+          onPath={() => {}}
+          onInsert={(p) => {
+            setFilesAt(null)
+            insertPath(p)
+          }}
+          onQuoteSelection={quoteSelection}
+          onClose={() => setFilesAt(null)}
+        />
+      </LazyDialogSlot>
     )}
     {forking && (
-      <ForkDialog
-        sessionId={forking.s.id}
-        hostId={forking.s.host_id}
-        kind={forking.kind}
-        source={forking.source}
-        at={forking.at}
-        rewind={forking.rewind}
-        rewindNow={forking.rewind ? () => (convo.bind?.session === forking.source ? codexRewindOf(forking.rewind!.at) : undefined) : undefined}
-        dir={forking.dir}
-        name={forking.name}
-        check={forking.at ? undefined : stillAtRest(forking.key)}
-        onDone={(pane, first, opened, rewound, named, rw, rewoundCleared) => {
-          const f = forking
+      <LazyDialogSlot
+        reset={ForkDialog.reset}
+        onError={(err) => {
+          toast(errorText(err), true)
           setForking(null)
-          onStarted(opened ?? f.s, pane, first, undefined, {
-            kind: f.kind,
-            dir: f.dir,
-            originFocusedKey: f.key,
-            originOnPhoneList: false,
-          })
-          // (As counted when it was sent, not when the dialog opened — review fork5-3.)
-          const sent = rw ?? f.rewind
-          for (const notice of resolveCodexForkToasts({
-            kind: f.kind,
-            rewindRequested: !!sent,
-            rewindAlike: sent?.alike,
-            rewindClear: sent?.clear,
-            rewound,
-            rewoundCleared,
-            named,
-          })) {
-            toast(t(notice.key), notice.error)
-          }
         }}
-        onViewList={() => {
-          setForking(null)
-          onViewList?.()
-        }}
-        onClose={() => setForking(null)}
-      />
+      >
+        <ForkDialog
+          sessionId={forking.s.id}
+          hostId={forking.s.host_id}
+          kind={forking.kind}
+          source={forking.source}
+          at={forking.at}
+          rewind={forking.rewind}
+          rewindNow={forking.rewind ? () => (convo.bind?.session === forking.source ? codexRewindOf(forking.rewind!.at) : undefined) : undefined}
+          dir={forking.dir}
+          name={forking.name}
+          check={forking.at ? undefined : stillAtRest(forking.key)}
+          onDone={(pane, first, opened, rewound, named, rw, rewoundCleared) => {
+            const f = forking
+            setForking(null)
+            onStarted(opened ?? f.s, pane, first, undefined, {
+              kind: f.kind,
+              dir: f.dir,
+              originFocusedKey: f.key,
+              originOnPhoneList: false,
+            })
+            // (As counted when it was sent, not when the dialog opened — review fork5-3.)
+            const sent = rw ?? f.rewind
+            for (const notice of resolveCodexForkToasts({
+              kind: f.kind,
+              rewindRequested: !!sent,
+              rewindAlike: sent?.alike,
+              rewindClear: sent?.clear,
+              rewound,
+              rewoundCleared,
+              named,
+            })) {
+              toast(t(notice.key), notice.error)
+            }
+          }}
+          onViewList={() => {
+            setForking(null)
+            onViewList?.()
+          }}
+          onClose={() => setForking(null)}
+        />
+      </LazyDialogSlot>
     )}
     {rewinding && (
-      <RewindDialog
-        target={rewinding}
-        hasDraft={shouldWarnRewindDraft(rewinding.draftKey === draftKey ? (composerRef.current ? composerRef.current.getLatestDraft() : getDraft(rewinding.draftKey)) : getDraft(rewinding.draftKey), rewinding.text)}
-        onRefresh={() => convo.refresh()}
-        onDone={(text, warning, restoredFiles, images, missingImages, origin) => {
-          const accountAtRewind = rewinding.account
-          if (authGen() !== accountAtRewind) return
-          onInteract?.()
-          const key = origin.draftKey
-          const imgBatch = (images ?? [])
-            .map((p) => {
-              const quoted = shellPath(p)
-              return quoted ? { path: p, quoted } : null
-            })
-            .filter((x): x is { path: string; quoted: string } => x !== null)
-          const labels = attachHostImages(imgBatch, origin.hostId)
-          const restoredDraft = composeRewindDraft(text, labels)
-          const liveDraft = getDraft(key)
-          const prevDraft = stashRewindDraft(liveDraft, restoredDraft)
+      <LazyDialogSlot
+        reset={RewindDialog.reset}
+        onError={(err) => {
+          toast(errorText(err), true)
           setRewinding(null)
-          keepDraft(key, restoredDraft)
-          if (draftKeyNow.current === key) {
-            composerRef.current?.clearHistoryOverlay()
-            composerRef.current?.focusAtEnd()
-          }
-          convo.refresh()
-          const restore =
-            prevDraft !== null
-              ? {
-                  label: t('rewind.restoreDraft'),
-                  run: () => {
-                    if (authGen() !== accountAtRewind) return
-                    keepDraft(key, prevDraft)
-                    if (draftKeyNow.current === key) {
-                      composerRef.current?.clearHistoryOverlay()
-                      composerRef.current?.focusAtEnd()
-                    }
-                  },
-                }
-              : undefined
-          const missing = missingImages ?? 0
-          if (warning === 'input_not_cleared') {
-            toast(t('rewind.err.input_not_cleared'), true)
-            if (missing > 0) toast(t(missing === 1 ? 'rewind.missingImages1' : 'rewind.missingImages', { n: missing }), true)
-            if (restore) toast(t('rewind.draftReplaced'), false, restore)
-          } else if (missing > 0) {
-            if (restoredFiles && restoredFiles > 0) {
-              toast(t(restoredFiles === 1 ? 'rewind.doneCode1' : 'rewind.doneCode', { n: restoredFiles }), false, restore)
-              toast(t(missing === 1 ? 'rewind.missingImages1' : 'rewind.missingImages', { n: missing }), true)
-            } else {
-              toast(t(missing === 1 ? 'rewind.missingImages1' : 'rewind.missingImages', { n: missing }), true, restore)
-            }
-          } else if (restoredFiles && restoredFiles > 0) {
-            toast(t(restoredFiles === 1 ? 'rewind.doneCode1' : 'rewind.doneCode', { n: restoredFiles }), false, restore)
-          } else if (restore) {
-            toast(t('rewind.draftReplaced'), false, restore)
-          }
         }}
-        onClose={() => setRewinding(null)}
-      />
+      >
+        <RewindDialog
+          target={rewinding}
+          hasDraft={shouldWarnRewindDraft(rewinding.draftKey === draftKey ? (composerRef.current ? composerRef.current.getLatestDraft() : getDraft(rewinding.draftKey)) : getDraft(rewinding.draftKey), rewinding.text)}
+          onRefresh={() => convo.refresh()}
+          onDone={(text, warning, restoredFiles, images, missingImages, origin) => {
+            const accountAtRewind = rewinding.account
+            if (authGen() !== accountAtRewind) return
+            onInteract?.()
+            const key = origin.draftKey
+            const imgBatch = (images ?? [])
+              .map((p) => {
+                const quoted = shellPath(p)
+                return quoted ? { path: p, quoted } : null
+              })
+              .filter((x): x is { path: string; quoted: string } => x !== null)
+            const labels = attachHostImages(imgBatch, origin.hostId)
+            const restoredDraft = composeRewindDraft(text, labels)
+            const liveDraft = getDraft(key)
+            const prevDraft = stashRewindDraft(liveDraft, restoredDraft)
+            setRewinding(null)
+            keepDraft(key, restoredDraft)
+            if (draftKeyNow.current === key) {
+              composerRef.current?.clearHistoryOverlay()
+              composerRef.current?.focusAtEnd()
+            }
+            convo.refresh()
+            const restore =
+              prevDraft !== null
+                ? {
+                    label: t('rewind.restoreDraft'),
+                    run: () => {
+                      if (authGen() !== accountAtRewind) return
+                      keepDraft(key, prevDraft)
+                      if (draftKeyNow.current === key) {
+                        composerRef.current?.clearHistoryOverlay()
+                        composerRef.current?.focusAtEnd()
+                      }
+                    },
+                  }
+                : undefined
+            const missing = missingImages ?? 0
+            if (warning === 'input_not_cleared') {
+              toast(t('rewind.err.input_not_cleared'), true)
+              if (missing > 0) toast(t(missing === 1 ? 'rewind.missingImages1' : 'rewind.missingImages', { n: missing }), true)
+              if (restore) toast(t('rewind.draftReplaced'), false, restore)
+            } else if (missing > 0) {
+              if (restoredFiles && restoredFiles > 0) {
+                toast(t(restoredFiles === 1 ? 'rewind.doneCode1' : 'rewind.doneCode', { n: restoredFiles }), false, restore)
+                toast(t(missing === 1 ? 'rewind.missingImages1' : 'rewind.missingImages', { n: missing }), true)
+              } else {
+                toast(t(missing === 1 ? 'rewind.missingImages1' : 'rewind.missingImages', { n: missing }), true, restore)
+              }
+            } else if (restoredFiles && restoredFiles > 0) {
+              toast(t(restoredFiles === 1 ? 'rewind.doneCode1' : 'rewind.doneCode', { n: restoredFiles }), false, restore)
+            } else if (restore) {
+              toast(t('rewind.draftReplaced'), false, restore)
+            }
+          }}
+          onClose={() => setRewinding(null)}
+        />
+      </LazyDialogSlot>
     )}
-    {renaming && <RenameDialog target={renaming} onClose={() => setRenaming(null)} />}
+    {renaming && (
+      <LazyDialogSlot
+        reset={RenameDialog.reset}
+        onError={(err) => {
+          toast(errorText(err), true)
+          setRenaming(null)
+        }}
+      >
+        <RenameDialog target={renaming} onClose={() => setRenaming(null)} />
+      </LazyDialogSlot>
+    )}
     {linking &&
       ((child) =>
         child && (
-          <LinkParentDialog
-            sessionId={linking.s.id}
-            child={child}
-            parents={linkParentsOf(linking)}
-            onClose={() => setLinking(null)}
-            onLinked={(p) => {
-              toast(t('convo.lineage.linked', { name: p.title }))
-              readSessionsNow()
+          <LazyDialogSlot
+            reset={LinkParentDialog.reset}
+            onError={(err) => {
+              toast(errorText(err), true)
+              setLinking(null)
             }}
-          />
+          >
+            <LinkParentDialog
+              sessionId={linking.s.id}
+              child={child}
+              parents={linkParentsOf(linking)}
+              onClose={() => setLinking(null)}
+              onLinked={(p) => {
+                toast(t('convo.lineage.linked', { name: p.title }))
+                readSessionsNow()
+              }}
+            />
+          </LazyDialogSlot>
         ))(linkPaneOf(linking))}
-    {portsOpen && active && <PortsDialog hostId={cur.s.host_id} onClose={() => setPortsOpen(false)} />}
-    {shareOpen && active && <ShareDialog sessionId={sid} onClose={() => setShareOpen(false)} />}
+    {portsOpen && active && (
+      <LazyDialogSlot
+        reset={PortsDialog.reset}
+        onError={(err) => {
+          toast(errorText(err), true)
+          setPortsOpen(false)
+        }}
+      >
+        <PortsDialog hostId={cur.s.host_id} onClose={() => setPortsOpen(false)} />
+      </LazyDialogSlot>
+    )}
+    {shareOpen && active && (
+      <LazyDialogSlot
+        reset={ShareDialog.reset}
+        onError={(err) => {
+          toast(errorText(err), true)
+          setShareOpen(false)
+        }}
+      >
+        <ShareDialog sessionId={sid} onClose={() => setShareOpen(false)} />
+      </LazyDialogSlot>
+    )}
     {code.dialog}
-    {op && <SessionOpDialog op={op.op} name={convoTitle} codex={op.bind.agent === 'codex'} onSend={(text) => runOp(op.bind, text)} onClose={() => setOp(null)} onShowTerminal={openTerminal} />}
+    {op && (
+      <LazyDialogSlot
+        reset={SessionOpDialog.reset}
+        onError={(err) => {
+          toast(errorText(err), true)
+          setOp(null)
+        }}
+      >
+        <SessionOpDialog op={op.op} name={convoTitle} codex={op.bind.agent === 'codex'} onSend={(text) => runOp(op.bind, text)} onClose={() => setOp(null)} onShowTerminal={openTerminal} />
+      </LazyDialogSlot>
+    )}
     {closing?.row && (
       <Confirm
         title={closing.key === cur.key ? t('agents.closeTitle') : t('agents.closeTitleNamed', { name: rows.find((r) => r.key === closing.key)?.title ?? '' })}
@@ -10012,12 +13900,16 @@ interface ComposerBoxProps {
   controllerRef: React.RefObject<ComposerController | null>
   sid: string
   hostId: number
+  hostName?: string
+  envCwd?: string
+  gitBranch?: string
   curKey: string
   curPane?: string
   boundPane?: string
   tabId?: string
   baseKey: string
   draftKey: string
+  suppressBackupDraft?: string
   bindKey: string
   userId: number | null | undefined
   completionAgent: string
@@ -10026,6 +13918,7 @@ interface ComposerBoxProps {
   active: boolean
   kActive: boolean
   herdr: boolean
+  isAcp?: boolean
   pi: boolean
   codex: boolean
   agy: boolean
@@ -10035,6 +13928,7 @@ interface ComposerBoxProps {
   waits: boolean
   answered: boolean
   askHides: boolean
+  exitedEmptyHides?: boolean
   panelOpen: boolean
   composerDisabled: boolean
   composerBlock: ReturnType<typeof resolveComposerBlockState>
@@ -10079,6 +13973,7 @@ interface ComposerBoxProps {
   onSend: (rawText: string, queue?: true) => void
   onPress: (what: 'stop' | 'now') => void
   onOpenTerminal: () => void
+  onOpenInlineTermView?: () => boolean
   onCloseDialog: () => void
   onSetBlockerMode: (mode: 'draft_card' | 'survey_card' | 'trust_card' | 'terminal') => void
   onOpenLive: () => void
@@ -10089,10 +13984,12 @@ interface ComposerBoxProps {
   onBlockerScreenObs: (b?: ScreenBlocker | null) => void
   onActOnDraft: (action: 'send' | 'clear') => void
   onClearDraftAndSend: () => void
-  onDismissAgySurvey: () => Promise<void>
+  onDismissAgySurvey: (choice?: AgySurveyChoice) => Promise<void>
   onSubmitAgyTrust: (action: 'trust' | 'exit') => Promise<void>
   onHostHistoryOpenChange: (open: boolean) => void
   onOpenAttachment: (a: { path: string; image: boolean }) => void
+  onInsertFilePath?: (path: string) => void
+  onDictationActiveChange?: (active: boolean) => void
   onUploadingChange?: (tabId: string, active: boolean) => void
   onHasActiveUploadChange: (hasActive: boolean) => void
   onHasHistoryOnlyDraftChange: (hasHistoryOnly: boolean) => void
@@ -10107,12 +14004,16 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     controllerRef,
     sid,
     hostId,
+    hostName,
+    envCwd,
+    gitBranch,
     curKey,
     curPane,
     boundPane,
     tabId,
     baseKey,
     draftKey,
+    suppressBackupDraft,
     bindKey,
     userId,
     completionAgent,
@@ -10121,6 +14022,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     active,
     kActive,
     herdr,
+    isAcp,
     pi,
     codex,
     agy,
@@ -10130,6 +14032,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     waits,
     answered,
     askHides,
+    exitedEmptyHides,
     panelOpen,
     composerDisabled,
     composerBlock,
@@ -10174,6 +14077,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     onSend,
     onPress,
     onOpenTerminal,
+    onOpenInlineTermView,
     onCloseDialog,
     onSetBlockerMode,
     onOpenLive,
@@ -10188,12 +14092,15 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
     onSubmitAgyTrust,
     onHostHistoryOpenChange,
     onOpenAttachment,
+    onInsertFilePath,
+    onDictationActiveChange,
     onUploadingChange,
     onHasActiveUploadChange,
     onHasHistoryOnlyDraftChange,
   } = props
 
   const composerHidden = useContext(ComposerHiddenCtx)
+  const hasEnvSlot = useContext(ComposerEnvSlotOf) !== null
   const composerHiddenNow = useRef(composerHidden)
   composerHiddenNow.current = composerHidden
   const activeNow = useRef(active)
@@ -10222,7 +14129,8 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
   // live solely in drafts.ts via useSyncExternalStore so hidden <Activity> resume
   // and tmux pane-binding key switches always reflect the live snapshot.
   const [historyDraft, setHistoryDraft] = useState<{ key: string; text: string } | null>(null)
-  const draft = historyDraft && historyDraft.key === draftKey ? historyDraft.text : storedDraft
+  const visibleStoredDraft = suppressBackupDraft && storedDraft === suppressBackupDraft ? '' : storedDraft
+  const draft = historyDraft && historyDraft.key === draftKey ? historyDraft.text : visibleStoredDraft
   const draftNow = useRef(draft)
   draftNow.current = draft
   const hasHistoryOnlyDraft = Boolean(!storedDraft.trim() && historyDraft && historyDraft.key === draftKey && historyDraft.text.trim())
@@ -10293,6 +14201,41 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
   })
   const dictationBusyRef = useRef(dictation.busy)
   dictationBusyRef.current = dictation.busy
+  const dictationShown =
+    dictation.state.phase !== 'idle' || !!dictation.state.inserted || !!dictation.state.hintKey
+  useEffect(() => {
+    onDictationActiveChange?.(dictationShown)
+    return () => onDictationActiveChange?.(false)
+  }, [dictationShown, onDictationActiveChange])
+  const [fileDragOver, setFileDragOver] = useState(false)
+  const [copiedCwd, setCopiedCwd] = useState(false)
+  const copiedCwdTimer = useRef<number | null>(null)
+  useEffect(() => {
+    return () => {
+      if (copiedCwdTimer.current !== null) window.clearTimeout(copiedCwdTimer.current)
+    }
+  }, [])
+  const shortCwd = useMemo(() => {
+    if (!envCwd) return ''
+    const cleaned = envCwd.replace(/\/+$/, '') || '/'
+    const homeMatch = /^\/(?:home|Users)\/[^/]+(\/.*)?$/.exec(cleaned)
+    const display = homeMatch ? '~' + (homeMatch[1] ?? '') : cleaned
+    const parts = display.split('/').filter(Boolean)
+    if (parts.length <= 3) return display
+    return (display.startsWith('~') ? '~/…/' : '…/') + parts.slice(-2).join('/')
+  }, [envCwd])
+  const copyCwdNow = () => {
+    if (!envCwd) return
+    void copyText(envCwd).then((ok) => {
+      if (!ok) return
+      setCopiedCwd(true)
+      if (copiedCwdTimer.current !== null) window.clearTimeout(copiedCwdTimer.current)
+      copiedCwdTimer.current = window.setTimeout(() => {
+        copiedCwdTimer.current = null
+        setCopiedCwd(false)
+      }, 2000)
+    })
+  }
   const putBack = (h: string) => {
     if (dictation.busy) return onToast(t('speech.waitFinish'), true)
     showSent(h)
@@ -10620,13 +14563,13 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
       },
       getHistoryPos: () => histPos.current,
       focus: (opts?: FocusOptions) => {
-        if (composerHiddenNow.current) return
+        if (composerHiddenNow.current || hasOpenModalLayer()) return
         field.current?.focus(opts)
       },
       focusAt: (pos: number, expectedKey?: string) => {
         requestAnimationFrame(() => {
           const el = field.current
-          if (!el || composerHiddenNow.current || (expectedKey !== undefined && draftKeyNow.current !== expectedKey)) return
+          if (!el || composerHiddenNow.current || hasOpenModalLayer() || (expectedKey !== undefined && draftKeyNow.current !== expectedKey)) return
           el.focus()
           el.selectionStart = el.selectionEnd = pos
         })
@@ -10634,13 +14577,13 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
       focusAtEnd: () => {
         requestAnimationFrame(() => {
           const f = field.current
-          if (!f || composerHiddenNow.current) return
+          if (!f || composerHiddenNow.current || hasOpenModalLayer()) return
           f.focus()
           f.setSelectionRange(f.value.length, f.value.length)
         })
       },
       focusIfUnfocused: () => {
-        if (composerHiddenNow.current) return
+        if (composerHiddenNow.current || hasOpenModalLayer()) return
         const at = document.activeElement
         if (!at || at === document.body || at === field.current) field.current?.focus()
       },
@@ -10722,9 +14665,30 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
         (askHides ? ' is-asked' : '') +
         (panelOpen ? ' is-paneled' : '') +
         (composerDisabled && !askHides ? ' is-disabled' : '') +
-        (composerDisabled && !askHides && !draft.trim() && !up ? ' is-empty-draft' : '')
+        (composerDisabled && !askHides && !draft.trim() && !up ? ' is-empty-draft' : '') +
+        (exitedEmptyHides && !panelOpen && !showInlineLive ? ' is-exited-empty' : '')
       }
     >
+      {hostHistoryOpen && canHostHistory && (
+        <LazyDialogSlot
+          reset={HostHistoryDialog.reset}
+          onError={(err) => {
+            onToast(errorText(err), true)
+            onHostHistoryOpenChange(false)
+          }}
+        >
+          <HostHistoryDialog
+            sid={sid}
+            cwd={cwd}
+            agent={agy ? 'agy' : 'claude'}
+            onPick={(h) => {
+              onHostHistoryOpenChange(false)
+              putBack(h)
+            }}
+            onClose={() => onHostHistoryOpenChange(false)}
+          />
+        </LazyDialogSlot>
+      )}
       {claudeCard.card && !hideClaudeCard && (
         <CardNotice
           card={claudeCard.card}
@@ -10764,33 +14728,45 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
         />
       )}
       {showDraftCard && activeBlocker?.draft && (
-        <DraftCard
-          draft={activeBlocker.draft}
-          busy={draftActionBusy}
-          error={draftCardError}
-          hasComposerText={hasComposerText}
-          onClearAndSend={onClearDraftAndSend}
-          onSend={() => onActOnDraft('send')}
-          onClear={() => onActOnDraft('clear')}
-          onTerminal={() => onSetBlockerMode('terminal')}
-          onClose={onDismissBlocker}
-        />
+        <LazyDialogSlot reset={DraftCard.reset} fallback={null}>
+          <DraftCard
+            draft={activeBlocker.draft}
+            busy={draftActionBusy}
+            error={draftCardError}
+            hasComposerText={hasComposerText}
+            onClearAndSend={onClearDraftAndSend}
+            onSend={() => onActOnDraft('send')}
+            onClear={() => onActOnDraft('clear')}
+            onTerminal={() => {
+              if (convoBindAgent === 'agy' && herdr && onOpenInlineTermView?.()) return
+              onSetBlockerMode('terminal')
+            }}
+            onClose={onDismissBlocker}
+          />
+        </LazyDialogSlot>
       )}
       {showSurveyCard && activeBlocker?.surveyDigest && (
         <AgyProactiveFeedbackCard
           surveyDigest={activeBlocker.surveyDigest}
-          onDismiss={onDismissAgySurvey}
-          onOpenTerminal={onOpenTerminal}
+          onSubmitChoice={onDismissAgySurvey}
+          onOpenTerminal={() => {
+            if (convoBindAgent === 'agy' && herdr && onOpenInlineTermView?.()) return
+            onOpenTerminal()
+          }}
           onRefresh={onLiveSettled}
           aboveComposer
         />
       )}
       {showTrustCard && activeBlocker?.workspacePath && activeBlocker?.trustDigest && (
         <AgyWorkspaceTrustCard
+          agent={convoBindAgent}
           workspacePath={activeBlocker.workspacePath}
           trustDigest={activeBlocker.trustDigest}
           onSubmit={onSubmitAgyTrust}
-          onOpenTerminal={onOpenTerminal}
+          onOpenTerminal={() => {
+            if (convoBindAgent === 'agy' && herdr && onOpenInlineTermView?.()) return
+            onOpenTerminal()
+          }}
           onRefresh={onLiveSettled}
           aboveComposer
         />
@@ -10813,14 +14789,66 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
             onClose: showBlockerTerminal ? onDismissBlocker : onCloseInlineLive,
             onFull: onOpenTerminal,
             onBlocker: showBlockerTerminal ? onBlockerScreenObs : undefined,
+            canNotice: true,
             letters: convoBindAgent === 'codex',
           }}
         />
       )}
-      <DictationBar dictation={dictation} isTouch={isTouch} />
-      <SpeechNoticeDialog dictation={dictation} />
-      <div className={'composer-box' + (composerDisabled && !askHides ? ' is-disabled' : '')}>
-        {blocked && !askHides && (
+      <div className="composer-speech-anchor">
+        {dictationShown ? (
+          <LazyDialogSlot reset={DictationBar.reset} fallback={<span className="sr-only" aria-live="polite" />}>
+            <DictationBar dictation={dictation} isTouch={isTouch} floatingDesktop={!isTouch} />
+          </LazyDialogSlot>
+        ) : (
+          <span className="sr-only" aria-live="polite" />
+        )}
+      </div>
+      {dictation.state.phase === 'notice' && (
+        <LazyDialogSlot reset={SpeechNoticeDialog.reset} fallback={null}>
+          <SpeechNoticeDialog dictation={dictation} />
+        </LazyDialogSlot>
+      )}
+      <div
+        className={
+          'composer-box' +
+          (composerDisabled && !askHides ? ' is-disabled' : '') +
+          (fileDragOver ? ' is-file-drop-target' : '')
+        }
+        onDragOver={(e) => {
+          if (composerDisabled || !hasCorralFileDrag(e.dataTransfer)) return
+          e.preventDefault()
+          e.stopPropagation()
+          e.dataTransfer.dropEffect = 'copy'
+          if (!fileDragOver) setFileDragOver(true)
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFileDragOver(false)
+        }}
+        onDrop={(e) => {
+          if (!hasCorralFileDrag(e.dataTransfer)) return
+          e.preventDefault()
+          e.stopPropagation()
+          setFileDragOver(false)
+          if (composerDisabled) return
+          const payload = decodeCorralFileDrag(e.dataTransfer.getData(CORRAL_FILE_DRAG_MIME))
+          if (!payload) return
+          if (
+            (payload.hostId !== undefined && hostId > 0 && payload.hostId !== hostId) ||
+            (payload.hostId === undefined && payload.sessionId !== sid)
+          ) {
+            onToast(t('files.dragCrossHostErr'), true)
+            return
+          }
+          const cleanCwd = (cwd ?? '').replace(/\/+$/, '')
+          const pathToInsert =
+            cleanCwd && payload.fullPath.startsWith(cleanCwd + '/')
+              ? payload.fullPath.slice(cleanCwd.length + 1)
+              : payload.fullPath
+          onInteract?.()
+          onInsertFilePath?.(pathToInsert)
+        }}
+      >
+        {blocked && !askHides && !(showInlineLive && showBlockerTerminal) && (
           <div className={'composer-blocked-bar is-' + (composerBlock.tone ?? 'waiting')} role="status" aria-live="polite">
             <span className={'composer-blocked-dot' + (composerBlock.tone === 'progress' ? ' is-pulse' : '')} aria-hidden="true" />
             <span className="composer-blocked-text">{blocked}</span>
@@ -10855,7 +14883,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
             )}
             {composerBlock.showTerminalAction && !standaloneExited && (
               <button type="button" className="btn btn-ghost btn-sm composer-blocked-act" onClick={onOpenTerminal}>
-                {t('convo.openTerminal')}
+                {t(isAcp ? 'convo.convertToTerminalAndOpen' : 'convo.openTerminal')}
               </button>
             )}
           </div>
@@ -11047,18 +15075,6 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
             <SquareSlash size={18} />
           </button>
           </span>
-          {hostHistoryOpen && canHostHistory && (
-            <HostHistoryDialog
-              sid={sid}
-              cwd={cwd}
-              agent={agy ? 'agy' : 'claude'}
-              onPick={(h) => {
-                onHostHistoryOpenChange(false)
-                putBack(h)
-              }}
-              onClose={() => onHostHistoryOpenChange(false)}
-            />
-          )}
           <input
             ref={fileRef}
             type="file"
@@ -11158,6 +15174,50 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
           })()}
         </div>
       </div>
+      {(hostName || envCwd || gitBranch || hasEnvSlot) && (
+        <div className="composer-env-footer" data-composer-env="">
+          {(hostName || envCwd || gitBranch) && (
+            <div className="composer-env-left">
+              {hostName && (
+                <span className="composer-env-host" title={hostName}>
+                  {hostName}
+                </span>
+              )}
+              {envCwd && (
+                <>
+                  {hostName && <span className="composer-env-sep" aria-hidden="true">·</span>}
+                  <button
+                    type="button"
+                    className={'composer-env-cwd' + (copiedCwd ? ' is-copied' : '')}
+                    title={envCwd}
+                    aria-label={copiedCwd ? t('convo.copiedPath') : t('convo.copyCwdTitle')}
+                    onClick={copyCwdNow}
+                  >
+                    {copiedCwd ? (
+                      <>
+                        <Check size={11} aria-hidden="true" />
+                        <span>{t('convo.copiedPath')}</span>
+                      </>
+                    ) : (
+                      <span className="composer-env-cwd-text">{shortCwd}</span>
+                    )}
+                  </button>
+                </>
+              )}
+              {gitBranch && (
+                <>
+                  {(hostName || envCwd) && <span className="composer-env-sep composer-env-sep-branch" aria-hidden="true">·</span>}
+                  <span className="composer-env-branch" title={t('convo.branchLabel', { branch: gitBranch })}>
+                    <GitBranch size={11} aria-hidden="true" />
+                    <span className="composer-env-branch-text">{gitBranch}</span>
+                  </span>
+                </>
+              )}
+            </div>
+          )}
+          <ComposerEnvTrailingSlot />
+        </div>
+      )}
       {showClaudeBangHint({ draft, isClaude: !notClaude }) && (
         <p className="agents-chat-why is-note is-below">{t('convo.bangHint')}</p>
       )}
@@ -11192,7 +15252,13 @@ const KEYED_COMPOSER = '(min-width: 760px) and (hover: hover) and (pointer: fine
 // no group headings — each row says its state — and the old ones folded
 // past a few of each of their groups, as there: a line where the rest of
 // the group would be, opened and shut by the group, as there.
-let listScroll = 0
+const phoneListScroll: Record<'inbox' | 'tree' | 'legacy', number> = {
+  inbox: 0,
+  tree: 0,
+  legacy: 0,
+}
+const getPhoneListScroller = (root: HTMLElement | null): HTMLElement | null =>
+  root?.querySelector<HTMLElement>('.wb-tree-scroll, .wb-inbox-scroll, .convo-list-groups') ?? root
 // query, onQuery: what it is searched for, kept by the page (as the side
 // list's is): still searched, back from a conversation.
 function PhoneList({
@@ -11202,6 +15268,9 @@ function PhoneList({
   onQuery,
   onPick,
   menuOf,
+  viewSwitcher,
+  customListBody,
+  viewKey,
 }: {
   entries: Entry[]
   all: SessionInfo[]
@@ -11209,6 +15278,9 @@ function PhoneList({
   onQuery: (q: string) => void
   onPick: (e: Entry) => void
   menuOf?: (e: Entry) => (MenuItem | null)[]
+  viewSwitcher?: ReactNode
+  customListBody?: ReactNode
+  viewKey?: 'inbox' | 'tree'
 }) {
   // A phone's list of the agents: the side list's own (AgentList), the
   // whole screen — its groups, its rows, its search — as the switcher in a
@@ -11235,6 +15307,7 @@ function PhoneList({
   const keptConvoVer = useKeptConvoVersion()
   const wtCacheVer = useSyncExternalStore(subscribeWorktreeCache, getWorktreeCacheVersion, getWorktreeCacheVersion)
   const lang = getLang()
+  const i18nRev = getI18nRev()
   const onPickRef = useRef(onPick)
   onPickRef.current = onPick
   const menuOfRef = useRef(menuOf)
@@ -11252,7 +15325,7 @@ function PhoneList({
         exitedAgentsOn,
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [entries, all, pins, keptConvoVer, wtCacheVer, lang, exitedAgentsOn],
+    [entries, all, pins, keptConvoVer, wtCacheVer, lang, i18nRev, exitedAgentsOn],
   )
   const liveKeys = useMemo(() => new Set(rows.map((r) => r.key)), [rows])
   const waitingRows = useMemo(() => rows.filter((r) => isWaitingForUserRow(r)), [rows])
@@ -11261,15 +15334,31 @@ function PhoneList({
   const waitingCount = waitingRows.length
   const unseenCount = unseenRows.length
   const hasAnyAgent = useMemo(() => entries.some((e) => !!e.row), [entries])
-  // (Back from a conversation: where it was scrolled to.)
+  // (Back from a conversation or switching Inbox <-> Projects: restore per-view inner scrollTop.)
   const box = useRef<HTMLDivElement>(null)
+  const scrollBucket: 'inbox' | 'tree' | 'legacy' = customListBody ? (viewKey ?? 'tree') : 'legacy'
+  const scrollBucketRef = useRef(scrollBucket)
+  scrollBucketRef.current = scrollBucket
   useLayoutEffect(() => {
-    const el = box.current
-    if (el) el.scrollTop = listScroll
-    return () => {
-      if (el) listScroll = el.scrollTop
+    const scroller = getPhoneListScroller(box.current)
+    const expectedSel =
+      scrollBucket === 'tree'
+        ? '.wb-tree-scroll'
+        : scrollBucket === 'inbox'
+          ? '.wb-inbox-scroll'
+          : '.convo-list-groups'
+    if (scroller) {
+      const saved = phoneListScroll[scrollBucket]
+      scroller.scrollTop = saved
+      if (saved > 0 && scroller.classList.contains('wb-tree-scroll')) {
+        scroller.dispatchEvent(new Event('scroll'))
+      }
     }
-  }, [])
+    return () => {
+      const cur = box.current?.querySelector<HTMLElement>(expectedSel) ?? (scrollBucket === 'legacy' ? box.current : null)
+      if (cur) phoneListScroll[scrollBucket] = cur.scrollTop
+    }
+  }, [scrollBucket])
   const restoreFocusRef = useRef(false)
   const statusSpecs = buildStatusFilterChips(waitingCount, unseenCount, phoneFilter)
   useLayoutEffect(() => {
@@ -11314,7 +15403,17 @@ function PhoneList({
     </>
   ) : undefined
   return (
-    <div className="agents-list agents-phone" ref={box}>
+    <div
+      className="agents-list agents-phone"
+      ref={box}
+      onScrollCapture={(e) => {
+        const target = e.target as HTMLElement | null
+        if (!target) return
+        if (target === box.current || target.matches('.wb-tree-scroll, .wb-inbox-scroll, .inbox-ws-scroll, .convo-list-groups')) {
+          phoneListScroll[scrollBucketRef.current] = target.scrollTop
+        }
+      }}
+    >
       {!hasAnyAgent && (
         <div className="agents-phone-no-agents">
           <p>{t('agents.noneInMux')}</p>
@@ -11323,19 +15422,24 @@ function PhoneList({
           </button>
         </div>
       )}
-      {/* (Its toolbar as the side list's: search, order, broadcast, new; status & host filter pills share one scrollable strip below.) */}
-      <AgentList
-        rows={shown}
-        menus
-        totalCount={rows.length}
-        query={query}
-        onQuery={onQuery}
-        compact
-        showNew
-        showSearch={rows.length > SEARCH_FROM}
-        statusFilters={statusFilters}
-        empty={<p className="agents-list-none">{t(phoneFilter === 'unseen' ? 'agents.noneUnseen' : 'agents.noneWaiting')}</p>}
-      />
+      {viewSwitcher}
+      {customListBody ? (
+        customListBody
+      ) : (
+        /* (Its toolbar as the side list's: search, order, broadcast, new; status & host filter pills share one scrollable strip below.) */
+        <AgentList
+          rows={shown}
+          menus
+          totalCount={rows.length}
+          query={query}
+          onQuery={onQuery}
+          compact
+          showNew
+          showSearch={rows.length > SEARCH_FROM}
+          statusFilters={statusFilters}
+          empty={<p className="agents-list-none">{t(phoneFilter === 'unseen' ? 'agents.noneUnseen' : 'agents.noneWaiting')}</p>}
+        />
+      )}
     </div>
   )
 }

@@ -193,3 +193,67 @@ func TestCorraldLocateLongClaudeSessionNamesStayWithinLimit(t *testing.T) {
 		t.Fatalf("got %d sname lines, want 20", snameCount)
 	}
 }
+
+func TestCorraldLocateEmitsCorralParentEnv(t *testing.T) {
+	procRoot := t.TempDir()
+	home := t.TempDir()
+	uid := uint32(os.Getuid())
+
+	if err := os.MkdirAll(filepath.Join(procRoot, "self"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(procRoot, "self", "stat"), []byte("1 (self) S 0 1 1 0 1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pdir := filepath.Join(procRoot, "301")
+	if err := os.MkdirAll(pdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pdir, "stat"), []byte("301 (claude) S 1 100 100 0 100 0 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pdir, "comm"), []byte("claude\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	envBytes := strings.Join([]string{
+		"HERDR_PANE_ID=w1:p2",
+		"HERDR_SOCKET_PATH=/run/herdr/default.sock",
+		"CORRAL_PARENT_PANE=w1:p1",
+		"CORRAL_PARENT_TERM=term-1",
+		"CORRAL_PARENT_SESSION=11111111-2222-4333-8444-555555555501",
+		"ANTHROPIC_API_KEY=sk-secret-must-not-appear",
+	}, "\x00") + "\x00"
+	if err := os.WriteFile(filepath.Join(pdir, "environ"), []byte(envBytes), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sessDir := filepath.Join(home, ".claude", "sessions")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessDir, "301.json"), []byte(`{"pid":301,"sessionId":"22222222-2222-4333-8444-555555555502","procStart":12345}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	loc, err := NewLocator(LocatorOptions{
+		Home:     home,
+		UID:      &uid,
+		ProcRoot: procRoot,
+		Now:      func() time.Time { return time.Unix(1700000000, 0) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := string(loc.Locate(context.Background(), proto.AgentLocateParams{Mode: "herdr"}))
+	for _, want := range []string{
+		"CORRAL_PARENT_PANE=w1:p1",
+		"CORRAL_PARENT_TERM=term-1",
+		"CORRAL_PARENT_SESSION=11111111-2222-4333-8444-555555555501",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("Locate output missing %q: %q", want, out)
+		}
+	}
+	if strings.Contains(out, "sk-secret-must-not-appear") {
+		t.Fatalf("Locate output leaked secret env var")
+	}
+}

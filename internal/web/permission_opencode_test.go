@@ -173,7 +173,7 @@ func TestOpenCodePermissionRoutingValidationAndAudit(t *testing.T) {
 	})
 
 	sess := env.sess
-	sess.Persistence = store.PersistHerdr
+	sess.SetPersistence(store.PersistHerdr)
 	env.srv.cfg = &config.Config{}
 	env.srv.pending = map[int64]map[*liveSocket]struct{}{}
 	env.srv.herdrSocks = herdrSockets{path: map[string]string{}}
@@ -376,7 +376,7 @@ func TestOpenCodePermissionStrictPaneIsolationAndRelease(t *testing.T) {
 	})
 
 	sess := env.sess
-	sess.Persistence = store.PersistHerdr
+	sess.SetPersistence(store.PersistHerdr)
 	env.srv.cfg = &config.Config{}
 	env.srv.pending = map[int64]map[*liveSocket]struct{}{}
 	env.srv.herdrSocks = herdrSockets{path: map[string]string{}}
@@ -600,7 +600,7 @@ func TestOpenCodePermissionExpiredDisconnectedAndHostDeleteCleanup(t *testing.T)
 	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	env := newFakeGatedEnv(t, func(conn net.Conn, req proto.Request) {})
 	sess := env.sess
-	sess.Persistence = store.PersistHerdr
+	sess.SetPersistence(store.PersistHerdr)
 	env.srv.cfg = &config.Config{}
 	env.srv.pending = map[int64]map[*liveSocket]struct{}{}
 	env.srv.herdrSocks = herdrSockets{path: map[string]string{}}
@@ -1118,7 +1118,7 @@ func TestOpenCodePermissionScopeGatedEventsSyncAndRead(t *testing.T) {
 	env := newFakeGatedEnv(t, func(conn net.Conn, req proto.Request) {})
 	env.srv.permHooks = permHookStore{signer: testPermVault(t, 0x65)}
 	env.srv.verifyOCSessionLiveFn = func(context.Context, *term.Session, string, string) error { return nil }
-	env.sess.Persistence = store.PersistHerdr
+	env.sess.SetPersistence(store.PersistHerdr)
 
 	// Downgrade consented manifest in store so host lacks reads:opencode-service & egress:opencode-local.
 	oldManifest := proto.DefaultManifest()
@@ -1241,7 +1241,7 @@ func TestOpenCodeTmuxConversationReadNudgesBridgeLocate(t *testing.T) {
 		}
 	})
 	env.srv.permHooks = permHookStore{signer: testPermVault(t, 0x66)}
-	env.sess.Persistence = "tmux"
+	env.sess.SetPersistence("tmux")
 
 	st := &convoState{
 		agent:     proto.PermissionAgentOpenCode,

@@ -270,8 +270,21 @@ const cache = new Map<string, CacheEntry>()
 const listeners = new Set<() => void>()
 const queue: { key: string; connTag: string; mode: TranslateMode; lang: string; text: string }[] = []
 const queuedKeys = new Set<string>()
+const activeWaiters = new Map<string, number>()
 let flushTimer: ReturnType<typeof setTimeout> | null = null
 let inFlight = 0
+
+function clearPendingQueue() {
+  for (const item of queue) {
+    queuedKeys.delete(item.key)
+    if (cache.get(item.key)?.status === 'loading') cache.delete(item.key)
+  }
+  queue.length = 0
+  if (flushTimer) {
+    clearTimeout(flushTimer)
+    flushTimer = null
+  }
+}
 
 function connTagOf(c: TranslateConfig | null): string {
   if (!c) return ''
@@ -284,6 +297,7 @@ function invalidateConnectionCache() {
   cache.clear()
   queue.length = 0
   queuedKeys.clear()
+  activeWaiters.clear()
   if (flushTimer) {
     clearTimeout(flushTimer)
     flushTimer = null
@@ -318,6 +332,7 @@ function resetStore() {
   cache.clear()
   queue.length = 0
   queuedKeys.clear()
+  activeWaiters.clear()
   if (flushTimer) {
     clearTimeout(flushTimer)
     flushTimer = null
@@ -421,6 +436,9 @@ export async function saveTranslateConfig(patch: TranslateConfigPatch): Promise<
     // for the previous connection cannot write stale results into the new cache.
     invalidateConnectionCache()
   } else {
+    if ((prevLang && prevLang !== next.target_lang) || (prevMode && prevMode !== next.mode) || !next.enabled) {
+      clearPendingQueue()
+    }
     // Clear cached errors (e.g. user just fixed API key or URL) and refetch if target language or mode changed.
     for (const [k, v] of cache) {
       if (
@@ -570,11 +588,29 @@ function enqueue(mode: TranslateMode, lang: string, text: string, priority: bool
 
 function pump() {
   while (inFlight < MAX_INFLIGHT && queue.length > 0) {
-    const firstMode = queue[0].mode
-    const firstLang = queue[0].lang
-    const firstConn = queue[0].connTag
+    let headIdx = -1
+    for (let i = 0; i < queue.length; ) {
+      if ((activeWaiters.get(queue[i].key) ?? 0) <= 0) {
+        const dropped = queue.splice(i, 1)[0]
+        queuedKeys.delete(dropped.key)
+        if (cache.get(dropped.key)?.status === 'loading') cache.delete(dropped.key)
+      } else {
+        headIdx = i
+        break
+      }
+    }
+    if (headIdx < 0) break
+    const firstMode = queue[headIdx].mode
+    const firstLang = queue[headIdx].lang
+    const firstConn = queue[headIdx].connTag
     const batch: { key: string; connTag: string; mode: TranslateMode; lang: string; text: string }[] = []
-    for (let i = 0; i < queue.length && batch.length < BATCH_MAX; ) {
+    for (let i = headIdx; i < queue.length && batch.length < BATCH_MAX; ) {
+      if ((activeWaiters.get(queue[i].key) ?? 0) <= 0) {
+        const dropped = queue.splice(i, 1)[0]
+        queuedKeys.delete(dropped.key)
+        if (cache.get(dropped.key)?.status === 'loading') cache.delete(dropped.key)
+        continue
+      }
       if (queue[i].mode === firstMode && queue[i].lang === firstLang && queue[i].connTag === firstConn) {
         batch.push(queue.splice(i, 1)[0])
       } else {
@@ -740,10 +776,42 @@ export function useThoughtTranslation(text: string, opts: { active: boolean; pri
     }
   }, [opts.active, awaitingConsent, key])
 
+  const shouldDemand = Boolean(
+    opts.active &&
+      config &&
+      needs &&
+      !awaitingConsent &&
+      !configStale &&
+      key &&
+      entry?.status !== 'done' &&
+      entry?.status !== 'skipped' &&
+      entry?.status !== 'error',
+  )
   useEffect(() => {
-    if (!opts.active || !config || !needs || awaitingConsent || entry || configStale) return
+    if (!shouldDemand) return
+    activeWaiters.set(key, (activeWaiters.get(key) ?? 0) + 1)
     enqueue(mode, lang, trimmed, !!opts.priority)
-  }, [opts.active, config, needs, awaitingConsent, entry, mode, lang, trimmed, opts.priority, configStale])
+    return () => {
+      const cur = activeWaiters.get(key) ?? 0
+      if (cur <= 1) {
+        activeWaiters.delete(key)
+        if (queuedKeys.has(key)) {
+          const idx = queue.findIndex((item) => item.key === key)
+          if (idx >= 0) {
+            queue.splice(idx, 1)
+            queuedKeys.delete(key)
+            if (cache.get(key)?.status === 'loading') cache.delete(key)
+            if (queue.length === 0 && flushTimer) {
+              clearTimeout(flushTimer)
+              flushTimer = null
+            }
+          }
+        }
+      } else {
+        activeWaiters.set(key, cur - 1)
+      }
+    }
+  }, [shouldDemand, key, mode, lang, trimmed, opts.priority])
 
   const pending = enabled && needs && !awaitingConsent && !entry && !configStale
   if (!enabled || !trimmed) return { enabled, mode, status: 'idle' }

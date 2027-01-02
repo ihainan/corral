@@ -1,0 +1,2 @@
+ALTER TABLE hosts ADD COLUMN auto_discover_agents INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE hosts ADD COLUMN access_reason TEXT NOT NULL DEFAULT '';

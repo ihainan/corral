@@ -69,10 +69,11 @@ for (const hit of ['.desk-col-menu', '[role="menu"]', '[role="menuitem"]', 'butt
 }
 
 // 6. Verify Recordings.tsx records pointerdown pointerType and gates both click and dblclick by input type,
-// and Hosts.tsx uses the unified single-tap/single-click inset grouped list across all viewports.
+// and Hosts.tsx supports both the desktop Master-Detail desk-table (>= 900px) and mobile grouped hosts-row-hit list (< 900px).
 const hostsSrc = readSrc('../src/pages/Hosts.tsx')
-assert.match(hostsSrc, /className="hosts-row-hit"/)
-assert.ok(!hostsSrc.includes('desk-table'), 'Hosts.tsx should use the unified grouped list, not desk-table')
+assert.match(hostsSrc, /className="hosts-row-hit"/, 'Hosts.tsx keeps mobile grouped hosts-row-hit list')
+assert.match(hostsSrc, /className="desk-table hosts-desk-table"/, 'Hosts.tsx renders desktop Master-Detail desk-table')
+assert.match(hostsSrc, /className="hosts-col-actions"[\s\S]*?onClick=\{\(e\) => e\.stopPropagation\(\)\}[\s\S]*?onDoubleClick=\{\(e\) => e\.stopPropagation\(\)\}/, 'Hosts.tsx desk-table action cell stops click and dblclick propagation')
 
 const recSrc = readSrc('../src/pages/Recordings.tsx')
 assert.match(recSrc, /title=\{t\(coarse \? 'rec\.rowHintTouch' : 'rec\.rowHint'\)\}/)

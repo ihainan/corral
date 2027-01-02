@@ -539,7 +539,7 @@ func TestUX12EnvCorraldPreconditionAndBootstrap(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "corrald-linux-amd64")
 	_ = os.WriteFile(bin, []byte("fake"), 0o755)
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store: h.srv.store,
 		Dist: &gw.Dist{
 			Version:      "0.5.0",
@@ -547,7 +547,7 @@ func TestUX12EnvCorraldPreconditionAndBootstrap(t *testing.T) {
 			ManifestHash: "abc123",
 		},
 		SSH: &webSSHProvider{s: h.srv},
-	})
+	}))
 
 	// Create a new host with NO pinned host key and NO open terminal session.
 	srv := h.sshServer(t.TempDir())
@@ -580,30 +580,31 @@ func TestUX12EnvCorraldPreconditionAndBootstrap(t *testing.T) {
 	// Online corrald update (replace=false) must NOT be blocked by checkCorraldSSHPrecondition,
 	// even when the host uses ask-password auth with no open terminal session; replace=true
 	// still requires the SSH precondition.
-	rAsk := alice.do("POST", "/api/hosts", map[string]any{
-		"name": "online-ask-box", "address": "127.0.0.1", "port": srv.Addr.Port, "username": "alice", "auth": "ask",
+	ctx := context.Background()
+	askHostPtr, err := h.store.CreateHost(ctx, &store.Host{
+		OwnerID: h.userID(alice), Name: "online-ask-box", Address: "127.0.0.1", Port: srv.Addr.Port, Username: "alice", Auth: store.AuthAsk, Persistence: store.PersistTmux,
 	})
-	mustStatus(t, rAsk, http.StatusCreated, "create ask host")
-	var askHost store.Host
-	_ = json.Unmarshal(rAsk.Body, &askHost)
+	if err != nil {
+		t.Fatalf("seed legacy ask host: %v", err)
+	}
+	askHost := *askHostPtr
 	baseM := proto.DefaultManifest()
 	baseJSON, _ := proto.MarshalManifest(baseM)
 	baseHash, _ := proto.ManifestSHA256(baseM)
 	targetM := proto.DefaultManifest()
 	targetM.Writes = append(targetM.Writes, "ux12-write")
 	targetHash, _ := proto.ManifestSHA256(targetM)
-	ctx := context.Background()
 	_ = h.store.RecordSSHVerified(ctx, askHost.ID, "fp-online", "alice")
 	_ = h.store.UpsertCorraldHost(ctx, &store.CorraldHost{
 		HostID: askHost.ID, State: gw.StateRunning, BoundFingerprint: "fp-online", BoundUsername: "alice",
 		ManifestJSON: string(baseJSON), Version: "0.4.0", Release: 400,
 	})
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store: h.srv.store,
 		Dist:  &gw.Dist{Version: "0.5.0", Release: 500, Manifest: targetM, ManifestHash: targetHash},
 		SSH:   &stubWebSSH{bindings: map[int64][2]string{askHost.ID: {"alice", "fp-online"}}},
-	})
-	t.Cleanup(func() { h.srv.corrald.Close() })
+	}))
+	t.Cleanup(func() { h.srv.CorraldManager().Close() })
 
 	// replace=false on an online corrald reaches StartUpdateWithBase (202 Accepted), not 409 corrald_needs_session.
 	rUpd := alice.do("POST", fmt.Sprintf("/api/hosts/%d/corrald/update", askHost.ID), map[string]any{
@@ -612,7 +613,7 @@ func TestUX12EnvCorraldPreconditionAndBootstrap(t *testing.T) {
 		"replace":            false,
 	})
 	mustStatus(t, rUpd, http.StatusAccepted, "online corrald update bypasses SSH precondition")
-	_ = h.srv.corrald.WaitOpsIdle(ctx)
+	_ = h.srv.CorraldManager().WaitOpsIdle(ctx)
 
 	// replace=true still triggers checkCorraldSSHPrecondition (409 corrald_needs_session).
 	rRep := alice.do("POST", fmt.Sprintf("/api/hosts/%d/corrald/update", askHost.ID), map[string]any{

@@ -175,7 +175,7 @@ const settingsNav = await import(settingsNavUrl)
   const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
 
   assert.equal(workbenchSrc.includes("'/admin/users'") || workbenchSrc.includes("'/admin/audit'") || workbenchSrc.includes("'/admin/settings'"), false, 'left icon rail omits admin routes')
-  assert.match(workbenchSrc, /export type RailKey = 'agents' \| 'terminals' \| 'hosts' \| 'keys' \| 'settings' \| 'recordings'/, 'RailKey drops admin-only keys')
+  assert.match(workbenchSrc, /export type RailKey = 'agents' \| 'inbox' \| 'terminals' \| 'hosts' \| 'keys' \| 'settings' \| 'recordings'/, 'RailKey drops admin-only keys')
   assert.equal(workbenchSrc.includes("key: 'users'") || workbenchSrc.includes("key: 'audit'") || workbenchSrc.includes("key: 'sysconf'"), false, 'Rail items omit admin keys')
   assert.equal(workbenchSrc.includes('SlidersHorizontal') || workbenchSrc.includes('ServerCog') || workbenchSrc.includes('ScrollText'), false, 'workbench rail drops unused admin icons')
   assert.match(workbenchSrc, /path === '\/admin' \|\| path\.startsWith\('\/admin\/'\)/, 'left icon rail highlights Settings on any /admin/* page')
@@ -209,7 +209,7 @@ const settingsNav = await import(settingsNavUrl)
 // 3. Responsive CSS & touch targets >= 44px & .seg width: auto fixes.
 {
   const css = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8')
-  assert.ok(css.includes('.seg { display: inline-flex; padding: 2px; gap: 2px; border-radius: var(--r); background: var(--bg-subtle); box-shadow: inset 0 0 0 1px var(--line); width: 100%; max-width: 100%; }'), 'global .seg default width: 100% preserved')
+  assert.ok(css.includes('.seg { display: inline-flex; padding: 2px; gap: 2px; border-radius: var(--r-sm); background: var(--bg-seg-track); border: 1px solid var(--line); width: 100%; max-width: 100%; }'), 'global .seg default width: 100% and recessed track preserved')
   assert.ok(css.includes('.admin-security-seg { flex: none; width: auto; align-self: center; }'), 'security policy .seg sets width: auto on desktop/tablet')
   assert.ok(css.includes('.admin-security-seg { align-self: stretch; display: flex; width: 100%; }'), 'security policy .seg stretches full width below 760px')
   assert.ok(css.includes('.admin-sys-seg { flex: none; width: auto; }'), 'system settings .seg sets width: auto on desktop/tablet')

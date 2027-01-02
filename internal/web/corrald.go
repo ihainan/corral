@@ -91,8 +91,8 @@ func (s *Server) corraldAdminDisabled() bool {
 	if s.corraldPolicyLockedByEnv() {
 		return s.cfg.CorraldAdminDisabled
 	}
-	if s.corrald != nil {
-		return s.corrald.AdminDisabled()
+	if mgr := s.CorraldManager(); mgr != nil {
+		return mgr.AdminDisabled()
 	}
 	if s.sysSettings != nil {
 		return !s.sysSettings.CorraldEnabled()
@@ -146,7 +146,7 @@ func (s *Server) initCorrald() {
 	if s.perfDaily != nil {
 		perfCompare = s.perfDaily.Compare
 	}
-	s.corrald = gw.NewManager(gw.ManagerConfig{
+	s.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:          s.store,
 		Dist:           dist,
 		GatewayID:      gwID,
@@ -155,36 +155,48 @@ func (s *Server) initCorrald() {
 		Log:            s.log,
 		SSH:            &webSSHProvider{s: s},
 		PerfCompare:    perfCompare,
-	})
+	}))
 	s.wireCorraldEvents()
 }
 
 func (s *Server) wireCorraldEvents() {
-	if s.corrald == nil {
+	mgr := s.CorraldManager()
+	if mgr == nil {
 		return
 	}
 	if s.events != nil {
-		s.corrald.SetWatchCallbacks(s.events.HandleAgentChanged, s.events.HandleCoverageChanged)
+		mgr.SetWatchCallbacks(s.events.HandleAgentChanged, s.events.HandleCoverageChanged)
 	}
-	s.corrald.SetAgentStatusCallbacks(s.onCorraldAgentStatus, s.onCorraldHostDisconnected, s.hasCorraldNotifyDemand)
-	s.corrald.SetPermissionCallbacks(s.onCorraldPermissionRequest, s.onCorraldPermissionResolved, s.permHooks.currentSeq, s.onCorraldPermissionSync)
-	s.corrald.SetDevinPermissionCallbacks(s.onCorraldPermissionDelivered, s.onCorraldPermissionPostToolUse, s.onCorraldDevinCircuitBreak)
-	s.corrald.SetScopeCallbacks(s.onCorraldScopeAutoExtended, s.onCorraldScopeConsentNeeded)
+	mgr.SetAgentStatusCallbacks(s.onCorraldAgentStatus, s.onCorraldHostDisconnected, s.hasCorraldNotifyDemand)
+	mgr.SetPermissionCallbacks(s.onCorraldPermissionRequest, s.onCorraldPermissionResolved, s.permHooks.currentSeq, s.onCorraldPermissionSync)
+	mgr.SetDevinPermissionCallbacks(s.onCorraldPermissionDelivered, s.onCorraldPermissionPostToolUse, s.onCorraldDevinCircuitBreak)
+	mgr.SetAgyACPCallback(s.onCorraldAgyACPUpdated)
+	mgr.SetScopeCallbacks(s.onCorraldScopeAutoExtended, s.onCorraldScopeConsentNeeded)
 }
 
 // CorraldManager exposes the gateway manager (for T3 integration and tests).
 func (s *Server) CorraldManager() *gw.Manager {
-	return s.corrald
+	if s == nil {
+		return nil
+	}
+	return s.corrald.Load()
+}
+
+func (s *Server) setCorraldManager(mgr *gw.Manager) {
+	if s != nil {
+		s.corrald.Store(mgr)
+	}
 }
 
 // CorraldClient is the unified fallback entrypoint (spec §9) for stage 1
 // features to obtain a connected corrald client when the given capability is
 // healthy, or (nil, false) to fall back to the standard SSH path.
 func (s *Server) CorraldClient(userID, hostID int64, capName string) (*gw.Client, bool) {
-	if s.corrald == nil {
+	mgr := s.CorraldManager()
+	if mgr == nil {
 		return nil, false
 	}
-	return s.corrald.ClientForCap(userID, hostID, capName)
+	return mgr.ClientForCap(userID, hostID, capName)
 }
 
 // notifyCorraldConnected records successful SSH verification and triggers
@@ -193,7 +205,7 @@ func (s *Server) notifyCorraldConnected(ownerID, hostID int64, corralUser, sshUs
 	if fp != "" && sshUser != "" {
 		_ = s.store.RecordSSHVerified(context.Background(), hostID, fp, sshUser)
 	}
-	if mgr := s.corrald; mgr != nil && mgr.Available() && c != nil {
+	if mgr := s.CorraldManager(); mgr != nil && mgr.Available() && c != nil {
 		go func(m *gw.Manager, uid, hid int64, uname, fpStr, sUser string, client *ssh.Client) {
 			cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
@@ -229,12 +241,13 @@ func (s *Server) writeCorraldError(w http.ResponseWriter, r *http.Request, err e
 
 // GET /api/corrald/readme
 func (s *Server) apiCorraldReadme(w http.ResponseWriter, r *http.Request) {
-	if s.corrald == nil || !s.corrald.Available() {
+	mgr := s.CorraldManager()
+	if mgr == nil || !mgr.Available() {
 		writeError(w, http.StatusNotFound, "corrald_unavailable", "helper daemon is not available on this gateway")
 		return
 	}
 	if lang := strings.TrimSpace(r.URL.Query().Get("lang")); lang != "" {
-		content, hash, err := s.corrald.ReadmeLocalized(lang)
+		content, hash, err := mgr.ReadmeLocalized(lang)
 		if err != nil {
 			s.writeCorraldError(w, r, err)
 			return
@@ -246,7 +259,7 @@ func (s *Server) apiCorraldReadme(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	content, hash, err := s.corrald.Readme()
+	content, hash, err := mgr.Readme()
 	if err != nil {
 		s.writeCorraldError(w, r, err)
 		return
@@ -260,12 +273,13 @@ func (s *Server) apiCorraldReadme(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/corrald/changelog
 func (s *Server) apiCorraldChangelog(w http.ResponseWriter, r *http.Request) {
-	if s.corrald == nil || !s.corrald.Available() {
+	mgr := s.CorraldManager()
+	if mgr == nil || !mgr.Available() {
 		writeError(w, http.StatusNotFound, "corrald_unavailable", "helper daemon is not available on this gateway")
 		return
 	}
 	reqVer := strings.TrimSpace(r.URL.Query().Get("version"))
-	curVer, curRel, entries, err := s.corrald.Changelog(r.Context(), currentUser(r).ID, reqVer)
+	curVer, curRel, entries, err := mgr.Changelog(r.Context(), currentUser(r).ID, reqVer)
 	if err != nil {
 		s.writeCorraldError(w, r, err)
 		return
@@ -279,7 +293,8 @@ func (s *Server) apiCorraldChangelog(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/corrald/changelog/seen
 func (s *Server) apiCorraldChangelogSeen(w http.ResponseWriter, r *http.Request) {
-	if s.corrald == nil || !s.corrald.Available() {
+	mgr := s.CorraldManager()
+	if mgr == nil || !mgr.Available() {
 		writeError(w, http.StatusNotFound, "corrald_unavailable", "helper daemon is not available on this gateway")
 		return
 	}
@@ -296,7 +311,7 @@ func (s *Server) apiCorraldChangelogSeen(w http.ResponseWriter, r *http.Request)
 	ver := strings.TrimSpace(b.Version)
 	rel := b.Release
 	if ver == "" {
-		if dist := s.corrald.Dist(); dist != nil {
+		if dist := mgr.Dist(); dist != nil {
 			ver = dist.Version
 			if rel == 0 {
 				rel = dist.Release
@@ -322,8 +337,8 @@ func (s *Server) apiCorraldNotices(w http.ResponseWriter, r *http.Request) {
 		notices = []store.CorraldUpdateNotice{}
 	}
 	var scopeChanges []gw.PendingScopeChange
-	if s.corrald != nil && s.corrald.Available() {
-		scopeChanges = s.corrald.PendingScopeChanges(r.Context(), uid)
+	if mgr := s.CorraldManager(); mgr != nil && mgr.Available() {
+		scopeChanges = mgr.PendingScopeChanges(r.Context(), uid)
 	}
 	if scopeChanges == nil {
 		scopeChanges = []gw.PendingScopeChange{}
@@ -390,7 +405,8 @@ func (s *Server) apiAdminPutCorrald(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/hosts/{id}/corrald
 func (s *Server) apiGetHostCorrald(w http.ResponseWriter, r *http.Request) {
-	if s.corrald == nil || !s.corrald.Available() {
+	mgr := s.CorraldManager()
+	if mgr == nil || !mgr.Available() {
 		writeError(w, http.StatusNotFound, "corrald_unavailable", "helper daemon is not available on this gateway")
 		return
 	}
@@ -398,7 +414,7 @@ func (s *Server) apiGetHostCorrald(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	st, err := s.corrald.Status(r.Context(), currentUser(r).ID, h.ID)
+	st, err := mgr.Status(r.Context(), currentUser(r).ID, h.ID)
 	if err != nil {
 		s.writeCorraldError(w, r, err)
 		return
@@ -453,7 +469,8 @@ func (s *Server) checkCorraldSSHPrecondition(ctx context.Context, w http.Respons
 
 // POST /api/hosts/{id}/corrald/install
 func (s *Server) apiInstallHostCorrald(w http.ResponseWriter, r *http.Request) {
-	if s.corrald == nil || !s.corrald.Available() {
+	mgr := s.CorraldManager()
+	if mgr == nil || !mgr.Available() {
 		writeError(w, http.StatusNotFound, "corrald_unavailable", "helper daemon is not available on this gateway")
 		return
 	}
@@ -475,12 +492,12 @@ func (s *Server) apiInstallHostCorrald(w http.ResponseWriter, r *http.Request) {
 	if !s.checkCorraldSSHPrecondition(r.Context(), w, u.ID, h) {
 		return
 	}
-	op, err := s.corrald.StartInstall(r.Context(), u.ID, h.ID, u.Username, strings.TrimSpace(b.ManifestHash), b.Rebind)
+	op, err := mgr.StartInstall(r.Context(), u.ID, h.ID, u.Username, strings.TrimSpace(b.ManifestHash), b.Rebind)
 	if err != nil {
 		s.writeCorraldError(w, r, err)
 		return
 	}
-	dist := s.corrald.Dist()
+	dist := mgr.Dist()
 	detail := map[string]any{"op_id": op.ID, "rebind": b.Rebind}
 	if dist != nil {
 		detail["version"] = dist.Version
@@ -493,7 +510,8 @@ func (s *Server) apiInstallHostCorrald(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/hosts/{id}/corrald/cancel
 func (s *Server) apiCancelHostCorrald(w http.ResponseWriter, r *http.Request) {
-	if s.corrald == nil || !s.corrald.Available() {
+	mgr := s.CorraldManager()
+	if mgr == nil || !mgr.Available() {
 		writeError(w, http.StatusNotFound, "corrald_unavailable", "helper daemon is not available on this gateway")
 		return
 	}
@@ -501,7 +519,7 @@ func (s *Server) apiCancelHostCorrald(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	op, err := s.corrald.CancelInstall(r.Context(), currentUser(r).ID, h.ID)
+	op, err := mgr.CancelInstall(r.Context(), currentUser(r).ID, h.ID)
 	if err != nil {
 		s.writeCorraldError(w, r, err)
 		return
@@ -511,7 +529,8 @@ func (s *Server) apiCancelHostCorrald(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/hosts/{id}/corrald/pause
 func (s *Server) apiPauseHostCorrald(w http.ResponseWriter, r *http.Request) {
-	if s.corrald == nil || !s.corrald.Available() {
+	mgr := s.CorraldManager()
+	if mgr == nil || !mgr.Available() {
 		writeError(w, http.StatusNotFound, "corrald_unavailable", "helper daemon is not available on this gateway")
 		return
 	}
@@ -520,7 +539,7 @@ func (s *Server) apiPauseHostCorrald(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := currentUser(r)
-	if err := s.corrald.Pause(r.Context(), u.ID, h.ID, u.Username); err != nil {
+	if err := mgr.Pause(r.Context(), u.ID, h.ID, u.Username); err != nil {
 		s.writeCorraldError(w, r, err)
 		return
 	}
@@ -530,7 +549,8 @@ func (s *Server) apiPauseHostCorrald(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/hosts/{id}/corrald/resume
 func (s *Server) apiResumeHostCorrald(w http.ResponseWriter, r *http.Request) {
-	if s.corrald == nil || !s.corrald.Available() {
+	mgr := s.CorraldManager()
+	if mgr == nil || !mgr.Available() {
 		writeError(w, http.StatusNotFound, "corrald_unavailable", "helper daemon is not available on this gateway")
 		return
 	}
@@ -539,7 +559,7 @@ func (s *Server) apiResumeHostCorrald(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := currentUser(r)
-	if err := s.corrald.Resume(r.Context(), u.ID, h.ID, u.Username); err != nil {
+	if err := mgr.Resume(r.Context(), u.ID, h.ID, u.Username); err != nil {
 		s.writeCorraldError(w, r, err)
 		return
 	}
@@ -549,7 +569,8 @@ func (s *Server) apiResumeHostCorrald(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/hosts/{id}/corrald/remove
 func (s *Server) apiRemoveHostCorrald(w http.ResponseWriter, r *http.Request) {
-	if s.corrald == nil || !s.corrald.Available() {
+	mgr := s.CorraldManager()
+	if mgr == nil || !mgr.Available() {
 		writeError(w, http.StatusNotFound, "corrald_unavailable", "helper daemon is not available on this gateway")
 		return
 	}
@@ -557,7 +578,7 @@ func (s *Server) apiRemoveHostCorrald(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	op, err := s.corrald.StartRemove(r.Context(), currentUser(r).ID, h.ID)
+	op, err := mgr.StartRemove(r.Context(), currentUser(r).ID, h.ID)
 	if err != nil {
 		s.writeCorraldError(w, r, err)
 		return
@@ -568,7 +589,8 @@ func (s *Server) apiRemoveHostCorrald(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/hosts/{id}/corrald/update
 func (s *Server) apiUpdateHostCorrald(w http.ResponseWriter, r *http.Request) {
-	if s.corrald == nil || !s.corrald.Available() {
+	mgr := s.CorraldManager()
+	if mgr == nil || !mgr.Available() {
 		writeError(w, http.StatusNotFound, "corrald_unavailable", "helper daemon is not available on this gateway")
 		return
 	}
@@ -588,12 +610,12 @@ func (s *Server) apiUpdateHostCorrald(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	u := currentUser(r)
-	if b.Replace || !s.corrald.IsOnlineForUpdate(r.Context(), u.ID, h.ID) {
+	if b.Replace || !mgr.IsOnlineForUpdate(r.Context(), u.ID, h.ID) {
 		if !s.checkCorraldSSHPrecondition(r.Context(), w, u.ID, h) {
 			return
 		}
 	}
-	op, err := s.corrald.StartUpdateWithBase(r.Context(), u.ID, h.ID, u.Username, strings.TrimSpace(b.ManifestHash), strings.TrimSpace(b.BaseManifestHash), b.Replace)
+	op, err := mgr.StartUpdateWithBase(r.Context(), u.ID, h.ID, u.Username, strings.TrimSpace(b.ManifestHash), strings.TrimSpace(b.BaseManifestHash), b.Replace)
 	if err != nil {
 		s.writeCorraldError(w, r, err)
 		return
@@ -604,7 +626,8 @@ func (s *Server) apiUpdateHostCorrald(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/hosts/{id}/corrald/retry
 func (s *Server) apiRetryHostCorrald(w http.ResponseWriter, r *http.Request) {
-	if s.corrald == nil || !s.corrald.Available() {
+	mgr := s.CorraldManager()
+	if mgr == nil || !mgr.Available() {
 		writeError(w, http.StatusNotFound, "corrald_unavailable", "helper daemon is not available on this gateway")
 		return
 	}
@@ -616,7 +639,7 @@ func (s *Server) apiRetryHostCorrald(w http.ResponseWriter, r *http.Request) {
 	if !s.checkCorraldSSHPrecondition(r.Context(), w, u.ID, h) {
 		return
 	}
-	op, err := s.corrald.Retry(r.Context(), u.ID, h.ID, u.Username)
+	op, err := mgr.Retry(r.Context(), u.ID, h.ID, u.Username)
 	if err != nil {
 		s.writeCorraldError(w, r, err)
 		return
@@ -624,10 +647,11 @@ func (s *Server) apiRetryHostCorrald(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, op)
 }
 
-// hasActiveCorraldAuth reports whether hostID currently has an active corrald
-// authorization that could be carried over on SSH host key rotation.
-func (s *Server) hasActiveCorraldAuth(ctx context.Context, ownerID, hostID int64) bool {
-	if s.corrald == nil || !s.corrald.Available() {
+// hasCorraldAuthForRotation reports whether hostID has a corrald authorization
+// tied to expectedFP (including a host just frozen into rebind on key mismatch)
+// so host-key-change confirmation dialogs know whether to offer rebind vs freeze.
+func (s *Server) hasCorraldAuthForRotation(ctx context.Context, ownerID, hostID int64, expectedFP string) bool {
+	if mgr := s.CorraldManager(); mgr == nil || !mgr.Available() {
 		return false
 	}
 	ch, err := s.store.CorraldHost(ctx, ownerID, hostID)
@@ -635,10 +659,33 @@ func (s *Server) hasActiveCorraldAuth(ctx context.Context, ownerID, hostID int64
 		return false
 	}
 	switch ch.State {
-	case "", gw.StateOff, gw.StateRebind, gw.StateRemoving, gw.StateRemovePending:
+	case "", gw.StateOff, gw.StateRemoving, gw.StateRemovePending:
 		return false
+	case gw.StateRebind:
+		return expectedFP != "" && ch.BoundFingerprint == expectedFP
 	default:
 		return true
+	}
+}
+
+// freezeCorraldOnHostKeyChanged immediately detaches and transitions corrald to
+// rebind when a target or jump host presents a changed SSH host key so
+// background corrald cannot keep running while waiting for user confirmation.
+func (s *Server) freezeCorraldOnHostKeyChanged(ctx context.Context, ownerID, hostID int64) {
+	if hostID <= 0 {
+		return
+	}
+	bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if mgr := s.CorraldManager(); mgr != nil {
+		mgr.DetachHost(hostID)
+	}
+	if ch, err := s.store.CorraldHost(bg, ownerID, hostID); err == nil {
+		switch ch.State {
+		case "", gw.StateOff, gw.StateRebind, gw.StateRemoving, gw.StateRemovePending:
+		default:
+			_ = s.store.MarkCorraldRebind(bg, hostID)
+		}
 	}
 }
 
@@ -708,6 +755,9 @@ func formatCorraldScopeItem(item string, zh bool) string {
 		"reads:env:HERDR_SOCKET_PATH":               {"herdr 套接字路径环境变量", "herdr socket path env"},
 		"reads:env:TMUX":                            {"tmux 会话环境变量", "tmux session env"},
 		"reads:env:TMUX_PANE":                       {"tmux 窗格环境变量", "tmux pane env"},
+		"reads:env:CORRAL_PARENT_PANE":              {"Corral 父窗格标识环境变量", "Corral parent pane env"},
+		"reads:env:CORRAL_PARENT_TERM":              {"Corral 父终端标识环境变量", "Corral parent terminal env"},
+		"reads:env:CORRAL_PARENT_SESSION":           {"Corral 父会话标识环境变量", "Corral parent session env"},
 		"reads:env:CORRAL_SIDE_COPY":                {"Corral 侧栏复制环境变量", "Corral side copy env"},
 		"reads:env:ANTHROPIC_BASE_URL":              {"Anthropic 接口地址环境变量", "Anthropic base URL env"},
 		"reads:env:ANTHROPIC_AUTH_TOKEN":            {"Anthropic 认证令牌存在性", "Anthropic auth token presence"},
@@ -724,6 +774,8 @@ func formatCorraldScopeItem(item string, zh bool) string {
 		"egress:codex-app-server":                   {"在网页上回答 Codex 的确认和提问", "answer Codex's approvals and questions from the web"},
 		"reads:opencode-service":                    {"查看 OpenCode 正在等你确认的操作和提问（并核对它的本机端口确实属于 OpenCode）", "see what OpenCode is waiting for you to approve or answer (and check its local port really belongs to OpenCode)"},
 		"egress:opencode-local":                     {"在网页上回答 OpenCode 的确认和提问", "answer OpenCode's approvals and questions from the web"},
+		"reads:agy-acp":                             {"查看 Antigravity ACP 会话状态与待确认请求", "see Antigravity ACP session status and pending requests"},
+		"egress:agy-acp":                            {"通过原生协议向 Antigravity ACP 发送消息和审批决定", "send messages and decisions to Antigravity ACP over native protocol"},
 		"budget:rss_mb":                             {"提高内存占用上限", "higher memory budget"},
 		"budget:disk_mb":                            {"提高磁盘占用上限", "higher disk budget"},
 		"budget:log_mb":                             {"提高日志大小上限", "higher log budget"},

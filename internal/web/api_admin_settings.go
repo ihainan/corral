@@ -237,6 +237,7 @@ func (s *Server) buildSystemStatus(refreshDisk bool) adminSystemStatusView {
 	if s.notifier != nil {
 		webhookPrefixes = s.notifier.WebhookPrefixes()
 	}
+	corraldMgr := s.CorraldManager()
 	return adminSystemStatusView{
 		Version:              Version,
 		Commit:               buildCommit(),
@@ -248,7 +249,7 @@ func (s *Server) buildSystemStatus(refreshDisk bool) adminSystemStatusView {
 		DiskUsageCalculating: diskCalculating,
 		OnlineSessions:       online,
 		CorraldEnabled:       !s.corraldAdminDisabled(),
-		CorraldAvailable:     s.corrald != nil && s.corrald.Available(),
+		CorraldAvailable:     corraldMgr != nil && corraldMgr.Available(),
 		WebhookPrefixes:      webhookPrefixes,
 		SSOConfigured:        s.oidc != nil,
 		SSOLastFailure:       s.lastSSOFailure(),
@@ -275,8 +276,8 @@ func (s *Server) applySystemSettingsSnapshot(ctx context.Context, prev, next res
 			_ = s.notifier.SetWebhookPrefixes(splitWebhookPrefixLines(next.webhookPrefixes))
 		}
 	}
-	if s.corrald != nil {
-		s.corrald.SetAdminDisabled(ctx, !next.corraldEnabled)
+	if mgr := s.CorraldManager(); mgr != nil {
+		mgr.SetAdminDisabled(ctx, !next.corraldEnabled)
 	}
 }
 

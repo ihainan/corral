@@ -31,10 +31,14 @@ func TestUnreadableCredentialMarksHostAndRefusesConnectCleanly(t *testing.T) {
 	mustStatus(t, r, http.StatusCreated, "create key host")
 	keyHostID := int64(r.json()["id"].(float64))
 
-	// Create an ask-password host (no stored credential).
-	r = a.do("POST", "/api/hosts", checkForm(srv.Addr.Port, map[string]any{"name": "box-ask", "auth": "ask", "password": ""}))
-	mustStatus(t, r, http.StatusCreated, "create ask host")
-	askHostID := int64(r.json()["id"].(float64))
+	// Seed a legacy ask-password host (no stored credential).
+	askSeed, err := h.store.CreateHost(t.Context(), &store.Host{
+		OwnerID: h.userID(a), Name: "box-ask", Address: "127.0.0.1", Port: srv.Addr.Port, Username: "alice", Auth: store.AuthAsk, Persistence: store.PersistTmux,
+	})
+	if err != nil {
+		t.Fatalf("seed legacy ask host: %v", err)
+	}
+	askHostID := askSeed.ID
 
 	// Swap the server vault to an unrelated key pair (neither matches original key).
 	vOther, err := vault.New(bytes.Repeat([]byte{0x91}, 32), bytes.Repeat([]byte{0x92}, 32))

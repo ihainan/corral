@@ -40,6 +40,7 @@ type Service struct {
 	devin       *DevinAdapter
 	ocBridge    *OpenCodeBridge
 	codexBridge *CodexBridge
+	acpBridge   *AgyACPBridge
 
 	watchMu    sync.Mutex
 	watchConns map[*daemon.Conn]*connWatchState
@@ -61,6 +62,7 @@ type ServiceOptions struct {
 	OpenCodeBridgeOpts            OpenCodeBridgeOptions
 	DevinAdapterOpts              DevinAdapterOptions
 	CodexSocketPathFn             func(codexHome string) string
+	AgyACPBridgeOpts              AgyACPBridgeOptions
 }
 
 // Attach constructs a default agent Service for srv and registers its RPC
@@ -215,6 +217,30 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 		SocketPathFn: opts.CodexSocketPathFn,
 	})
 
+	acpOpts := opts.AgyACPBridgeOpts
+	if acpOpts.StateDir == "" && layout != nil {
+		acpOpts.StateDir = layout.StateDir
+	}
+	if acpOpts.UID == 0 {
+		acpOpts.UID = valUID
+		if !acpOpts.CheckUID && opts.AgyACPBridgeOpts.StateDir == "" {
+			acpOpts.CheckUID = true
+		}
+	}
+	if acpOpts.Reader == nil {
+		acpOpts.Reader = loc.rd
+	}
+	if acpOpts.Perms == nil {
+		acpOpts.Perms = perms
+	}
+	if acpOpts.Emit == nil {
+		acpOpts.Emit = srv.EmitToGateways
+	}
+	if acpOpts.Logger == nil {
+		acpOpts.Logger = srv.Logger()
+	}
+	acpBridge := NewAgyACPBridge(acpOpts)
+
 	svc = &Service{
 		srv:         srv,
 		locator:     loc,
@@ -225,6 +251,7 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 		devin:       devinAdapter,
 		ocBridge:    ocBridge,
 		codexBridge: codexBridge,
+		acpBridge:   acpBridge,
 		watchConns:  make(map[*daemon.Conn]*connWatchState),
 		codexConns:  make(map[*daemon.Conn]*codexConnState),
 	}
@@ -246,12 +273,23 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 	srv.Register(proto.MethodDevinBind, daemon.MethodOptions{}, svc.handleDevinBind)
 	srv.Register(proto.MethodDevinPolicy, daemon.MethodOptions{}, svc.handleDevinPolicy)
 	srv.Register(proto.MethodCodexWatchThreads, daemon.MethodOptions{}, svc.handleCodexWatchThreads)
+	srv.Register(proto.MethodAgyACPList, daemon.MethodOptions{}, svc.handleAgyACPList)
+	srv.Register(proto.MethodAgyACPGet, daemon.MethodOptions{}, svc.handleAgyACPGet)
+	srv.Register(proto.MethodAgyACPPrompt, daemon.MethodOptions{Mutating: true}, svc.handleAgyACPPrompt)
+	srv.Register(proto.MethodAgyACPCancel, daemon.MethodOptions{}, svc.handleAgyACPCancel)
+	srv.Register(proto.MethodAgyACPSetModel, daemon.MethodOptions{}, svc.handleAgyACPSetModel)
+	srv.Register(proto.MethodAgyACPSetMode, daemon.MethodOptions{}, svc.handleAgyACPSetMode)
+	srv.Register(proto.MethodAgyACPSetEffort, daemon.MethodOptions{}, svc.handleAgyACPSetEffort)
+	srv.Register(proto.MethodAgyACPRetryAuth, daemon.MethodOptions{}, svc.handleAgyACPRetryAuth)
+	srv.Register(proto.MethodAgyACPClose, daemon.MethodOptions{Mutating: true}, svc.handleAgyACPClose)
 
 	srv.RegisterHealthCheck("locate", svc.healthLocate)
 	srv.RegisterHealthCheck("tails", svc.healthTails)
 	srv.RegisterHealthCheck("watch", svc.healthWatch)
 	srv.RegisterHealthCheck("pane.send", svc.healthPaneSend)
 	srv.RegisterHealthCheck("pane.answer", svc.healthPaneSend)
+	srv.RegisterHealthCheck("agy_acp", svc.healthAgyACP)
+	srv.RegisterReconciler(acpBridge.Reconcile)
 	srv.RegisterStateProvider("agent", svc)
 	srv.RegisterCloser(svc.close)
 	srv.OnGatewayDisconnect(devinAdapter.OnGatewayDisconnect)
@@ -291,6 +329,9 @@ func (s *Service) close() {
 	if s.codexBridge != nil {
 		s.codexBridge.Close()
 	}
+	if s.acpBridge != nil {
+		s.acpBridge.Stop()
+	}
 	if s.devin != nil {
 		s.devin.Close()
 	}
@@ -322,6 +363,108 @@ func (s *Service) OpenCodeBridge() *OpenCodeBridge { return s.ocBridge }
 
 // CodexBridge returns the service's underlying CodexBridge.
 func (s *Service) CodexBridge() *CodexBridge { return s.codexBridge }
+
+// AgyACPBridge returns the service's underlying AgyACPBridge.
+func (s *Service) AgyACPBridge() *AgyACPBridge { return s.acpBridge }
+
+func (s *Service) healthAgyACP(_ context.Context) string {
+	return "ok"
+}
+
+func (s *Service) handleAgyACPList(ctx context.Context, _ *daemon.Conn, _ json.RawMessage) (any, *proto.RPCError) {
+	if s.acpBridge == nil {
+		return proto.AgyACPListResult{Sessions: []proto.AgyACPSessionSnap{}}, nil
+	}
+	return proto.AgyACPListResult{Sessions: s.acpBridge.List(ctx)}, nil
+}
+
+func (s *Service) handleAgyACPGet(ctx context.Context, _ *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+	if s.acpBridge == nil {
+		return nil, &proto.RPCError{Code: proto.ErrNotSupported, Message: "agy_acp bridge unavailable"}
+	}
+	var p proto.AgyACPGetParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
+	}
+	return s.acpBridge.Get(ctx, p.SID)
+}
+
+func (s *Service) handleAgyACPPrompt(ctx context.Context, _ *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+	if s.acpBridge == nil {
+		return nil, &proto.RPCError{Code: proto.ErrNotSupported, Message: "agy_acp bridge unavailable"}
+	}
+	var p proto.AgyACPPromptParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
+	}
+	return s.acpBridge.Prompt(ctx, p)
+}
+
+func (s *Service) handleAgyACPCancel(ctx context.Context, _ *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+	if s.acpBridge == nil {
+		return nil, &proto.RPCError{Code: proto.ErrNotSupported, Message: "agy_acp bridge unavailable"}
+	}
+	var p proto.AgyACPCancelParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
+	}
+	return s.acpBridge.Cancel(ctx, p)
+}
+
+func (s *Service) handleAgyACPSetModel(ctx context.Context, _ *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+	if s.acpBridge == nil {
+		return nil, &proto.RPCError{Code: proto.ErrNotSupported, Message: "agy_acp bridge unavailable"}
+	}
+	var p proto.AgyACPSetModelParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
+	}
+	return s.acpBridge.SetModel(ctx, p)
+}
+
+func (s *Service) handleAgyACPSetMode(ctx context.Context, _ *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+	if s.acpBridge == nil {
+		return nil, &proto.RPCError{Code: proto.ErrNotSupported, Message: "agy_acp bridge unavailable"}
+	}
+	var p proto.AgyACPSetModeParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
+	}
+	return s.acpBridge.SetMode(ctx, p)
+}
+
+func (s *Service) handleAgyACPSetEffort(ctx context.Context, _ *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+	if s.acpBridge == nil {
+		return nil, &proto.RPCError{Code: proto.ErrNotSupported, Message: "agy_acp bridge unavailable"}
+	}
+	var p proto.AgyACPSetEffortParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
+	}
+	return s.acpBridge.SetEffort(ctx, p)
+}
+
+func (s *Service) handleAgyACPRetryAuth(ctx context.Context, _ *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+	if s.acpBridge == nil {
+		return nil, &proto.RPCError{Code: proto.ErrNotSupported, Message: "agy_acp bridge unavailable"}
+	}
+	var p proto.AgyACPRetryAuthParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
+	}
+	return s.acpBridge.RetryAuth(ctx, p)
+}
+
+func (s *Service) handleAgyACPClose(ctx context.Context, _ *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+	if s.acpBridge == nil {
+		return nil, &proto.RPCError{Code: proto.ErrNotSupported, Message: "agy_acp bridge unavailable"}
+	}
+	var p proto.AgyACPCloseParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
+	}
+	return s.acpBridge.CloseSession(ctx, p)
+}
 
 func (s *Service) handleDevinPrecheck(_ context.Context, c *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
 	if s.devin == nil {

@@ -37,6 +37,11 @@ import {
   whenText,
 } from './pageText'
 
+function formatUserAuditAction(action: string): string {
+  if (/^host[_.-]?observer\b/i.test(action.trim())) return t('admin.audit.hostObserver')
+  return auditAction(action)
+}
+
 // F. Delete user confirmation dialog (requires typing exact username).
 
 export function DeleteUserDialog({
@@ -194,22 +199,25 @@ export function ForbidPasswordConfirmDialog({
 }: {
   impact: SavedPasswordImpact
   onClose: () => void
-  onConfirm: () => Promise<void>
+  onConfirm: (disconnectActiveSessions: boolean) => Promise<void>
 }) {
   const [busy, setBusy] = useState(false)
+  const [disconnectActive, setDisconnectActive] = useState(false)
   const [error, setError] = useState('')
   const submit = async () => {
     if (busy) return
     setBusy(true)
     setError('')
     try {
-      await onConfirm()
+      await onConfirm(disconnectActive)
       onClose()
     } catch (err) {
       setError(errorText(err))
       setBusy(false)
     }
   }
+  const downstreamCount = impact.downstream_blocked_count ?? 0
+  const activeSessions = impact.active_session_count ?? 0
   return (
     <Dialog
       title={t('admin.security.forbidPwConfirmTitle')}
@@ -255,6 +263,26 @@ export function ForbidPasswordConfirmDialog({
               </ul>
             </div>
           )}
+          {downstreamCount > 0 && (
+            <p className="hint">{t('admin.security.forbidPwDownstream', { n: downstreamCount })}</p>
+          )}
+          {activeSessions > 0 && (
+            <p className="hint">{t('admin.security.forbidPwActiveSessions', { n: activeSessions })}</p>
+          )}
+          <div className="alert-checks">
+            <label>
+              <input
+                type="checkbox"
+                checked={disconnectActive}
+                disabled={busy}
+                onChange={(e) => setDisconnectActive(e.target.checked)}
+              />
+              <span>
+                {t('admin.security.forbidPwDisconnectActive')}
+                <small>{t('admin.security.forbidPwDisconnectActiveHint')}</small>
+              </span>
+            </label>
+          </div>
         </>
       )}
       {error && <p className="err" role="alert">{error}</p>}
@@ -409,13 +437,21 @@ export function SecurityPolicyRows({
       <ForbidPasswordConfirmDialog
         impact={impact}
         onClose={() => onDialog(null)}
-        onConfirm={async () => {
-          const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: true })
+        onConfirm={async (disconnectActive) => {
+          const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', {
+            forbid_saved_password: true,
+            disconnect_active_sessions: disconnectActive,
+          })
           commitPolicy(updated)
           patchBoot({ forbid_saved_password: true })
           if (mountedRef.current) {
             const clearedN = updated.cleared?.hosts_cleared ?? 0
-            toast(clearedN > 0 ? t('admin.security.forbidPwClearedDone', { n: clearedN }) : t('admin.security.forbidPwDone'))
+            const discN = updated.cleared?.disconnected_sessions ?? 0
+            if (clearedN > 0 && discN > 0) {
+              toast(t('admin.security.forbidPwClearedDisconnected', { n: clearedN, s: discN }))
+            } else {
+              toast(clearedN > 0 ? t('admin.security.forbidPwClearedDone', { n: clearedN }) : t('admin.security.forbidPwDone'))
+            }
           }
         }}
       />,
@@ -595,8 +631,11 @@ export function SecurityPolicyPanel({
       <ForbidPasswordConfirmDialog
         impact={impact}
         onClose={() => onDialog(null)}
-        onConfirm={async () => {
-          const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', { forbid_saved_password: true })
+        onConfirm={async (disconnectActive) => {
+          const updated = await api<AdminSecurityPolicy>('PUT', '/api/admin/security-policy', {
+            forbid_saved_password: true,
+            disconnect_active_sessions: disconnectActive,
+          })
           policyRef.current = updated
           setPolicy(updated)
           setFailed(false)
@@ -604,7 +643,12 @@ export function SecurityPolicyPanel({
           onPolicyChange?.(updated)
           patchBoot({ forbid_saved_password: true })
           const clearedN = updated.cleared?.hosts_cleared ?? 0
-          toast(clearedN > 0 ? t('admin.security.forbidPwClearedDone', { n: clearedN }) : t('admin.security.forbidPwDone'))
+          const discN = updated.cleared?.disconnected_sessions ?? 0
+          if (clearedN > 0 && discN > 0) {
+            toast(t('admin.security.forbidPwClearedDisconnected', { n: clearedN, s: discN }))
+          } else {
+            toast(clearedN > 0 ? t('admin.security.forbidPwClearedDone', { n: clearedN }) : t('admin.security.forbidPwDone'))
+          }
         }}
       />,
     )
@@ -964,7 +1008,7 @@ export function UserDetailAside({
                   return (
                     <li key={e.id} className="admin-aside-audit-item">
                       <div className="admin-aside-audit-top">
-                        <span className="admin-aside-audit-act">{auditAction(e.action)}</span>
+                        <span className="admin-aside-audit-act">{formatUserAuditAction(e.action)}</span>
                         <span className="tnum desk-dim" title={formatDateTime(e.ts * 1000)}>
                           {whenText(e.ts)}
                         </span>
@@ -1283,7 +1327,7 @@ export function AdminUserDetailPage({ id }: { id: number }) {
                       return (
                         <tr key={e.id}>
                           <td className="tnum desk-dim" title={formatDateTime(e.ts * 1000)}>{shortDateTime(e.ts)}</td>
-                          <td title={e.action}>{auditAction(e.action)}</td>
+                          <td title={`${formatUserAuditAction(e.action)} (${e.action})`}>{formatUserAuditAction(e.action)}</td>
                           <td title={[e.target, ...auditDetail(e.detail, true)].filter(Boolean).join('\n')}>
                             {[target, det.join(' · ')].filter(Boolean).join(' · ') || '—'}
                           </td>
@@ -1300,7 +1344,7 @@ export function AdminUserDetailPage({ id }: { id: number }) {
                     return (
                       <li className="admin-card" key={e.id}>
                         <div className="admin-card-top">
-                          <span className="admin-card-title">{auditAction(e.action)}</span>
+                          <span className="admin-card-title">{formatUserAuditAction(e.action)}</span>
                           <span className="tnum desk-dim">{shortDateTime(e.ts)}</span>
                         </div>
                         <dl className="admin-card-meta">

@@ -27,6 +27,7 @@ import (
 	"github.com/ihainan/corral/internal/auth"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
+	"github.com/ihainan/corral/internal/vault"
 )
 
 const (
@@ -448,6 +449,11 @@ func (s *Server) forwardPolicyBlocked(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "Two-step sign-in or password update is required before using this forwarded port.", http.StatusForbidden)
 }
 
+var (
+	errHostInteractiveAuth = errors.New("this host requires interactive sign-in")
+	errHostKeyUntrusted    = errors.New("connect to this host once from a terminal first to verify its host key")
+)
+
 // forwardConn returns an SSH connection to the forward's host, with a
 // reference held until release: a running terminal session's connection when
 // there is one, otherwise a connection opened with the stored credential and
@@ -461,20 +467,28 @@ func (s *Server) forwardPolicyBlocked(w http.ResponseWriter, r *http.Request) {
 // terminal opened before an edit is not borrowed, and a pooled connection of
 // an older connection version is replaced.
 func (s *Server) forwardConn(ctx context.Context, f *store.Forward) (*fwdConn, error) {
-	h, err := s.store.Host(ctx, f.OwnerID, f.HostID)
+	return s.hostSSHConn(ctx, f.OwnerID, f.HostID, f.Kind == store.KindCode)
+}
+
+// hostSSHConn returns an SSH connection to (ownerID, hostID) with a reference
+// held until s.fwd.release(fc). Unless dedicated is true, a running terminal
+// session matching the host's current settings is borrowed first; otherwise a
+// pooled connection is acquired or dialed under hostGate, netguard, pinned host
+// key verification, jump host resolution, and ConnVersion checks.
+func (s *Server) hostSSHConn(ctx context.Context, ownerID, hostID int64, dedicated bool) (*fwdConn, error) {
+	h, err := s.store.Host(ctx, ownerID, hostID)
 	if err != nil {
 		return nil, err
 	}
 	cfg := hostConfig(h)
-	for _, sess := range s.terms.Running(f.OwnerID, f.HostID) {
-		if f.Kind == store.KindCode {
-			break
-		}
-		if baseHostConfig(sess.HostConfig) == cfg {
-			return s.fwd.borrow(sess.Client())
+	if !dedicated {
+		for _, sess := range s.terms.Running(ownerID, hostID) {
+			if baseHostConfig(sess.HostConfig) == cfg {
+				return s.fwd.borrow(sess.Client())
+			}
 		}
 	}
-	key := [2]int64{f.OwnerID, f.HostID}
+	key := [2]int64{ownerID, hostID}
 	for range 3 {
 		// The dial is shared by every request waiting for it, so it does not
 		// end with the request that started it; revocation cancels it.
@@ -490,7 +504,7 @@ func (s *Server) forwardConn(ctx context.Context, f *store.Forward) (*fwdConn, e
 			cancel()
 			return fc, nil
 		case lead:
-			client, version, err := s.dialForward(dctx, f.OwnerID, f.HostID)
+			client, version, err := s.dialForward(dctx, ownerID, hostID)
 			cancel()
 			return s.fwd.finishDial(d, client, version, err)
 		}
@@ -526,8 +540,16 @@ func (s *Server) dialForward(ctx context.Context, ownerID, hostID int64) (*ssh.C
 	if err != nil {
 		return nil, 0, err
 	}
+	if h.Auth == store.AuthAsk || h.CredentialID == nil {
+		return nil, 0, errHostInteractiveAuth
+	}
 	t, err := s.storedTarget(ctx, h)
 	if err != nil {
+		if !errors.Is(err, vault.ErrDecrypt) && jumpProblem(err) == "" {
+			if _, kerr := s.store.HostKey(ctx, h.OwnerID, h.ID); errors.Is(kerr, store.ErrNotFound) {
+				return nil, 0, errHostKeyUntrusted
+			}
+		}
 		return nil, 0, err
 	}
 	dialed, err := sshx.Dial(ctx, s.guard, *t)

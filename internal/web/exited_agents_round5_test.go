@@ -224,7 +224,7 @@ echo started`
 			if err != nil {
 				t.Fatalf("terms.Get: %v", err)
 			}
-			sess.Persistence = store.PersistTmux
+			sess.SetPersistence(store.PersistTmux)
 			sess.TmuxSession = "dev"
 			sess.HostConfig = "cfg-f3"
 			sess.SetTmuxIdentity("$0", "555", "/tmp/tmux-f3.sock")

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { GitFork, RotateCw, TriangleAlert } from 'lucide-react'
+import { Check, Copy, GitBranch, GitFork, RotateCw, TriangleAlert } from 'lucide-react'
 import { ApiError, errorText } from '../api'
-import { Dialog } from '../components/ui'
-import { t, type I18nKey } from '../i18n'
+import { Dialog, MenuLayer, copyText, useToast, type MenuItem } from '../components/ui'
+import { getLang, hasKey, t, type I18nKey } from '../i18n'
 import { fetchHostWorktrees } from './worktreeCache'
 import {
   classifyWorktreeFailure,
@@ -17,14 +17,20 @@ import {
 } from './worktreeLogic'
 
 export interface WorktreePickerDialogProps {
-  sessionId: string
+  sessionId?: string
   hostId: number
+  preferHostApi?: boolean
   initialDir: string
   runningAgents: readonly RunningAgentRef[]
   onSelect: (path: string) => void
   onClose: () => void
   returnFocus?: () => HTMLElement | null
   loadWorktrees?: (dir: string, opts?: { force?: boolean; signal?: AbortSignal }) => Promise<GitWorktreesResponse>
+}
+
+function trOr(key: string, zhFallback: string, enFallback: string): string {
+  if (hasKey(key)) return t(key as I18nKey)
+  return getLang().startsWith('zh') ? zhFallback : enFallback
 }
 
 interface PickerErrorState {
@@ -60,6 +66,29 @@ function rowTitle(row: WorktreeRowView): string {
 }
 
 function formatFailure(kind: WorktreeErrorKind, rawErr?: unknown): PickerErrorState {
+  const code = rawErr instanceof ApiError ? rawErr.code : undefined
+  if (code === 'interactive_auth_required' || code === 'auth_interactive_required') {
+    return {
+      kind: 'failed',
+      message: trOr(
+        'dirPicker.errInteractiveAuth',
+        '此主机需要交互式认证，请先在终端连接一次后再浏览。',
+        'Interactive authentication is required; connect to this host in a terminal first.',
+      ),
+      retryable: false,
+    }
+  }
+  if (code === 'host_key_untrusted' || code === 'host_key_unverified') {
+    return {
+      kind: 'failed',
+      message: trOr(
+        'dirPicker.errHostKeyUntrusted',
+        '此主机指纹尚未信任，请先在终端连接一次确认指纹。',
+        'Host key is not trusted yet; connect once in a terminal to verify its fingerprint.',
+      ),
+      retryable: false,
+    }
+  }
   const keyMap: Record<Exclude<WorktreeErrorKind, 'failed'>, I18nKey> = {
     nodir: 'worktree.err.nodir',
     nogit: 'worktree.err.nogit',
@@ -80,6 +109,7 @@ function formatFailure(kind: WorktreeErrorKind, rawErr?: unknown): PickerErrorSt
 export function WorktreePickerDialog({
   sessionId,
   hostId,
+  preferHostApi = false,
   initialDir,
   runningAgents,
   onSelect,
@@ -87,12 +117,25 @@ export function WorktreePickerDialog({
   returnFocus,
   loadWorktrees,
 }: WorktreePickerDialogProps) {
+  const toast = useToast()
   const [data, setData] = useState<GitWorktreesResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<PickerErrorState | null>(null)
   const [selectedPath, setSelectedPath] = useState<string>('')
+  const [ctxMenu, setCtxMenu] = useState<{ row: WorktreeRowView; anchor: DOMRect; trigger: HTMLElement | null } | null>(null)
   const seq = useRef(0)
   const rowRefs = useRef<(HTMLButtonElement | null)[]>([])
+  const longPressRef = useRef<{ timer: number; x: number; y: number } | null>(null)
+  const suppressClickRef = useRef(false)
+
+  const clearLongPress = useCallback(() => {
+    if (longPressRef.current) {
+      window.clearTimeout(longPressRef.current.timer)
+      longPressRef.current = null
+    }
+  }, [])
+
+  useEffect(() => () => clearLongPress(), [clearLongPress])
 
   const doLoad = useCallback(
     async (force = false) => {
@@ -103,7 +146,7 @@ export function WorktreePickerDialog({
       try {
         const res = loadWorktrees
           ? await loadWorktrees(dir, { force })
-          : await fetchHostWorktrees(sessionId, hostId, dir, { force })
+          : await fetchHostWorktrees(preferHostApi && hostId > 0 ? undefined : sessionId, hostId, dir, { force })
         if (n !== seq.current) return
         if (!res.repo) {
           setData(null)
@@ -266,8 +309,58 @@ export function WorktreePickerDialog({
                     (selected ? ' is-active' : '') +
                     (!row.selectable ? ' is-disabled' : '')
                   }
-                  onClick={() => row.selectable && setSelectedPath(row.path)}
+                  onContextMenu={(e) => {
+                    if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                    e.preventDefault()
+                    e.stopPropagation()
+                    if (row.selectable) setSelectedPath(row.path)
+                    setCtxMenu({
+                      row,
+                      anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                      trigger: e.currentTarget,
+                    })
+                  }}
+                  onClick={() => {
+                    if (suppressClickRef.current) { suppressClickRef.current = false; return }
+                    if (row.selectable) setSelectedPath(row.path)
+                  }}
                   onDoubleClick={() => row.selectable && confirm(row.path)}
+                  onTouchStart={(e) => {
+                    if (e.touches.length !== 1) {
+                      clearLongPress()
+                      return
+                    }
+                    const touch = e.touches[0]
+                    const targetEl = e.currentTarget
+                    const x = touch.clientX
+                    const y = touch.clientY
+                    clearLongPress()
+                    suppressClickRef.current = false
+                    const timer = window.setTimeout(() => {
+                      longPressRef.current = null
+                      suppressClickRef.current = true
+                      if (row.selectable) setSelectedPath(row.path)
+                      setCtxMenu({
+                        row,
+                        anchor: new DOMRect(x, y, 0, 0),
+                        trigger: targetEl,
+                      })
+                    }, 500)
+                    longPressRef.current = { timer, x, y }
+                  }}
+                  onTouchMove={(e) => {
+                    const lp = longPressRef.current
+                    if (!lp || e.touches.length !== 1) {
+                      clearLongPress()
+                      return
+                    }
+                    const touch = e.touches[0]
+                    if (Math.hypot(touch.clientX - lp.x, touch.clientY - lp.y) > 8) {
+                      clearLongPress()
+                    }
+                  }}
+                  onTouchEnd={clearLongPress}
+                  onTouchCancel={clearLongPress}
                 >
                   <GitFork size={16} className="wt-picker-row-ic" aria-hidden="true" />
                   <span className="wt-picker-row-body">
@@ -327,6 +420,47 @@ export function WorktreePickerDialog({
           </div>
         </div>
       </div>
+      {ctxMenu && (
+        <MenuLayer
+          label={rowTitle(ctxMenu.row) || ctxMenu.row.path}
+          heading={rowTitle(ctxMenu.row) || ctxMenu.row.path}
+          anchor={ctxMenu.anchor}
+          at="point"
+          sheet={false}
+          trigger={() => ctxMenu.trigger}
+          items={[
+            ctxMenu.row.selectable
+              ? {
+                  label: t('worktree.picker.select'),
+                  icon: <Check size={16} />,
+                  onSelect: () => confirm(ctxMenu.row.path),
+                }
+              : null,
+            {
+              label: t('convo.path.copy'),
+              icon: <Copy size={16} />,
+              separator: ctxMenu.row.selectable,
+              onSelect: () => {
+                void copyText(ctxMenu.row.path).then((ok) => {
+                  if (ok) toast(t('common.copied'))
+                })
+              },
+            },
+            ctxMenu.row.branch
+              ? {
+                  label: trOr('worktree.copyBranch', '复制分支名', 'Copy branch'),
+                  icon: <GitBranch size={16} />,
+                  onSelect: () => {
+                    void copyText(ctxMenu.row.branch!).then((ok) => {
+                      if (ok) toast(t('common.copied'))
+                    })
+                  },
+                }
+              : null,
+          ].filter(Boolean) as MenuItem[]}
+          onClose={() => setCtxMenu(null)}
+        />
+      )}
     </Dialog>
   )
 }

@@ -9,6 +9,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/ihainan/corral/internal/convo"
 )
 
 // A Codex pane's name for what it does. Codex titles its terminal
@@ -180,9 +182,32 @@ func codexTitleParts(agent, title, cwd string) (thread string, bare bool) {
 	}
 	if i := strings.LastIndex(t, " | "); i > 0 && isProject(strings.TrimSpace(t[i+3:])) {
 		if name := strings.TrimSpace(t[:i]); name != "" {
+			hasWord := false
+			for _, r := range name {
+				if unicode.IsLetter(r) {
+					hasWord = true
+					break
+				}
+			}
+			if hasWord && convo.IsFollowUpPrompt(name) {
+				// Terse conversational follow-up (e.g. "做吧 | project") should
+				// not stand in as thread title; look up real title instead.
+				return "", true
+			}
 			return name, false
 		}
 		return "", true
+	}
+	low := strings.ToLower(t)
+	if low == "codex" || low == "codex cli" {
+		return "", true
+	}
+	if strings.HasPrefix(low, "codex · ") || strings.HasPrefix(low, "codex - ") || strings.HasPrefix(low, "codex | ") {
+		if cleaned, isBare := convo.CleanTerminalAgentTitle(agent, t); isBare {
+			return "", true
+		} else if cleaned != "" {
+			return cleaned, false
+		}
 	}
 	return "", false
 }
@@ -206,12 +231,15 @@ func isAgyAgent(agent string) bool {
 }
 
 // codexName: the name a thread is shown by, of what Codex's database has
-// of it — its name, else its title, else its first message: the first line
-// with words in it, without the placeholders of images and the like, cut
+// of it — its explicit name, else its title, else its first message: cleaned
+// of image placeholders, upload paths, and terse follow-ups ("做吧"), cut
 // short. "" where none has any.
 func codexName(name, title, first string) string {
-	for _, s := range []string{name, title, first} {
-		if c := cleanCodexName(s); c != "" {
+	if c := cleanCodexName(name); c != "" && !convo.IsGenericGeneratedTitle(c) {
+		return c
+	}
+	for _, s := range []string{title, first} {
+		if c := cleanCodexPromptName(s); c != "" {
 			return c
 		}
 	}
@@ -222,6 +250,7 @@ var codexPlaceholder = regexp.MustCompile(`\[(?:Image #\d+|external [^\]\n]{0,80
 
 func cleanCodexName(s string) string {
 	s = codexPlaceholder.ReplaceAllString(s, " ")
+	s = reUploadPath.ReplaceAllString(s, " ")
 	for _, line := range strings.Split(s, "\n") {
 		line = strings.Join(strings.FieldsFunc(line, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }), " ")
 		if line == "" {
@@ -232,6 +261,34 @@ func cleanCodexName(s string) string {
 			line = strings.TrimSpace(string(r[:codexNameRunes-1])) + "…"
 		}
 		return line
+	}
+	return ""
+}
+
+func cleanCodexPromptName(s string) string {
+	s = codexPlaceholder.ReplaceAllString(s, " ")
+	s = reUploadPath.ReplaceAllString(s, " ")
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.Join(strings.FieldsFunc(line, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }), " ")
+		if line == "" {
+			continue
+		}
+		cleaned := convo.CleanPromptTitle(line)
+		if cleaned == "" || convo.IsGenericGeneratedTitle(cleaned) {
+			continue
+		}
+		// Keep original punctuation on the cleaned line when CleanPromptTitle
+		// accepted it (preserves e.g. trailing "。"), while ensuring upload
+		// paths and handoff envelopes are still unwrapped.
+		out := line
+		if len(cleaned) < len(line) && !strings.HasPrefix(line, cleaned) {
+			out = cleaned
+		}
+		if utf8.RuneCountInString(out) > codexNameRunes {
+			r := []rune(out)
+			out = strings.TrimSpace(string(r[:codexNameRunes-1])) + "…"
+		}
+		return out
 	}
 	return ""
 }

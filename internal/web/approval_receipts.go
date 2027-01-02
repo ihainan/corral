@@ -1013,13 +1013,10 @@ func (s *Server) checkLogCallOutcomeMock(ctx context.Context, req logReceiptConf
 func (s *Server) apiListApprovalReceipts(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	id := r.PathValue("id")
-	sess, err := s.terms.Get(u.ID, id)
+	sess, err := s.resolveWorkSessionShared(u.ID, id)
 	if err != nil {
-		sess, err = s.terms.GetShared(u.ID, id)
-		if err != nil {
-			writeError(w, http.StatusNotFound, "not_found", "no such session")
-			return
-		}
+		writeError(w, http.StatusNotFound, "not_found", "no such session")
+		return
 	}
 	pane := strings.TrimSpace(r.URL.Query().Get("pane"))
 	agentSession := strings.TrimSpace(r.URL.Query().Get("agent_session"))

@@ -289,6 +289,11 @@ export type HostCheck = {
   login_tested: boolean
   open?: boolean
   installed?: 'added' | 'present'
+  created_credential_id?: number
+  generated_key_name?: string
+  generated_public_key_fp?: string
+  orphan_key_possible?: boolean
+  operation_id?: string
   capabilities?: HostCapabilities
   diagnostics?: HostDiagnostics
   jump_host_id?: number

@@ -80,6 +80,7 @@ type pendingPermEntry struct {
 	externalKey       string
 	externalValidate  func(params proto.PermissionDecideParams) error
 	externalRespond   func(params proto.PermissionDecideParams) error
+	submitting        bool
 	customDecide      func(params proto.PermissionDecideParams) (out json.RawMessage, marker string, rpcErr *proto.RPCError)
 	onCommitDecision  func(params proto.PermissionDecideParams, behavior string) *proto.RPCError
 	onResolved        func(info proto.PermissionRequestInfo, reason, behavior string)
@@ -701,7 +702,8 @@ func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto
 	}
 
 	if entry.externalRespond != nil {
-		if !entry.expiresAt.IsZero() && !r.nowFn().Before(entry.expiresAt) {
+		isAgyACP := proto.NormalizePermissionAgentKind(entry.info.AgentKind) == proto.PermissionAgentAgyACP
+		if !isAgyACP && !entry.expiresAt.IsZero() && !r.nowFn().Before(entry.expiresAt) {
 			info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
 				Action: proto.PermissionActionRelease,
 				Reason: proto.PermissionReasonTimeout,
@@ -709,6 +711,10 @@ func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto
 			r.mu.Unlock()
 			r.logAndEmitResolved(info, proto.PermissionReasonTimeout, "")
 			return nil, alreadyResolvedRPCError(proto.PermissionReasonTimeout)
+		}
+		if isAgyACP && entry.submitting {
+			r.mu.Unlock()
+			return nil, &proto.RPCError{Code: proto.ErrInProgress, Message: "permission decision already submitting"}
 		}
 		if entry.externalValidate != nil {
 			validate := entry.externalValidate
@@ -726,7 +732,7 @@ func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto
 				}
 				return nil, &proto.RPCError{Code: proto.ErrNotFound, Message: "permission request not found"}
 			}
-			if !entry.expiresAt.IsZero() && !r.nowFn().Before(entry.expiresAt) {
+			if !isAgyACP && !entry.expiresAt.IsZero() && !r.nowFn().Before(entry.expiresAt) {
 				info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
 					Action: proto.PermissionActionRelease,
 					Reason: proto.PermissionReasonTimeout,
@@ -735,9 +741,83 @@ func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto
 				r.logAndEmitResolved(info, proto.PermissionReasonTimeout, "")
 				return nil, alreadyResolvedRPCError(proto.PermissionReasonTimeout)
 			}
+			if isAgyACP && entry.submitting {
+				r.mu.Unlock()
+				return nil, &proto.RPCError{Code: proto.ErrInProgress, Message: "permission decision already submitting"}
+			}
 		}
+
 		info := entry.info
 		respond := entry.externalRespond
+		behavior := strings.TrimSpace(params.Behavior)
+
+		if isAgyACP {
+			// Antigravity ACP: keep entry pending in SUBMITTING state until the
+			// worker socket confirms the response was written to `agy acp`.
+			entry.submitting = true
+			r.mu.Unlock()
+
+			err := respond(params)
+
+			r.mu.Lock()
+			cur, stillPending := r.pending[id]
+			if err != nil {
+				if stillPending && cur == entry {
+					cur.submitting = false
+				}
+				var rpcErr *proto.RPCError
+				isAlready := errors.Is(err, errExternalAlreadyTerminal) ||
+					(errors.As(err, &rpcErr) && (rpcErr.Code == proto.ErrAlreadyResolved || rpcErr.Code == proto.ErrNotFound))
+				if isAlready {
+					reason := proto.PermissionReasonClosed
+					if errors.Is(err, errExternalAlreadyTerminal) {
+						reason = proto.PermissionReasonTerminal
+					} else if rpcErr != nil && rpcErr.Message != "" {
+						reason = rpcErr.Message
+					}
+					if stillPending && cur == entry {
+						info = r.finishLocked(id, entry, proto.PermissionRegisterResult{
+							Action: proto.PermissionActionRelease,
+							Reason: reason,
+						}, reason, "")
+						r.mu.Unlock()
+						r.logAndEmitResolved(info, reason, "")
+						return nil, alreadyResolvedRPCError(reason)
+					}
+					r.mu.Unlock()
+					return nil, alreadyResolvedRPCError(reason)
+				}
+				r.mu.Unlock()
+				if r.log != nil {
+					r.log.Warn("agy_acp permission respond failed without confirmation", "id", id, "error", err.Error())
+				}
+				return nil, &proto.RPCError{Code: proto.ErrInternal, Message: err.Error(), Retryable: true}
+			}
+
+			shouldEmit := false
+			if stillPending && cur == entry {
+				if entry.expireTimer != nil {
+					entry.expireTimer.Stop()
+					entry.expireTimer = nil
+				}
+				delete(r.pending, id)
+				if entry.externalKey != "" {
+					delete(r.byExternalKey, entry.externalKey)
+				}
+				r.recordResolvedLocked(id, info.TranscriptPath, info.SessionID, "", proto.PermissionReasonCorral, behavior)
+				shouldEmit = true
+			}
+			r.mu.Unlock()
+			if shouldEmit {
+				r.logAndEmitDecided(info, behavior)
+			}
+			return &proto.PermissionDecideResult{
+				OK:         true,
+				ID:         id,
+				ResolvedBy: proto.PermissionReasonCorral,
+			}, nil
+		}
+
 		if entry.expireTimer != nil {
 			entry.expireTimer.Stop()
 			entry.expireTimer = nil
@@ -748,7 +828,6 @@ func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto
 		}
 		r.mu.Unlock()
 
-		behavior := strings.TrimSpace(params.Behavior)
 		if err := respond(params); err != nil {
 			reason := proto.PermissionReasonDisconnected
 			if errors.Is(err, errExternalAlreadyTerminal) {
@@ -1019,6 +1098,10 @@ func (r *PermissionRegistry) Release(params proto.PermissionReleaseParams) (*pro
 		}
 		return nil, &proto.RPCError{Code: proto.ErrNotFound, Message: "permission request not found"}
 	}
+	if proto.NormalizePermissionAgentKind(entry.info.AgentKind) == proto.PermissionAgentAgyACP {
+		r.mu.Unlock()
+		return nil, &proto.RPCError{Code: proto.ErrNotSupported, Message: "agy_acp permission requests cannot be released to terminal"}
+	}
 	// Round 3 §5: For Devin requests carrying scope/gateway ownership, refuse
 	// cross-scope or cross-gateway release attempts from unrelated gateways.
 	if proto.NormalizePermissionAgentKind(entry.info.AgentKind) == proto.PermissionAgentDevin {
@@ -1143,9 +1226,10 @@ func (r *PermissionRegistry) RegisterExternalWithTTL(
 		return "", false
 	}
 
+	isAgyACP := proto.NormalizePermissionAgentKind(info.AgentKind) == proto.PermissionAgentAgyACP
 	now := r.nowFn()
 	var expiresAt time.Time
-	if ttl > 0 {
+	if !isAgyACP && ttl > 0 {
 		expiresAt = now.Add(ttl)
 		info.ExpiresAtMs = expiresAt.UnixMilli()
 	} else {
@@ -1161,18 +1245,32 @@ func (r *PermissionRegistry) RegisterExternalWithTTL(
 		r.mu.Unlock()
 		return existingID, true
 	}
-	if len(r.pending)+r.admitted >= r.maxPending {
+	pendingCap := r.maxPending
+	if isAgyACP {
+		// Agy ACP has no terminal fallback, so never overflow-evict under the
+		// normal terminal-hook cap (keep a generous safety ceiling).
+		pendingCap = max(r.maxPending*4, 128)
+	}
+	if len(r.pending)+r.admitted >= pendingCap {
 		r.mu.Unlock()
 		if r.log != nil {
-			r.log.Warn("external permission request rejected: pending cap reached", "agent_kind", info.AgentKind, "tool", info.ToolName, "cap", r.maxPending)
+			r.log.Warn("external permission request rejected: pending cap reached", "agent_kind", info.AgentKind, "tool", info.ToolName, "cap", pendingCap)
 		}
 		return "", false
 	}
 	id := daemon.RandomHex(16)
+	if isAgyACP && strings.TrimSpace(info.ID) != "" {
+		cand := strings.TrimSpace(info.ID)
+		if _, collision := r.pending[cand]; !collision {
+			id = cand
+		}
+	}
 	info.ID = id
 	info.ToolName = strings.TrimSpace(info.ToolName)
 	info.SessionID = strings.TrimSpace(info.SessionID)
-	info.CreatedAtMs = now.UnixMilli()
+	if info.CreatedAtMs <= 0 {
+		info.CreatedAtMs = now.UnixMilli()
+	}
 	ent := &pendingPermEntry{
 		info:             info,
 		expiresAt:        expiresAt,
@@ -1180,7 +1278,7 @@ func (r *PermissionRegistry) RegisterExternalWithTTL(
 		externalValidate: validate,
 		externalRespond:  respond,
 	}
-	if ttl > 0 {
+	if !isAgyACP && ttl > 0 {
 		ent.expireTimer = time.AfterFunc(ttl, func() {
 			r.expireExternal(id, ent)
 		})

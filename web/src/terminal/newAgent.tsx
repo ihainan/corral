@@ -1,29 +1,69 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type HTMLAttributes, type KeyboardEvent } from 'react'
-import { Bot, Check, ChevronDown, Copy, Download, Folder, GitFork, History, Plus, RefreshCw, RotateCw, Search, X } from 'lucide-react'
-import { api, ApiError, authGen, errorText, type Host, type SessionInfo } from '../api'
+import { createPortal } from 'react-dom'
+import { ArrowLeft, Bot, Check, ChevronDown, Copy, Download, Folder, Gauge, GitBranch, GitFork, History, Lightbulb, Monitor, MoreHorizontal, Plus, RefreshCw, RotateCw, Search, Shield, X } from 'lucide-react'
+import { api, ApiError, authGen, errorText, type DiscoveredShell, type Host, type HostChoices, type SessionInfo } from '../api'
 import { createMuxSession } from '../connect'
-import { effortName, formatShortDate, t } from '../i18n'
-import { Confirm, copyText, Dialog, Menu, useToast, type MenuItem } from '../components/ui'
+
+function localRandomUUID(): string {
+  const c = globalThis.crypto
+  if (typeof c?.randomUUID === 'function') return c.randomUUID()
+  if (typeof c?.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16)
+    c.getRandomValues(bytes)
+    bytes[6] = (bytes[6] & 0x0f) | 0x40
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (ch) => {
+    const r = (Math.random() * 16) | 0
+    return (ch === 'x' ? r : (r & 0x3) | 0x8).toString(16)
+  })
+}
+import { effortName, formatShortDate, t, type I18nKey } from '../i18n'
+import { Confirm, copyText, Dialog, Menu, MenuLayer, useToast, type MenuItem } from '../components/ui'
+import { CorralMascot } from '../components/CorralMascot'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { ListboxSelect, type ListboxOption } from '../components/ListboxSelect'
 import { local } from '../storage'
 import { isDark } from '../prefs'
 import { AgentGlyph, ModelGlyph } from './agentIcons'
+import { NewAgentHarnessModelPicker, type HarnessModelCatalogEntry } from './NewAgentHarnessModelPicker'
 import { SafeMarkdown } from './markdown'
 import { paneName } from './agents'
-import { MuxBadge, SessionOptionRow } from './muxIcons'
+import { MuxBadge, MuxIcon, SessionOptionRow } from './muxIcons'
 import { sessionOptionLabel, sessionOptionParts } from './sessionName'
 import { hostMuxAvailability, resolveHostNewMuxOptions } from './openPickerLogic'
 import { isDuplicateMuxName, newSessionNameErrorKey, tmuxNormalizedPreview } from './sessionRenamePolicy'
-import { RemoteDirPickerDialog } from './RemoteDirPickerDialog'
-import { WorktreePickerDialog } from './WorktreePickerDialog'
-import { recordCreatedWorktree } from './worktreeCache'
-import { type RunningAgentRef } from './worktreeLogic'
+import { LazyDialogSlot, lazyRetry } from '../components/lazyDialog'
+
+const RemoteDirPickerDialog = lazyRetry(() =>
+  import('./RemoteDirPickerDialog').then((m) => ({ default: m.RemoteDirPickerDialog })),
+)
+const WorktreePickerDialog = lazyRetry(() =>
+  import('./WorktreePickerDialog').then((m) => ({ default: m.WorktreePickerDialog })),
+)
+const AgyCorraldSetupDialog = lazyRetry(() =>
+  import('./AgyCorraldSetupDialog').then((m) => ({ default: m.AgyCorraldSetupDialog })),
+)
+import {
+  fetchHostWorktrees,
+  getCachedWorktreeForDir,
+  getWorktreeCacheVersion,
+  peekCachedWorktrees,
+  recordCreatedWorktree,
+  subscribeWorktreeCache,
+} from './worktreeCache'
+import { type GitWorktreesResponse, type RunningAgentRef } from './worktreeLogic'
 import {
   AGENT_INSTALL_GUIDES,
   agentModelFlightKey,
   AgentModelFlightTracker,
   agentSupportsStartupModel,
+  agyAcpReasonI18nKey,
+  agyCorraldSetupActionForReason,
+  agyCorraldSetupCtaI18nKey,
+  buildDiscoveredShellOpenChoice,
   canForkHistoryKind,
   classifyNewAgentSessions,
   collectRunningAgentSessions,
@@ -33,12 +73,20 @@ import {
   computeHistoryTimeBounds,
   decideHistoryEnterAction,
   dedupeHostDirs,
+  discoveredShellOptionValue,
+  extractRepoBasename,
+  filterAttachableDiscoveredShells,
+  findCrossHostMatchingDirs,
+  findExistingSessionForDiscoveredShell,
+  findMatchingDiscoveredShellForName,
   formatClaudeModelDisplay,
   formatDisplayDir,
   formatShortDir,
   historyRowKey,
   isAgentModelCacheStale,
   isBadFolderFormatError,
+  isDiscoveredShellChoice,
+  isHostAcpEntryEligible,
   isInteractiveEnterTarget,
   isPrePaneCreateStage,
   isPrePaneUnknownNewAgentError,
@@ -52,6 +100,7 @@ import {
   mergePreflightAgents,
   modelRefreshErrorKey,
   newAgentRequestSig,
+  normalizeComparableTmuxSocket,
   normalizeLaunchDir,
   normalizeLaunchInfoResponse,
   openCodeDisplayModelName,
@@ -59,13 +108,17 @@ import {
   pickDefaultAgentKind,
   readLastKindForHost,
   reconcileUncertainNewAgent,
+  resolveAgyAcpAvailability,
   resolveClaudeAliasModel,
   resolveEffortState,
   resolveHistorySearchRow,
   resolveHistorySelection,
   resolveHostAgentKinds,
+  resolveHostOptionDirHint,
+  resolveNewAgentBrowseTarget,
   resolveNewAgentDraft,
   resolveNewAgentLaunchParams,
+  resolveNewAgentLaunchStages,
   shouldAutoFetchAgentModels,
   shouldPreserveNewAgentKey,
   splitHighlightSegments,
@@ -75,12 +128,14 @@ import {
   type AgentLaunchInfoResponse,
   type AgentModelChoice,
   type AgyStartupMode,
+  type AgyTransportMode,
   type HistoryBodyHit,
   type HistoryPreviewData,
   type HistoryProjectOption,
   type HistorySessionItem,
   type HistoryTimePreset,
   type NewAgentCheckResult,
+  type NewAgentLaunchPhase,
   type NewAgentStartMeta,
   type StartableAgentKind,
   type UncertainNewAgentRef,
@@ -88,6 +143,16 @@ import {
 import { pickInstallHerdrTarget } from './accessHint'
 import { normalizeSendText } from './sendText'
 import { resolveInitialAgentSession } from '../paletteLogic'
+import {
+  getCliDraftCapabilities,
+  resetHighRiskPermissionOnContextChange,
+  resolveLaunchButtonCopyKey,
+  resolveLaunchIntentRecoveryUi,
+  type DraftPermissionMode,
+  type DraftTabSnapshot,
+  type LaunchIntentRecoveryUi,
+  type LaunchIntentStatusResponse,
+} from './draftTabPolicy'
 
 // A new agent from the conversation page: from a herdr session, a workspace
 // of its own in a folder, the agent started there; from a tmux session, a
@@ -95,42 +160,18 @@ import { resolveInitialAgentSession } from '../paletteLogic'
 // of before searched across all folders and resumed, or copied); its first
 // message, if one is written, waits in its composer. See the gateway's apiNewAgent.
 
-export const NEW_AGENT = 'corral:new-agent' // (asked from the list: the page opens this)
-// Asked from elsewhere (the command palette), the agents' page perhaps not
-// there yet: kept until it is, and takes it as it comes.
-export type NewAgentAsk = {
-  hostId?: number
-  hostName?: string
-  sessionId?: string
-  terminalSessionId?: string
-  dir?: string
-  kind?: StartableAgentKind
-  lockHost?: boolean
-  skipCurrentDir?: boolean
-  initialTab?: 'new' | 'resume'
-  initialResumeQuery?: string
-}
-let newAgentAsked: NewAgentAsk | null = null
-export function askNewAgent(opts?: NewAgentAsk) {
-  newAgentAsked = opts ? { ...opts } : {}
-  window.dispatchEvent(new Event(NEW_AGENT))
-}
-export function takeNewAgentAsk(): NewAgentAsk | null {
-  const v = newAgentAsked
-  newAgentAsked = null
-  return v
-}
-export function clearNewAgentAsk() {
-  newAgentAsked = null
-}
-
-export interface NewSubagentParent {
-  sessionId: string
-  pane: string
-  title: string
-  dir: string
-  ws?: string
-}
+// Re-export lightweight intent bus from newAgentIntent.ts for backward
+// compatibility with existing tests importing from ./newAgent.
+export {
+  NEW_AGENT,
+  askNewAgent,
+  takeNewAgentAsk,
+  hasPendingNewAgentAsk,
+  clearNewAgentAsk,
+  type NewAgentAsk,
+  type NewSubagentParent,
+} from './newAgentIntent'
+import type { NewSubagentParent } from './newAgentIntent'
 
 type Kind = StartableAgentKind
 type Placement = 'split' | 'workspace'
@@ -287,18 +328,7 @@ function formatHistoryRowTime(ms: number, searchMode: boolean): string {
   const dk = localDayKey(ms)
   if (dk === localDayKey(nowMs)) return formatHistoryHHMM(ms)
   if (dk === localDayKey(nowMs - 86400 * 1000)) return `${t('newAgent.history.yesterday')} ${formatHistoryHHMM(ms)}`
-  try {
-    const d = new Date(ms)
-    const now = new Date(nowMs)
-    const loc = historyLocale()
-    if (loc.startsWith('zh')) {
-      const yr = d.getFullYear() === now.getFullYear() ? '' : `${d.getFullYear()} 年 `
-      return `${yr}${d.getMonth() + 1} 月 ${d.getDate()} 日`
-    }
-    return new Intl.DateTimeFormat(loc, d.getFullYear() === now.getFullYear() ? { month: 'short', day: 'numeric' } : { year: 'numeric', month: 'short', day: 'numeric' }).format(d)
-  } catch {
-    return formatShortDate(ms)
-  }
+  return formatHistorySinceDate(ms)
 }
 
 function formatHistorySinceDate(ms: number): string {
@@ -324,6 +354,9 @@ function renderHighlighted(text: string, query: string) {
 }
 
 export function NewAgentDialog({
+  mode = 'dialog',
+  initialDraft,
+  onDraftChange,
   sessions,
   sessionsLoaded = true,
   initialHosts,
@@ -339,6 +372,8 @@ export function NewAgentDialog({
   initialKind,
   initialTab,
   initialResumeQuery,
+  initialFirst,
+  initialAgyTransport,
   lockHost,
   onDone,
   onOpen,
@@ -347,6 +382,9 @@ export function NewAgentDialog({
   onInstallHerdr,
   onClose,
 }: {
+  mode?: 'dialog' | 'tab'
+  initialDraft?: DraftTabSnapshot
+  onDraftChange?: (snap: DraftTabSnapshot) => void
   sessions: SessionInfo[]
   sessionsLoaded?: boolean
   initialHosts?: Host[]
@@ -362,6 +400,8 @@ export function NewAgentDialog({
   initialKind?: StartableAgentKind
   initialTab?: 'new' | 'resume'
   initialResumeQuery?: string
+  initialFirst?: string
+  initialAgyTransport?: AgyTransportMode
   lockHost?: boolean
   onDone: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void
   onOpen: (s: SessionInfo, pane: string) => void
@@ -370,12 +410,26 @@ export function NewAgentDialog({
   onInstallHerdr?: (host: Host) => void
   onClose: () => void
 }) {
-  const [createdSessions, setCreatedSessions] = useState<SessionInfo[]>([])
+  const [createdSessions, setCreatedSessions] = useState<SessionInfo[]>(() =>
+    initialDraft?.createdSessions ? [...initialDraft.createdSessions] : [],
+  )
   const allSessions = useMemo(() => {
     if (!createdSessions.length) return sessions
     const ids = new Set(sessions.map((s) => s.id))
     return [...sessions, ...createdSessions.filter((s) => !ids.has(s.id))]
   }, [sessions, createdSessions])
+  const allSessionsRef = useRef(allSessions)
+  allSessionsRef.current = allSessions
+  const hasDraftSessionOverride = Boolean(
+    initialDraft?.userPickedSession ||
+      (initialDraft?.sessionId && initialDraft.sessionId !== initialSessionId) ||
+      initialDraft?.discoveredShellTarget,
+  )
+  const draftHostId = hasDraftSessionOverride
+    ? (initialDraft?.hostId ?? initialHostId)
+    : (initialHostId ?? initialDraft?.hostId)
+  const draftSessionId = initialDraft?.sessionId || initialSessionId
+  const draftKind = initialDraft?.kind ?? initialKind
   // (Where one may be started: herdr's sessions, and tmux's — locked to parent's herdr session for subagents.)
   const { ready: classifiedHerdrs, pendingState: sessionPendingState } = classifyNewAgentSessions(allSessions, {
     parentSessionId: parent?.sessionId,
@@ -393,13 +447,67 @@ export function NewAgentDialog({
   const availHostsRef = useRef<Host[]>(availHosts)
   availHostsRef.current = availHosts
   const [hostsLoaded, setHostsLoaded] = useState(false)
+  const [discoveredShells, setDiscoveredShells] = useState<DiscoveredShell[]>([])
+  const [discoveredShellsLoaded, setDiscoveredShellsLoaded] = useState(false)
+  const [savedDiscoveredTarget, setSavedDiscoveredTarget] = useState<DiscoveredShell | null>(() => {
+    const t = initialDraft?.discoveredShellTarget
+    return t ? { ...t, panes: 0 } : null
+  })
+  const [inSessionTargetIds, setInSessionTargetIds] = useState<string[]>(() => {
+    const base = initialDraft?.inSessionTargetIds ? [...initialDraft.inSessionTargetIds] : []
+    const matched = !parent
+      ? findExistingSessionForDiscoveredShell(herdrs, initialDraft?.discoveredShellTarget)
+      : undefined
+    if (matched && matched.persistence === 'tmux' && !base.includes(matched.id)) {
+      base.push(matched.id)
+    }
+    return base
+  })
+  const markInSessionTarget = (s: SessionInfo) => {
+    if (s.persistence !== 'tmux') return
+    setInSessionTargetIds((prev) => (prev.includes(s.id) ? prev : [...prev, s.id]))
+  }
+  const [attachingShell, setAttachingShell] = useState(false)
+  const attachShellSeqRef = useRef(0)
+  const attachShellInFlightRef = useRef<{ key: string; promise: Promise<SessionInfo>; notified: boolean } | null>(null)
+  const attachedShellByOptRef = useRef(new Map<string, SessionInfo>())
   const [waitingPreflight, setWaitingPreflight] = useState(false)
   const waitingPreflightRef = useRef<number | null>(null)
   const preflightWaitSeqRef = useRef(0)
   const [preflightBlockedKind, setPreflightBlockedKind] = useState<Kind | null>(null)
-  const [terminalUserPicked, setTerminalUserPicked] = useState(false)
+  const [terminalUserPicked, setTerminalUserPicked] = useState(() => hasDraftSessionOverride)
   const [installHostId, setInstallHostId] = useState<number>(0)
   const [inlineInstallHost, setInlineInstallHost] = useState<Host | null>(null)
+  const refreshDiscoveredShells = () => {
+    if (parent) return
+    const startAuthGen = authGen()
+    void api<{ shells?: DiscoveredShell[] }>('GET', '/api/discovered-shells', undefined, { timeoutMs: 12000 })
+      .then((res) => {
+        if (!mountedRef.current || authGen() !== startAuthGen) return
+        if (Array.isArray(res?.shells)) {
+          setDiscoveredShells(res.shells)
+          setDiscoveredShellsLoaded(true)
+        }
+      })
+      .catch(() => {})
+  }
+  useEffect(() => {
+    if (parent) return
+    let alive = true
+    const startAuthGen = authGen()
+    void api<{ shells?: DiscoveredShell[] }>('GET', '/api/discovered-shells', undefined, { timeoutMs: 12000 })
+      .then((res) => {
+        if (!alive || authGen() !== startAuthGen) return
+        if (Array.isArray(res?.shells)) {
+          setDiscoveredShells(res.shells)
+          setDiscoveredShellsLoaded(true)
+        }
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [parent])
   useEffect(() => {
     let alive = true
     const startAuthGen = authGen()
@@ -468,30 +576,137 @@ export function NewAgentDialog({
     [terminalTargetHostObj, allSessions],
   )
   const [sid, setSid] = useState(() => {
-    if (resolvingTerminalSession || terminalSessionNotFound) return ''
+    if (!hasDraftSessionOverride && (resolvingTerminalSession || terminalSessionNotFound)) return ''
+    if (!parent && initialDraft?.discoveredShellTarget) {
+      const matched = findExistingSessionForDiscoveredShell(herdrs, initialDraft.discoveredShellTarget)
+      if (matched) return matched.id
+    }
+    if (!parent && hasDraftSessionOverride && initialDraft?.sessionId) {
+      return initialDraft.sessionId
+    }
     const res = resolveInitialAgentSession({
       herdrs,
       parentSessionId: parent?.sessionId,
-      initialHostId: resolvedTerminalHostId ?? initialHostId,
-      initialSessionId: resolvedTerminalSessionId ?? initialSessionId,
+      initialHostId: hasDraftSessionOverride ? draftHostId : (resolvedTerminalHostId ?? draftHostId),
+      initialSessionId: hasDraftSessionOverride ? draftSessionId : (resolvedTerminalSessionId ?? draftSessionId),
       currentSessionId,
       lastUsedSessionId: readLastSession(),
     })
     return res.sid
   })
-  const [newHostId, setNewHostId] = useState<number>(() => resolvedTerminalHostId ?? initialHostId ?? 0)
-  const [newSessionName, setNewSessionName] = useState('')
+  const [newHostId, setNewHostId] = useState<number>(() =>
+    hasDraftSessionOverride ? (draftHostId ?? 0) : (resolvedTerminalHostId ?? draftHostId ?? 0),
+  )
+  const [newSessionName, setNewSessionName] = useState(() => initialDraft?.newSessionName ?? '')
   const [newSessionNameErr, setNewSessionNameErr] = useState('')
   const [creatingSession, setCreatingSession] = useState(false)
   const submittingRef = useRef(false)
+  const sidRef = useRef(sid)
+  sidRef.current = sid
 
   const createKind = parent ? null : newSessionKindOf(sid)
-  const sess = createKind ? undefined : herdrs.find((s) => s.id === sid)
+  const termSess = createKind || isDiscoveredShellChoice(sid) ? undefined : herdrs.find((s) => s.id === sid)
+  const effectiveDiscoveredShells = useMemo(() => {
+    if (parent) return []
+    if (!savedDiscoveredTarget || discoveredShellsLoaded) return discoveredShells
+    return [...discoveredShells, savedDiscoveredTarget]
+  }, [parent, discoveredShells, discoveredShellsLoaded, savedDiscoveredTarget])
+  const attachableDiscoveredShells = useMemo(() => {
+    if (parent) return []
+    const eligibleIds = hostsLoaded && availHosts.length > 0 ? new Set(availHosts.map((h) => h.id)) : undefined
+    return filterAttachableDiscoveredShells(effectiveDiscoveredShells, herdrs, {
+      hostLock,
+      eligibleHostIds: eligibleIds,
+    })
+  }, [parent, effectiveDiscoveredShells, herdrs, hostLock, hostsLoaded, availHosts])
+  const selectedDiscoveredShell = useMemo(
+    () =>
+      !parent && isDiscoveredShellChoice(sid)
+        ? attachableDiscoveredShells.find((sh) => discoveredShellOptionValue(sh) === sid) ?? null
+        : null,
+    [parent, sid, attachableDiscoveredShells],
+  )
+  // Reconcile a restored pending discovered-shell target across tab switches:
+  // - If it was attached meanwhile and appears in `herdrs`, promote `sid` to
+  //   the attached session ID and preserve tmux `in_session` intent.
+  // - Once `/api/discovered-shells` has loaded, clear the saved placeholder if
+  //   it neither attached into `herdrs` nor still exists on the host.
+  useEffect(() => {
+    if (parent || !savedDiscoveredTarget) return
+    const savedKey = discoveredShellOptionValue(savedDiscoveredTarget)
+    if (sid !== savedKey) {
+      setSavedDiscoveredTarget(null)
+      return
+    }
+    const matched = findExistingSessionForDiscoveredShell(herdrs, savedDiscoveredTarget)
+    if (matched) {
+      markInSessionTarget(matched)
+      setSid(matched.id)
+      setSavedDiscoveredTarget(null)
+      return
+    }
+    if (discoveredShellsLoaded) {
+      const stillListed = attachableDiscoveredShells.some((sh) => discoveredShellOptionValue(sh) === savedKey)
+      if (!stillListed) {
+        setSavedDiscoveredTarget(null)
+      }
+    }
+  }, [parent, savedDiscoveredTarget, sid, herdrs, discoveredShellsLoaded, attachableDiscoveredShells])
+  const discoveredShellLabelInput = (sh: DiscoveredShell) => ({
+    host_name: sh.host_name || availHosts.find((h) => h.id === sh.host_id)?.name || `#${sh.host_id}`,
+    persistence: sh.mux_kind,
+    mux_session: sh.mux_kind === 'herdr' && sh.session_name === 'default' ? '' : sh.session_name,
+  })
+  const attachDiscoveredShellSession = (sh: DiscoveredShell): Promise<SessionInfo> => {
+    const optVal = discoveredShellOptionValue(sh)
+    const cachedAttached = attachedShellByOptRef.current.get(optVal)
+    if (cachedAttached) {
+      return Promise.resolve(cachedAttached)
+    }
+    const alreadyLive = findExistingSessionForDiscoveredShell(allSessionsRef.current, sh)
+    if (alreadyLive) {
+      attachedShellByOptRef.current.set(optVal, alreadyLive)
+      return Promise.resolve(alreadyLive)
+    }
+    const existingFlight = attachShellInFlightRef.current
+    if (existingFlight && existingFlight.key === optVal) {
+      return existingFlight.promise
+    }
+    const flight: { key: string; promise: Promise<SessionInfo>; notified: boolean } = {
+      key: optVal,
+      notified: false,
+      promise: Promise.resolve(null as unknown as SessionInfo),
+    }
+    const p = api<(SessionInfo & { reused?: boolean }) | HostChoices>('POST', '/api/sessions', {
+      host_id: sh.host_id,
+      cols: 120,
+      rows: 36,
+      open: buildDiscoveredShellOpenChoice(sh),
+    }).then((res) => {
+      if ('choose' in res) {
+        throw new ApiError(0, 'start_failed', 'unexpected session picker response')
+      }
+      attachedShellByOptRef.current.set(optVal, res)
+      if (!flight.notified) {
+        flight.notified = true
+        onSessionCreated?.(res)
+      }
+      return res
+    })
+    flight.promise = p
+    attachShellInFlightRef.current = flight
+    void p.finally(() => {
+      if (attachShellInFlightRef.current?.promise === p) {
+        attachShellInFlightRef.current = null
+      }
+    })
+    return p
+  }
   const waitingTerminalHost =
     isTerminalTarget &&
     !terminalUserPicked &&
     !!resolvedTerminalHostId &&
-    !sess &&
+    !termSess &&
     !createKind &&
     (!sessionsLoaded || (terminalHostCheck?.pendingState ?? 'none') !== 'none' || (!terminalHostHasReadyMux && !hostsLoaded))
   const terminalPending = resolvingTerminalSession || waitingTerminalHost
@@ -503,7 +718,7 @@ export function NewAgentDialog({
     !terminalUserPicked &&
     !!resolvedTerminalHostId &&
     !terminalPending &&
-    !sess &&
+    !termSess &&
     !createKind &&
     !terminalHostHasReadyMux &&
     terminalTargetNewMuxOptions.length === 0
@@ -518,7 +733,7 @@ export function NewAgentDialog({
   const selectedNewHost = useMemo(() => {
     if (parent) return null
     if (hostLock) return lockedHost
-    if (sess) return availHosts.find((h) => h.id === sess.host_id) ?? null
+    if (termSess) return availHosts.find((h) => h.id === termSess.host_id) ?? null
     if (newHostId > 0) {
       const hit = availHosts.find((h) => h.id === newHostId)
       if (hit) return hit
@@ -537,7 +752,7 @@ export function NewAgentDialog({
     parent,
     hostLock,
     lockedHost,
-    sess,
+    termSess,
     newHostId,
     isTerminalTarget,
     terminalUserPicked,
@@ -557,7 +772,8 @@ export function NewAgentDialog({
     return herdrs
   }, [parent, hostLock, herdrs])
   const requestedHostHasSessions = !parent && !!hostLock && herdrs.some((s) => s.host_id === hostLock)
-  const requestedHostMissing = !parent && !!hostLock && !requestedHostHasSessions
+  const requestedHostHasDiscovered = !parent && !!hostLock && attachableDiscoveredShells.some((sh) => sh.host_id === hostLock)
+  const requestedHostMissing = !parent && !!hostLock && !requestedHostHasSessions && !requestedHostHasDiscovered
   const canCreateForLockedHost = requestedHostMissing && (hostLockCheck?.pendingState ?? 'none') === 'none' && newMuxOptions.length > 0
   const canCreateForUnlockedInitialHost =
     !parent &&
@@ -566,7 +782,7 @@ export function NewAgentDialog({
     !!resolvedTerminalHostId &&
     !terminalHostHasReadyMux &&
     (terminalHostCheck?.pendingState ?? 'none') === 'none' &&
-    !sess &&
+    !termSess &&
     !createKind &&
     selectedNewHost?.id === resolvedTerminalHostId &&
     newMuxOptions.length > 0
@@ -585,7 +801,7 @@ export function NewAgentDialog({
   // silently fall back to another host when a terminal target host is known.
   useEffect(() => {
     if (parent || waitingPreflight || waitingPreflightRef.current !== null) return
-    if (isTerminalTarget && !terminalUserPicked && resolvedTerminalHostId && !sess && !createKind) {
+    if (isTerminalTarget && !terminalUserPicked && resolvedTerminalHostId && !termSess && !createKind) {
       if (newHostId !== resolvedTerminalHostId) setNewHostId(resolvedTerminalHostId)
       if (terminalHostHasReadyMux) {
         const pickedTerm = resolveInitialAgentSession({
@@ -600,7 +816,7 @@ export function NewAgentDialog({
       }
     }
     if (canCreateForLockedHost || canCreateForUnlockedInitialHost || canCreateWithoutSessions) {
-      if (!isNewSessionChoice(sid)) {
+      if (!isNewSessionChoice(sid) && !isDiscoveredShellChoice(sid)) {
         const nextChoice = newMuxOptions[0].kind === 'herdr_new' ? NEW_HERDR_SESSION_VALUE : NEW_TMUX_SESSION_VALUE
         setSid(nextChoice)
         if (selectedNewHost && newHostId !== selectedNewHost.id) setNewHostId(selectedNewHost.id)
@@ -645,7 +861,7 @@ export function NewAgentDialog({
     canCreateForUnlockedInitialHost,
     canCreateWithoutSessions,
     sid,
-    sess,
+    termSess,
     createKind,
     newMuxOptions,
     selectedNewHost,
@@ -656,8 +872,8 @@ export function NewAgentDialog({
   const staticSessionRef = useRef<HTMLDivElement>(null)
   const recoverSessionFocusRef = useRef(false)
   const sessionFieldHadFocusRef = useRef(false)
-  const terminalPickable = waitingTerminalHost && sessionsLoaded && hostScopedExisting.length > 0
-  const showStaticSession = !parent && hostScopedExisting.length === 1 && newMuxOptions.length === 0 && !!sess
+  const terminalPickable = waitingTerminalHost && sessionsLoaded && (hostScopedExisting.length > 0 || attachableDiscoveredShells.length > 0)
+  const showStaticSession = !parent && hostScopedExisting.length === 1 && attachableDiscoveredShells.length === 0 && newMuxOptions.length === 0 && !!termSess
   const prevShowStaticSessionRef = useRef(showStaticSession)
   useEffect(() => {
     const prev = prevShowStaticSessionRef.current
@@ -677,21 +893,179 @@ export function NewAgentDialog({
       staticSessionRef.current?.focus?.()
     }
   }, [showStaticSession])
-  const currentHost = useMemo(
-    () => (sess ? availHosts.find((h) => h.id === sess.host_id) ?? null : selectedNewHost),
-    [availHosts, sess, selectedNewHost],
+  const terminalCurrentHost = useMemo(
+    () =>
+      termSess
+        ? availHosts.find((h) => h.id === termSess.host_id) ?? null
+        : selectedDiscoveredShell
+          ? availHosts.find((h) => h.id === selectedDiscoveredShell.host_id) ?? selectedNewHost
+          : selectedNewHost,
+    [availHosts, termSess, selectedDiscoveredShell, selectedNewHost],
   )
-  const activeHostId =
-    sess?.host_id ??
-    currentHost?.id ??
+  const terminalActiveHostId =
+    termSess?.host_id ??
+    selectedDiscoveredShell?.host_id ??
+    terminalCurrentHost?.id ??
     (isTerminalTarget && !terminalUserPicked && resolvedTerminalHostId ? resolvedTerminalHostId : 0)
+  const inSession = Boolean(parent || terminalSessionId)
+  const [tab, setTab] = useState<TabMode>(() => (parent ? 'new' : initialDraft?.tabMode ?? initialTab ?? 'new'))
+  const [agyTransport, setAgyTransport] = useState<AgyTransportMode>(() =>
+    !parent && !inSession && (initialDraft?.agyTransport ?? initialAgyTransport) === 'acp' ? 'acp' : 'terminal',
+  )
+  const [agySandbox, setAgySandbox] = useState<boolean>(() => initialDraft?.agySandbox ?? false)
+  const [agyAcpSandbox, setAgyAcpSandbox] = useState<boolean>(() => initialDraft?.agyAcpSandbox ?? true)
+  const [agyRunModePopOpen, setAgyRunModePopOpen] = useState(false)
+  const [corraldSetup, setCorraldSetup] = useState<{ hostId: number; hostName: string; reason: string } | null>(null)
+  const agyRunModeTriggerRef = useRef<HTMLButtonElement>(null)
+  const agyRunModePopRef = useRef<HTMLDivElement>(null)
+  const [agyRunModePopPos, setAgyRunModePopPos] = useState<{ left: number; top?: number; bottom?: number; width: number } | null>(null)
+  const [acpHostId, setAcpHostId] = useState<number>(() => {
+    const seed = hostLock ?? draftHostId ?? initialHostId ?? 0
+    return seed > 0 ? seed : 0
+  })
+  const acpHostPickedRef = useRef(false)
+  const acpHostRestoredRef = useRef(Boolean(initialDraft?.agyTransport === 'acp' && initialDraft.hostId && initialDraft.hostId > 0))
+  const acpEligibleHosts = useMemo(
+    () => (hostLock ? availHosts.filter((h) => h.id === hostLock) : availHosts),
+    [availHosts, hostLock],
+  )
+  const acpHostMissing =
+    hostsLoaded &&
+    acpHostId > 0 &&
+    (acpHostRestoredRef.current || acpHostPickedRef.current) &&
+    !acpEligibleHosts.some((h) => h.id === acpHostId)
+  const acpHost = useMemo(() => {
+    if (acpHostMissing) return null
+    if (acpHostId > 0) {
+      const exact = acpEligibleHosts.find((h) => h.id === acpHostId)
+      if (exact) return exact
+    }
+    if (terminalCurrentHost && acpEligibleHosts.some((h) => h.id === terminalCurrentHost.id)) {
+      return terminalCurrentHost
+    }
+    return acpEligibleHosts[0] ?? null
+  }, [acpHostMissing, acpEligibleHosts, acpHostId, terminalCurrentHost])
+  const hasAcpEligibleHost = useMemo(
+    () => !parent && !inSession && acpEligibleHosts.some((h) => isHostAcpEntryEligible(h)),
+    [parent, inSession, acpEligibleHosts],
+  )
+  const [kind, setKind] = useState<Kind>(() => {
+    if (draftKind) return draftKind
+    const seedHost = agyTransport === 'acp' && !parent && !inSession ? acpHost : terminalCurrentHost
+    const seedHostId = agyTransport === 'acp' && !parent && !inSession ? (acpHost?.id ?? 0) : terminalActiveHostId
+    const initResolved = resolveHostAgentKinds(seedHost?.capabilities?.agents)
+    return pickDefaultAgentKind(initResolved.kinds, readLastKindForHost(local, seedHostId || undefined), initResolved.unknownKinds) ?? 'claude'
+  })
+  const isAgyAcpLaunch = tab === 'new' && kind === 'agy' && !parent && !inSession && agyTransport === 'acp'
+  const sess = isAgyAcpLaunch ? undefined : termSess
+  const effectiveAgySandbox = isAgyAcpLaunch ? agyAcpSandbox : agySandbox
+  const currentHost = isAgyAcpLaunch ? acpHost : terminalCurrentHost
+  const activeHostId = isAgyAcpLaunch
+    ? (acpHost?.id ?? (acpHostMissing ? 0 : acpHostId > 0 ? acpHostId : 0))
+    : terminalActiveHostId
+  const otherHostHasAcp = useMemo(
+    () =>
+      !hostLock &&
+      acpEligibleHosts.some(
+        (h) => h.id !== activeHostId && resolveAgyAcpAvailability({ host: h }).available,
+      ),
+    [hostLock, acpEligibleHosts, activeHostId],
+  )
+  useEffect(() => {
+    if (!isAgyAcpLaunch && !acpHostPickedRef.current && terminalActiveHostId > 0 && acpHostId !== terminalActiveHostId) {
+      setAcpHostId(terminalActiveHostId)
+    }
+  }, [isAgyAcpLaunch, terminalActiveHostId, acpHostId])
+  useEffect(() => {
+    if (agyRunModePopOpen && (tab !== 'new' || kind !== 'agy' || parent || inSession)) {
+      setAgyRunModePopOpen(false)
+    }
+  }, [agyRunModePopOpen, tab, kind, parent, inSession])
+  useEffect(() => {
+    if (!agyRunModePopOpen) {
+      setAgyRunModePopPos(null)
+      return
+    }
+    const updatePos = () => {
+      const trig = agyRunModeTriggerRef.current
+      if (!trig) return
+      const rect = trig.getBoundingClientRect()
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      const width = Math.min(360, Math.max(240, vw - 32))
+      const left = Math.max(16, Math.min(rect.left, vw - width - 16))
+      const spaceAbove = rect.top - 16
+      const spaceBelow = vh - rect.bottom - 16
+      if (spaceAbove >= 280 || spaceAbove >= spaceBelow) {
+        setAgyRunModePopPos({ left, bottom: Math.max(16, vh - rect.top + 6), width })
+      } else {
+        setAgyRunModePopPos({ left, top: Math.min(vh - 80, rect.bottom + 6), width })
+      }
+    }
+    updatePos()
+    const onPointerDown = (ev: PointerEvent) => {
+      const target = ev.target as Node | null
+      if (!target) return
+      if (agyRunModeTriggerRef.current?.contains(target)) return
+      if (agyRunModePopRef.current?.contains(target)) return
+      setAgyRunModePopOpen(false)
+    }
+    const onKeyDown = (ev: globalThis.KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault()
+        ev.stopPropagation()
+        setAgyRunModePopOpen(false)
+        agyRunModeTriggerRef.current?.focus()
+      }
+    }
+    const scrollParents: HTMLElement[] = []
+    let curEl: HTMLElement | null = agyRunModeTriggerRef.current?.parentElement ?? null
+    while (curEl) {
+      scrollParents.push(curEl)
+      curEl = curEl.parentElement
+    }
+    window.addEventListener('resize', updatePos)
+    window.addEventListener('scroll', updatePos)
+    for (const sp of scrollParents) sp.addEventListener('scroll', updatePos, { passive: true })
+    document.addEventListener('pointerdown', onPointerDown, true)
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      window.removeEventListener('resize', updatePos)
+      window.removeEventListener('scroll', updatePos)
+      for (const sp of scrollParents) sp.removeEventListener('scroll', updatePos)
+      document.removeEventListener('pointerdown', onPointerDown, true)
+      window.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [agyRunModePopOpen])
   // Any existing ready session on the same host (used for directory browse /
   // model cache / resume search when creating a new session on a host that
   // already has another session open).
   const hostHelperSess = useMemo(
-    () => sess ?? (activeHostId > 0 ? herdrs.find((s) => s.host_id === activeHostId) : undefined),
-    [sess, activeHostId, herdrs],
+    () =>
+      isAgyAcpLaunch
+        ? activeHostId > 0
+          ? herdrs.find((s) => s.host_id === activeHostId)
+          : undefined
+        : sess ?? (activeHostId > 0 ? herdrs.find((s) => s.host_id === activeHostId) : undefined),
+    [isAgyAcpLaunch, sess, activeHostId, herdrs],
   )
+  // Allow remote directory & worktree browsing on both warm hosts (active session)
+  // and 0-session cold hosts (using /api/hosts/{id}/files & /git/worktrees when
+  // the host is not legacy interactive-ask-only).
+  const canBrowseRemote = Boolean(hostHelperSess || (activeHostId > 0 && currentHost?.auth !== 'ask'))
+  // Align picker/worktree browsing 1-to-1 with the actual launch target (P1-1):
+  // explicitly chosen existing session -> session API; new session or ACP on host -> host API.
+  const browseTarget = resolveNewAgentBrowseTarget({
+    chosenSessionId: isAgyAcpLaunch ? undefined : sess?.id,
+    chosenSessionHostId: isAgyAcpLaunch ? undefined : sess?.host_id,
+    activeHostId,
+    hostAuth: currentHost?.auth,
+    helperSessionId: hostHelperSess?.id,
+    helperSessionHostId: hostHelperSess?.host_id,
+  })
+  const preferHostBrowseApi = browseTarget.preferHostApi
+  const browseSessionId = browseTarget.sessionId
+  const browseHostId = browseTarget.hostId
   // (Kept with the host it was asked for: for one render after a host switch it is
   // still the other host's answer, and must not decide what this host offers.)
   const [launchInfoRec, setLaunchInfoRec] = useState<{ hostId: number; data: AgentLaunchInfoResponse } | null>(null)
@@ -769,10 +1143,15 @@ export function NewAgentDialog({
       window.setTimeout(() => setCopiedGuide((cur) => (cur === kindKey ? null : cur)), 1500)
     }
   }
-  const sessionGone = !parent && !sess && !createKind && herdrs.length > 0 && !requestedHostMissing && !terminalPending && !terminalHostUnavailable
+  const sessionGone = !isAgyAcpLaunch && !parent && !sess && !createKind && !selectedDiscoveredShell && !attachingShell && herdrs.length > 0 && !requestedHostMissing && !terminalPending && !terminalHostUnavailable
   const dirHostRef = useMemo(
-    () => hostHelperSess ?? (activeHostId > 0 ? { id: '', host_id: activeHostId } : initialHostId && initialHostId > 0 ? { id: '', host_id: initialHostId } : undefined),
-    [hostHelperSess, activeHostId, initialHostId],
+    () =>
+      isAgyAcpLaunch
+        ? activeHostId > 0
+          ? { id: '', host_id: activeHostId }
+          : undefined
+        : hostHelperSess ?? (activeHostId > 0 ? { id: '', host_id: activeHostId } : initialHostId && initialHostId > 0 ? { id: '', host_id: initialHostId } : undefined),
+    [isAgyAcpLaunch, hostHelperSess, activeHostId, initialHostId],
   )
   // (Folders started on this host lately, then folders running agents work in.)
   const dirs = useMemo(
@@ -780,7 +1159,6 @@ export function NewAgentDialog({
     [dirHostRef, parent?.dir],
   )
 
-  const [tab, setTab] = useState<TabMode>(() => (parent ? 'new' : initialTab ?? 'new'))
   const currentSessObj = currentSessionId ? herdrs.find((s) => s.id === currentSessionId) : undefined
   const initialDirMatchesHost = !initialHostId || activeHostId === initialHostId || activeHostId === 0
   const canUseCurrentDir =
@@ -792,20 +1170,45 @@ export function NewAgentDialog({
     (!initialHostId || currentSessObj.host_id === initialHostId)
   const [defaultDir, setDefaultDir] = useState(
     () =>
-      (initialDirMatchesHost ? initialDir?.trim() : '') ||
-      (canUseCurrentDir ? currentDir!.trim() : '') ||
-      computeHostDefaultDir(dirHostRef, local, parent?.dir),
+      initialDraft?.defaultDir !== undefined
+        ? initialDraft.defaultDir.trim()
+        : (initialDirMatchesHost ? initialDir?.trim() : '') ||
+          (canUseCurrentDir ? currentDir!.trim() : '') ||
+          computeHostDefaultDir(dirHostRef, local, parent?.dir),
   )
-  const [dir, setDir] = useState(() => defaultDir)
+  const [dir, setDir] = useState(() => initialDraft?.dir || defaultDir)
   const [dirFocused, setDirFocused] = useState(false)
+  const [crossHostDirSuggest, setCrossHostDirSuggest] = useState<{ repoName: string; candidates: string[] } | null>(null)
+  const [launchPhase, setLaunchPhase] = useState<NewAgentLaunchPhase>('idle')
+  const launchPhaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const clearLaunchPhaseTimer = () => {
+    if (launchPhaseTimerRef.current !== null) {
+      clearTimeout(launchPhaseTimerRef.current)
+      launchPhaseTimerRef.current = null
+    }
+  }
+  useEffect(() => () => clearLaunchPhaseTimer(), [])
   const lastDirHostId = useRef<number | null>(
-    activeHostId > 0 ? activeHostId : initialHostId && initialHostId > 0 ? initialHostId : null,
+    activeHostId > 0
+      ? activeHostId
+      : initialDraft?.hostId && initialDraft.hostId > 0
+        ? initialDraft.hostId
+        : initialHostId && initialHostId > 0
+          ? initialHostId
+          : null,
   )
   const hostPickedRef = useRef(false) // (the next host change comes from the user)
-  const dirTouchedRef = useRef(false) // (a folder the user chose, "~/" too, is not replaced by the host's default)
+  const dirTouchedRef = useRef(
+    Boolean(
+      initialDraft?.dir?.trim() &&
+        initialDraft?.defaultDir !== undefined &&
+        initialDraft.dir.trim() !== initialDraft.defaultDir.trim(),
+    ),
+  ) // (a folder the user chose, "~/" too, is not replaced by the host's default)
   const pickDir = (d: string) => {
     cancelPendingStart()
     dirTouchedRef.current = true
+    setCrossHostDirSuggest(null)
     setDir(d)
   }
   useEffect(() => {
@@ -813,6 +1216,7 @@ export function NewAgentDialog({
     const hostId = activeHostId > 0 ? activeHostId : null
     if (hostId === null || hostId <= 0) return
     if (lastDirHostId.current !== null && lastDirHostId.current !== hostId) {
+      const prevDir = dir
       const nextDefault = computeHostDefaultDir(dirHostRef, local)
       setDefaultDir(nextDefault)
       // (The window opens on the hosts known from before; the fresh list can then settle on
@@ -820,6 +1224,17 @@ export function NewAgentDialog({
       const userPicked = hostPickedRef.current
       hostPickedRef.current = false
       if (!dirTouchedRef.current || userPicked) setDir(nextDefault)
+      if (userPicked) {
+        const targetDirs = dedupeHostDirs(computeHostDirs(dirHostRef, local))
+        const matches = findCrossHostMatchingDirs(prevDir, targetDirs, nextDefault)
+        if (matches.length > 0) {
+          setCrossHostDirSuggest({ repoName: extractRepoBasename(prevDir), candidates: matches })
+        } else {
+          setCrossHostDirSuggest(null)
+        }
+      } else {
+        setCrossHostDirSuggest(null)
+      }
       setFork(false)
       setWorktree(false)
       setWorktreeBranch('')
@@ -843,7 +1258,7 @@ export function NewAgentDialog({
   const [manualKindByHost, setManualKindByHost] = useState<Record<number, Kind>>({})
   const pinnedInitialKindRef = useRef<boolean>(!!initialKind)
   const manualKindByHostRef = useRef<Record<number, Kind>>({})
-  const lastKindAutoHostRef = useRef<number>(activeHostId)
+  const lastKindAutoHostRef = useRef<number>(initialDraft?.hostId ?? activeHostId)
   const sessId = sess?.id ?? hostHelperSess?.id ?? ''
   const sessHostId = sess?.host_id ?? activeHostId
   const launchInfo = launchInfoRec && launchInfoRec.hostId === sessHostId ? launchInfoRec.data : null
@@ -879,12 +1294,15 @@ export function NewAgentDialog({
   )
   const unknownKindSet = useMemo(() => new Set(unknownKinds), [unknownKinds])
   const noneInstalled = kindsKnown && visibleKinds.length === 0
-  const [kind, setKind] = useState<Kind>(
-    () => initialKind ?? pickDefaultAgentKind(visibleKinds, readLastKindForHost(local, activeHostId || undefined), unknownKinds) ?? 'claude',
-  )
   useEffect(() => {
     if (waitingPreflight || waitingPreflightRef.current !== null) return
     const hostId = activeHostId
+    // P1-13: Never auto-switch kind away from Antigravity while the user is
+    // explicitly in Antigravity ACP mode and browsing/switching ACP target hosts.
+    if (isAgyAcpLaunch) {
+      if (hostId > 0) lastKindAutoHostRef.current = hostId
+      return
+    }
     const prevHostId = lastKindAutoHostRef.current
     const hostChanged = hostId > 0 && prevHostId !== hostId
     const switchedRealHost = hostChanged && prevHostId > 0
@@ -921,10 +1339,10 @@ export function NewAgentDialog({
         if (next && next !== kind) setKind(next)
       }
     }
-  }, [activeHostId, visibleKinds, unknownKinds, kind, effectiveHostAgents, waitingPreflight, preflightPending])
-  const [modelChoice, setModelChoice] = useState<string>('')
-  const [customModel, setCustomModel] = useState<string>('')
-  const [effortChoice, setEffortChoice] = useState<string>('')
+  }, [activeHostId, isAgyAcpLaunch, visibleKinds, unknownKinds, kind, effectiveHostAgents, waitingPreflight, preflightPending])
+  const [modelChoice, setModelChoice] = useState<string>(() => initialDraft?.modelChoice ?? '')
+  const [customModel, setCustomModel] = useState<string>(() => initialDraft?.customModel ?? '')
+  const [effortChoice, setEffortChoice] = useState<string>(() => initialDraft?.effortChoice ?? '')
   const [cachedModels, setCachedModels] = useState<CachedModelChoice[]>([])
   const [modelSource, setModelSource] = useState<ModelListSource>('none')
   const [canRefreshModels, setCanRefreshModels] = useState(false)
@@ -933,15 +1351,212 @@ export function NewAgentDialog({
   const [fetchingModels, setFetchingModels] = useState(false)
   const [refreshingModels, setRefreshingModels] = useState(false)
   const [refreshNotice, setRefreshNotice] = useState('')
+  const [hmPickerOpen, setHmPickerOpen] = useState(false)
+  const [draftPromptFocused, setDraftPromptFocused] = useState(false)
+  const [draftMascotPetted, setDraftMascotPetted] = useState(false)
+  const draftMascotPettedRef = useRef(false)
+  const draftMascotPetTimerRef = useRef<number | null>(null)
+  const draftMascotPetRafRef = useRef<number | null>(null)
+  useEffect(() => {
+    return () => {
+      if (draftMascotPetTimerRef.current !== null) window.clearTimeout(draftMascotPetTimerRef.current)
+      if (draftMascotPetRafRef.current !== null) cancelAnimationFrame(draftMascotPetRafRef.current)
+    }
+  }, [])
+  const handlePetDraftMascot = () => {
+    if (draftMascotPetTimerRef.current !== null) {
+      window.clearTimeout(draftMascotPetTimerRef.current)
+      draftMascotPetTimerRef.current = null
+    }
+    if (draftMascotPetRafRef.current !== null) {
+      cancelAnimationFrame(draftMascotPetRafRef.current)
+      draftMascotPetRafRef.current = null
+    }
+    const armReset = () => {
+      draftMascotPetTimerRef.current = window.setTimeout(() => {
+        draftMascotPettedRef.current = false
+        setDraftMascotPetted(false)
+        draftMascotPetTimerRef.current = null
+      }, 1250)
+    }
+    if (draftMascotPettedRef.current) {
+      draftMascotPettedRef.current = false
+      setDraftMascotPetted(false)
+      draftMascotPetRafRef.current = requestAnimationFrame(() => {
+        draftMascotPetRafRef.current = null
+        draftMascotPettedRef.current = true
+        setDraftMascotPetted(true)
+        armReset()
+      })
+      return
+    }
+    draftMascotPettedRef.current = true
+    setDraftMascotPetted(true)
+    armReset()
+  }
+  const [hmCatalogs, setHmCatalogs] = useState<Record<string, HarnessModelCatalogEntry>>({})
+  const hmCatalogsRef = useRef<Record<string, HarnessModelCatalogEntry>>({})
+  const preserveModelOnKindCommitRef = useRef<{ hostId: number; sessId: string; kind: Kind } | null>(null)
   const [dirPickerOpen, setDirPickerOpen] = useState(false)
   const [wtPickerOpen, setWtPickerOpen] = useState(false)
+  const [wtMenuOpen, setWtMenuOpen] = useState(false)
+  const [wtPopPos, setWtPopPos] = useState<{ left: number; top?: number; bottom?: number; width: number; maxHeight: number } | null>(null)
+  const [wtPopRec, setWtPopRec] = useState<{ key: string; data: GitWorktreesResponse } | null>(null)
+  const [wtPopLoadingKey, setWtPopLoadingKey] = useState('')
+  const [wtPopErrRec, setWtPopErrRec] = useState<{ key: string; err: string } | null>(null)
+  const [wtCacheVer, setWtCacheVer] = useState(getWorktreeCacheVersion)
   const [confirmDiscard, setConfirmDiscard] = useState(false)
   const browseDirBtn = useRef<HTMLButtonElement>(null)
   const wtPickerBtn = useRef<HTMLButtonElement>(null)
+  const wtTriggerRef = useRef<HTMLButtonElement>(null)
+  const wtPopRef = useRef<HTMLDivElement>(null)
+  const wtBranchInputRef = useRef<HTMLInputElement>(null)
+  const wtPopReqSeqRef = useRef(0)
   const customModelInput = useRef<HTMLInputElement>(null)
   const modelReqSeq = useRef(0)
   const prevModelTargetRef = useRef('')
   const mountedRef = useRef(true)
+  const wtScope =
+    preferHostBrowseApi || !browseSessionId
+      ? `host:${browseHostId ?? activeHostId}`
+      : `sess:${browseSessionId}`
+  const wtTargetKey = `${wtScope}\0${normalizeLaunchDir(dir.trim() || '~/').replace(/\/+/g, '/').replace(/^~\/$/, '~') || '~'}`
+  const activeWtPopData = wtPopRec?.key === wtTargetKey ? wtPopRec.data : null
+  const activeWtPopErr = wtPopErrRec?.key === wtTargetKey ? wtPopErrRec.err : ''
+  const activeWtPopLoading = wtPopLoadingKey === wtTargetKey
+  useEffect(() => subscribeWorktreeCache(() => setWtCacheVer(getWorktreeCacheVersion())), [])
+  useEffect(() => {
+    setWtMenuOpen(false)
+    setWtPopRec(null)
+    setWtPopErrRec(null)
+    setWtPopLoadingKey('')
+  }, [wtScope, tab])
+  useEffect(() => {
+    if (!wtMenuOpen) return
+    const checkDir = dir.trim() || '~/'
+    const reqKey = wtTargetKey
+    const cached = activeHostId > 0 ? peekCachedWorktrees(activeHostId, checkDir, browseSessionId) : null
+    if (cached) {
+      setWtPopRec({ key: reqKey, data: cached })
+      setWtPopErrRec(null)
+      setWtPopLoadingKey('')
+      return
+    }
+    if (!canBrowseRemote || activeHostId <= 0 || !isValidAgentDir(checkDir)) {
+      setWtPopRec(null)
+      setWtPopLoadingKey('')
+      setWtPopErrRec(null)
+      return
+    }
+    const seq = ++wtPopReqSeqRef.current
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null
+    setWtPopLoadingKey(reqKey)
+    setWtPopErrRec(null)
+    void fetchHostWorktrees(browseSessionId, activeHostId, checkDir, ctl ? { signal: ctl.signal } : undefined)
+      .then((res) => {
+        if (!mountedRef.current || wtPopReqSeqRef.current !== seq) return
+        setWtPopRec({ key: reqKey, data: res })
+        setWtPopErrRec(null)
+      })
+      .catch((err) => {
+        if (!mountedRef.current || wtPopReqSeqRef.current !== seq) return
+        if (err instanceof ApiError && err.code === 'aborted') return
+        setWtPopErrRec({ key: reqKey, err: errorText(err) })
+      })
+      .finally(() => {
+        if (mountedRef.current && wtPopReqSeqRef.current === seq) {
+          setWtPopLoadingKey((cur) => (cur === reqKey ? '' : cur))
+        }
+      })
+    return () => {
+      ctl?.abort()
+    }
+  }, [wtMenuOpen, canBrowseRemote, browseSessionId, activeHostId, dir, wtTargetKey])
+  useEffect(() => {
+    if (mode !== 'tab' || parent || tab !== 'new' || wtMenuOpen) return
+    const checkDir = dir.trim() || '~/'
+    if (!canBrowseRemote || activeHostId <= 0 || !isValidAgentDir(checkDir)) return
+    if (peekCachedWorktrees(activeHostId, checkDir, browseSessionId)) return
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null
+    const timer = window.setTimeout(() => {
+      void fetchHostWorktrees(browseSessionId, activeHostId, checkDir, ctl ? { signal: ctl.signal } : undefined).catch(() => {})
+    }, 250)
+    return () => {
+      window.clearTimeout(timer)
+      ctl?.abort()
+    }
+  }, [mode, parent, tab, wtMenuOpen, canBrowseRemote, browseSessionId, activeHostId, dir])
+  useEffect(() => {
+    if (!wtMenuOpen) return
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        setWtMenuOpen(false)
+        wtTriggerRef.current?.focus()
+      }
+    }
+    const onDown = (e: MouseEvent | PointerEvent) => {
+      const targetNode = e.target instanceof Node ? e.target : null
+      if (targetNode && (wtPopRef.current?.contains(targetNode) || wtTriggerRef.current?.contains(targetNode))) return
+      setWtMenuOpen(false)
+    }
+    window.addEventListener('keydown', onKey, true)
+    document.addEventListener('pointerdown', onDown, true)
+    document.addEventListener('mousedown', onDown, true)
+    return () => {
+      window.removeEventListener('keydown', onKey, true)
+      document.removeEventListener('pointerdown', onDown, true)
+      document.removeEventListener('mousedown', onDown, true)
+    }
+  }, [wtMenuOpen])
+  useEffect(() => {
+    if (mode !== 'tab' || parent || !wtMenuOpen) {
+      setWtPopPos(null)
+      return
+    }
+    const updatePos = () => {
+      const trig = wtTriggerRef.current
+      if (!trig) return
+      const rect = trig.getBoundingClientRect()
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      const width = Math.min(340, Math.max(240, vw - 24))
+      const left = Math.max(12, Math.min(rect.left, vw - width - 12))
+      const spaceBelow = vh - rect.bottom - 12
+      const spaceAbove = rect.top - 12
+      if (spaceBelow >= 220 || spaceBelow >= spaceAbove) {
+        setWtPopPos({ left, top: Math.min(vh - 80, rect.bottom + 6), width, maxHeight: Math.max(120, spaceBelow - 6) })
+      } else {
+        setWtPopPos({ left, bottom: Math.max(12, vh - rect.top + 6), width, maxHeight: Math.max(120, spaceAbove - 6) })
+      }
+    }
+    updatePos()
+    const scrollParents: HTMLElement[] = []
+    let curEl: HTMLElement | null = wtTriggerRef.current?.parentElement ?? null
+    while (curEl) {
+      scrollParents.push(curEl)
+      curEl = curEl.parentElement
+    }
+    window.addEventListener('resize', updatePos)
+    window.addEventListener('scroll', updatePos)
+    for (const sp of scrollParents) sp.addEventListener('scroll', updatePos, { passive: true })
+    return () => {
+      window.removeEventListener('resize', updatePos)
+      window.removeEventListener('scroll', updatePos)
+      for (const sp of scrollParents) sp.removeEventListener('scroll', updatePos)
+    }
+  }, [mode, parent, wtMenuOpen])
+  const linkedWtInfo = useMemo(
+    () => (activeHostId > 0 ? getCachedWorktreeForDir(activeHostId, dir, browseSessionId) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeHostId, dir, browseSessionId, wtCacheVer],
+  )
+  const cachedWtList = useMemo(
+    () => (activeHostId > 0 ? peekCachedWorktrees(activeHostId, dir, browseSessionId) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeHostId, dir, browseSessionId, wtCacheVer],
+  )
   useEffect(() => {
     mountedRef.current = true
     return () => {
@@ -959,6 +1574,8 @@ export function NewAgentDialog({
   }
   const cancelPendingStart = () => {
     cancelPreflightWait()
+    clearLaunchPhaseTimer()
+    setLaunchPhase('idle')
     setPreflightBlockedKind((prev) => (prev === null ? prev : null))
   }
   const launchSigFor = (targetSessId: string, checkDir: string, refreshTick: number) =>
@@ -1063,7 +1680,7 @@ export function NewAgentDialog({
     return ''
   })()
   const preflightBackendWarn = (() => {
-    if (createKind) return ''
+    if (createKind || isAgyAcpLaunch) return ''
     const pre = launchInfo?.preflight
     if (!pre || pre.preflight_failed || pre.backend_ok) return ''
     if (pre.backend_error === 'no_mux') return t('newAgent.preflightNoMux')
@@ -1079,56 +1696,110 @@ export function NewAgentDialog({
     effectiveHostAgents?.[kind] === 'missing' || effectiveHostAgents?.[kind] === 'broken'
   const preflightBlocksSubmit =
     tab === 'new' && (!!preflightDirWarn || !!preflightBackendWarn || preflightKindMissing)
+  const updateHmCatalog = (key: string, patch: Partial<HarnessModelCatalogEntry>) => {
+    const prev = hmCatalogsRef.current[key] ?? {
+      models: [],
+      source: 'none' as const,
+      canRefresh: false,
+      loading: false,
+      refreshing: false,
+      failed: false,
+      notice: '',
+    }
+    const next = { ...prev, ...patch }
+    hmCatalogsRef.current = { ...hmCatalogsRef.current, [key]: next }
+    setHmCatalogs(hmCatalogsRef.current)
+  }
   useEffect(() => {
     const seq = ++modelReqSeq.current
     const targetKey = `${sessId}|${sessHostId}|${kind}`
+    const pendingCommit = preserveModelOnKindCommitRef.current
+    const preserveCommit =
+      pendingCommit !== null &&
+      pendingCommit.kind === kind &&
+      (pendingCommit.hostId > 0 && sessHostId > 0 ? pendingCommit.hostId === sessHostId : pendingCommit.sessId === sessId)
+    if (pendingCommit !== null) preserveModelOnKindCommitRef.current = null
     if (prevModelTargetRef.current !== targetKey) {
       const [prevSess, prevHost, prevKind] = prevModelTargetRef.current.split('|')
       const loadedOnly = !prevSess && !!sessId && prevKind === kind && (!(Number(prevHost) > 0) || Number(prevHost) === sessHostId)
       prevModelTargetRef.current = targetKey
-      // (A model/effort chosen while the session list was loading stays.)
-      if (!loadedOnly) {
+      // (A model/effort chosen while the session list was loading stays, or committed atomically via Two-Level Picker.)
+      if (!loadedOnly && !preserveCommit) {
         setModelChoice('')
         setCustomModel('')
         setEffortChoice('')
       }
     }
-    setCachedModels([])
-    setModelSource('none')
-    setCanRefreshModels(false)
-    setModelLoadFailed(false)
-    setFetchingModels(false)
-    setRefreshingModels(false)
-    setRefreshNotice('')
+    const fallbackCommitKey =
+      preserveCommit && pendingCommit ? `${pendingCommit.sessId}|${pendingCommit.hostId}|${kind}` : ''
+    const preseeded =
+      hmCatalogsRef.current[targetKey] ?? (fallbackCommitKey ? hmCatalogsRef.current[fallbackCommitKey] : undefined)
+    if (preserveCommit && preseeded && !hmCatalogsRef.current[targetKey]) {
+      updateHmCatalog(targetKey, preseeded)
+    }
+    if (preserveCommit && preseeded && preseeded.models.length > 0) {
+      setCachedModels(preseeded.models)
+      setModelSource(preseeded.source)
+      setCanRefreshModels(preseeded.canRefresh)
+      setModelLoadFailed(preseeded.failed)
+      setFetchingModels(false)
+      setRefreshingModels(preseeded.refreshing)
+      setRefreshNotice(preseeded.notice)
+    } else {
+      setCachedModels([])
+      setModelSource('none')
+      setCanRefreshModels(false)
+      setModelLoadFailed(false)
+      setFetchingModels(false)
+      setRefreshingModels(false)
+      setRefreshNotice('')
+    }
     if (!sessId || noneInstalled || !agentSupportsStartupModel(kind)) {
       return
     }
     let alive = true
     const reqKind = kind
+    const startAuthGen = authGen()
     const flightKey = agentModelFlightKey(sessHostId, sessId, reqKind)
-    const isCurrent = () => alive && mountedRef.current && seq === modelReqSeq.current
+    const isStillMounted = () => mountedRef.current && authGen() === startAuthGen
+    const isCurrent = () => alive && isStillMounted() && seq === modelReqSeq.current
 
     const applyRefreshResult = (rr: AgentModelsResponse, preserveExistingOnFail = false) => {
-      if (!isCurrent()) return
+      if (!isStillMounted()) return
       const nextList = Array.isArray(rr.models) ? rr.models : []
       if (rr.refreshed === false) {
-        if (!preserveExistingOnFail || nextList.length > 0) {
-          if (!preserveExistingOnFail) {
+        const noticeText = t(modelRefreshErrorKey(reqKind, rr.refresh_error))
+        if (!preserveExistingOnFail) {
+          const nextSrc = rr.source ?? (nextList.length > 0 ? 'detected' : 'none')
+          updateHmCatalog(targetKey, { models: nextList, source: nextSrc, canRefresh: !!rr.can_refresh || true, failed: false, notice: noticeText })
+          if (isCurrent()) {
             setCachedModels(nextList)
-            setModelSource(rr.source ?? (nextList.length > 0 ? 'detected' : 'none'))
+            setModelSource(nextSrc)
           }
+        } else {
+          updateHmCatalog(targetKey, { canRefresh: !!rr.can_refresh || true, failed: false, notice: noticeText })
         }
-        setCanRefreshModels(!!rr.can_refresh || true)
-        setModelLoadFailed(false)
-        setRefreshNotice(t(modelRefreshErrorKey(reqKind, rr.refresh_error)))
+        if (isCurrent()) {
+          setCanRefreshModels(!!rr.can_refresh || true)
+          setModelLoadFailed(false)
+          setRefreshNotice(noticeText)
+        }
         return
       }
+      const nextSrc = rr.source ?? (nextList.length > 0 ? 'detected' : 'none')
       if (!preserveExistingOnFail || nextList.length > 0) {
-        setCachedModels(nextList)
-        setModelSource(rr.source ?? (nextList.length > 0 ? 'detected' : 'none'))
+        updateHmCatalog(targetKey, { models: nextList, source: nextSrc, canRefresh: !!rr.can_refresh, failed: false, notice: '' })
+        if (isCurrent()) {
+          setCachedModels(nextList)
+          setModelSource(nextSrc)
+        }
+      } else {
+        updateHmCatalog(targetKey, { canRefresh: !!rr.can_refresh, failed: false, notice: '' })
       }
-      setCanRefreshModels(!!rr.can_refresh)
-      setModelLoadFailed(false)
+      if (isCurrent()) {
+        setCanRefreshModels(!!rr.can_refresh)
+        setModelLoadFailed(false)
+      }
     }
 
     const attachRefresh = (
@@ -1139,25 +1810,35 @@ export function NewAgentDialog({
       if (!background) setFetchingModels(true)
       setRefreshingModels(true)
       setRefreshNotice('')
+      updateHmCatalog(targetKey, { loading: !background, refreshing: true, notice: '' })
       void p
         .then((rr) => applyRefreshResult(rr, background))
         .catch((err) => {
-          if (!isCurrent()) return
+          if (!isStillMounted()) return
           const code = err instanceof ApiError && (err.code === 'timeout' || err.code === 'aborted') ? 'timeout' : undefined
-          setRefreshNotice(t(modelRefreshErrorKey(reqKind, code)))
+          const noticeText = t(modelRefreshErrorKey(reqKind, code))
+          updateHmCatalog(targetKey, { notice: noticeText })
+          if (isCurrent()) setRefreshNotice(noticeText)
           if (opts?.restoreCacheOnError) {
             void api<AgentModelsResponse>('GET', `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(reqKind)}`)
               .then((r) => {
-                if (!isCurrent()) return
+                if (!isStillMounted()) return
                 const list = Array.isArray(r.models) ? r.models : []
-                setCachedModels(list)
-                setModelSource(r.source ?? (list.length > 0 ? 'detected' : 'none'))
-                setCanRefreshModels(!!r.can_refresh)
+                const nextSrc = r.source ?? (list.length > 0 ? 'detected' : 'none')
+                updateHmCatalog(targetKey, { models: list, source: nextSrc, canRefresh: !!r.can_refresh })
+                if (isCurrent()) {
+                  setCachedModels(list)
+                  setModelSource(nextSrc)
+                  setCanRefreshModels(!!r.can_refresh)
+                }
               })
               .catch(() => {})
           }
         })
         .finally(() => {
+          if (isStillMounted()) {
+            updateHmCatalog(targetKey, { loading: false, refreshing: false })
+          }
           if (!isCurrent()) return
           setFetchingModels(false)
           setRefreshingModels(false)
@@ -1170,12 +1851,16 @@ export function NewAgentDialog({
       // Read existing cache immediately so a background refresh never causes a blank flicker.
       void api<AgentModelsResponse>('GET', `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(reqKind)}`)
         .then((r) => {
-          if (!isCurrent()) return
+          if (!isStillMounted()) return
           const list = Array.isArray(r.models) ? r.models : []
           if (list.length > 0) {
-            setCachedModels(list)
-            setModelSource(r.source ?? 'detected')
-            setFetchingModels(false)
+            const nextSrc = r.source ?? 'detected'
+            updateHmCatalog(targetKey, { models: list, source: nextSrc, loading: false })
+            if (isCurrent()) {
+              setCachedModels(list)
+              setModelSource(nextSrc)
+              setFetchingModels(false)
+            }
           }
         })
         .catch(() => {})
@@ -1185,17 +1870,25 @@ export function NewAgentDialog({
       }
     }
 
-    setFetchingModels(true)
+    if (!(preserveCommit && preseeded && preseeded.models.length > 0)) {
+      setFetchingModels(true)
+      updateHmCatalog(targetKey, { loading: true, failed: false, notice: '' })
+    }
     void api<AgentModelsResponse>('GET', `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(reqKind)}`)
       .then((r) => {
-        if (!isCurrent()) return
+        if (!isStillMounted()) return
         const list = Array.isArray(r.models) ? r.models : []
         const src: ModelListSource = r.source ?? (list.length > 0 ? 'detected' : 'none')
         const canRef = !!r.can_refresh
+        if (!isCurrent()) {
+          updateHmCatalog(targetKey, { models: list, source: src, canRefresh: canRef, failed: false, loading: false, refreshing: false, notice: '' })
+          return
+        }
         setCachedModels(list)
         setModelSource(src)
         setCanRefreshModels(canRef)
         setModelLoadFailed(false)
+        updateHmCatalog(targetKey, { models: list, source: src, canRefresh: canRef, failed: false, notice: '' })
         const needInitial = shouldAutoFetchAgentModels(reqKind) && canRef && (src === 'none' || src === 'fallback')
         const needStale =
           shouldAutoFetchAgentModels(reqKind) &&
@@ -1216,34 +1909,305 @@ export function NewAgentDialog({
           attachRefresh(p, { background: runBackground })
         } else {
           setFetchingModels(false)
+          updateHmCatalog(targetKey, { loading: false })
         }
       })
       .catch((err) => {
+        if (!isStillMounted()) return
+        const isTimeout = err instanceof ApiError && (err.code === 'timeout' || err.code === 'aborted')
+        const isBusy = err instanceof ApiError && err.code === 'ssh_channels_busy'
+        const noticeText = t(isTimeout ? 'newAgent.modelLoadTimeout' : isBusy ? 'newAgent.modelRefreshBusy' : 'newAgent.modelLoadFailed')
+        updateHmCatalog(targetKey, { models: [], source: 'none', canRefresh: false, failed: true, loading: false, refreshing: false, notice: noticeText })
         if (!isCurrent()) return
         setCachedModels([])
         setModelSource('none')
         setCanRefreshModels(false)
         setModelLoadFailed(true)
         setFetchingModels(false)
-        const isTimeout = err instanceof ApiError && (err.code === 'timeout' || err.code === 'aborted')
-        const isBusy = err instanceof ApiError && err.code === 'ssh_channels_busy'
-        setRefreshNotice(t(isTimeout ? 'newAgent.modelLoadTimeout' : isBusy ? 'newAgent.modelRefreshBusy' : 'newAgent.modelLoadFailed'))
+        setRefreshNotice(noticeText)
       })
     return () => {
       alive = false
     }
   }, [sessId, sessHostId, kind, noneInstalled, modelRetryTick])
+  const effortState = resolveEffortState({
+    kind,
+    modelChoice,
+    isCustom: modelChoice === CUSTOM_MODEL,
+    cachedModels,
+    hostModelRaw: hostConfigModelRaw,
+    hostEffortRaw: hostConfigEffortRaw,
+    hostLaunchInfo: hostLaunchModel,
+    customModelRaw: customModel,
+  })
+  const effortChoiceInvalid =
+    effortChoice !== '' &&
+    (!effortState.visible ||
+      effortState.disabled ||
+      (effortState.efforts.length > 0 && !effortState.efforts.some((e) => e.level === effortChoice)))
+  useEffect(() => {
+    if (effortChoice === '' || fetchingModels || !hostsLoaded) return
+    if (modelChoice !== '' && modelChoice !== CUSTOM_MODEL && cachedModels.length === 0 && !modelLoadFailed) return
+    if (effortChoiceInvalid) {
+      setEffortChoice('')
+    }
+  }, [effortChoice, effortChoiceInvalid, fetchingModels, hostsLoaded, modelChoice, cachedModels.length, modelLoadFailed])
   const [placement, setPlacement] = useState<Placement>(lastPlacement)
   // In a git worktree of its own: Herdr sessions support native worktree.create
   // for all 4 agent kinds (with optional custom branch), while tmux supports
   // Claude Code (-w) and Codex (--worktree).
-  const [worktree, setWorktree] = useState(false)
-  const [worktreeBranch, setWorktreeBranch] = useState('')
-  const [agyMode, setAgyMode] = useState<AgyStartupMode>('')
-  const [agySandbox, setAgySandbox] = useState(false)
-  const [label, setLabel] = useState('')
-  const [first, setFirst] = useState('')
+  const [worktree, setWorktree] = useState<boolean>(() => initialDraft?.worktree ?? false)
+  const [worktreeBranch, setWorktreeBranch] = useState<string>(() => initialDraft?.worktreeBranch ?? '')
+  const [permissionMode, setPermissionMode] = useState<DraftPermissionMode>(() => initialDraft?.permissionMode ?? 'default')
+  const [permissionResetNotice, setPermissionResetNotice] = useState(false)
+  const [agyMode, setAgyMode] = useState<AgyStartupMode>(() =>
+    initialDraft?.kind === 'agy' && initialDraft.permissionMode && initialDraft.permissionMode !== 'default'
+      ? (initialDraft.permissionMode as AgyStartupMode)
+      : '',
+  )
+  const acpAvailability = useMemo(
+    () => resolveAgyAcpAvailability({ launchInfo, host: isAgyAcpLaunch ? acpHost : currentHost }),
+    [launchInfo, isAgyAcpLaunch, acpHost, currentHost],
+  )
+  const [label, setLabel] = useState<string>(() => initialDraft?.label ?? '')
+  const [first, setFirst] = useState<string>(() => initialDraft?.first ?? initialFirst ?? '')
+  const draftInputRef = useRef<HTMLTextAreaElement>(null)
+  useEffect(() => {
+    if (mode !== 'tab' || parent || tab !== 'new') return
+    const el = draftInputRef.current
+    if (!el) return
+    el.style.height = ''
+    if (first) {
+      el.style.height = `${Math.min(el.scrollHeight, 260)}px`
+    }
+  }, [first, mode, parent, tab])
   const [moreOpen, setMoreOpen] = useState(false)
+  const [historyHostScope, setHistoryHostScope] = useState<'current' | 'all'>(() => initialDraft?.historyHostScope ?? 'current')
+  const [activeIntentId, setActiveIntentId] = useState<string>(() => initialDraft?.activeIntentId ?? '')
+  const [pendingReqKey, setPendingReqKey] = useState<string>(() => initialDraft?.pendingReqKey ?? '')
+  const [pendingReqSig, setPendingReqSig] = useState<string>(() => initialDraft?.pendingReqSig ?? '')
+  const [launchRecovery, setLaunchRecovery] = useState<LaunchIntentRecoveryUi | null>(() => initialDraft?.launchRecovery ?? null)
+  const [intentLockMsg, setIntentLockMsg] = useState<string>(() =>
+    initialDraft?.launchRecovery?.showReconcilingBanner && initialDraft.launchRecovery.bannerKey
+      ? t(initialDraft.launchRecovery.bannerKey)
+      : '',
+  )
+  const [intentLockResend, setIntentLockResend] = useState<boolean>(() =>
+    Boolean(initialDraft?.launchRecovery ? initialDraft.launchRecovery.lockResend : initialDraft?.activeIntentId?.trim()),
+  )
+
+  // Mandatory High-Risk Auto-Approve Reset Guard:
+  // Any change to Host, Directory, Worktree, or Agent CLI tool automatically
+  // resets high-risk auto-approve permission modes back to safe default.
+  // Seeded from initialDraft when remounting a draft tab so any host/dir/kind
+  // fallback across remount immediately clears stale high-risk permissions.
+  const prevPermCtxRef = useRef({
+    hostId: initialDraft?.hostId ?? activeHostId,
+    dir: initialDraft?.dir ?? dir,
+    worktree: initialDraft?.worktree ?? worktree,
+    kind: initialDraft?.kind ?? kind,
+  })
+  useEffect(() => {
+    const prev = prevPermCtxRef.current
+    const res = resetHighRiskPermissionOnContextChange(
+      { ...prev, permissionMode },
+      { hostId: activeHostId, dir, worktree, kind },
+    )
+    prevPermCtxRef.current = { hostId: activeHostId, dir, worktree, kind }
+    if (res.permissionMode !== permissionMode) {
+      setPermissionMode(res.permissionMode)
+      if (res.permissionMode === 'default') {
+        setAgyMode('')
+      } else if (kind === 'agy') {
+        setAgyMode(res.permissionMode as AgyStartupMode)
+      }
+      if (res.didResetHighRisk) {
+        setPermissionResetNotice(true)
+      }
+    } else if (kind !== 'agy' && agyMode !== '') {
+      setAgyMode('')
+    }
+  }, [activeHostId, dir, worktree, kind, permissionMode, agyMode])
+
+  // Keep draft snapshot synced upward in tab mode so switching away to copy
+  // logs and switching back preserves every field and any pending launch intent
+  // with zero remote overhead.
+  useEffect(() => {
+    if (mode !== 'tab' || !onDraftChange) return
+    const pendingShell = selectedDiscoveredShell ?? (isDiscoveredShellChoice(sid) ? savedDiscoveredTarget : null)
+    const draftSavedHostId =
+      agyTransport === 'acp' && !parent && !inSession && acpHostId > 0
+        ? acpHostId
+        : activeHostId > 0
+          ? activeHostId
+          : undefined
+    onDraftChange({
+      tabMode: tab,
+      hostId: draftSavedHostId,
+      sessionId: sid || undefined,
+      newSessionName: newSessionName || undefined,
+      userPickedSession: terminalUserPicked || undefined,
+      discoveredShellTarget: pendingShell
+        ? {
+            host_id: pendingShell.host_id,
+            host_name: pendingShell.host_name,
+            mux_kind: pendingShell.mux_kind,
+            session_name: pendingShell.session_name,
+            ...(pendingShell.session_id ? { session_id: pendingShell.session_id } : {}),
+            ...(pendingShell.socket_path ? { socket_path: pendingShell.socket_path } : {}),
+          }
+        : null,
+      inSessionTargetIds: inSessionTargetIds.length > 0 ? inSessionTargetIds : undefined,
+      createdSessions: createdSessions.length > 0 ? createdSessions : undefined,
+      dir,
+      defaultDir,
+      kind,
+      modelChoice,
+      customModel,
+      effortChoice,
+      permissionMode,
+      worktree,
+      worktreeBranch,
+      agyTransport,
+      agySandbox,
+      agyAcpSandbox,
+      label,
+      first,
+      historyHostScope,
+      activeIntentId: activeIntentId || undefined,
+      pendingReqKey: pendingReqKey || undefined,
+      pendingReqSig: pendingReqSig || undefined,
+      launchRecovery,
+    })
+  }, [
+    mode,
+    onDraftChange,
+    tab,
+    activeHostId,
+    acpHostId,
+    parent,
+    inSession,
+    sid,
+    newSessionName,
+    terminalUserPicked,
+    selectedDiscoveredShell,
+    savedDiscoveredTarget,
+    inSessionTargetIds,
+    createdSessions,
+    dir,
+    defaultDir,
+    kind,
+    modelChoice,
+    customModel,
+    effortChoice,
+    permissionMode,
+    worktree,
+    worktreeBranch,
+    agyTransport,
+    agySandbox,
+    agyAcpSandbox,
+    label,
+    first,
+    historyHostScope,
+    activeIntentId,
+    pendingReqKey,
+    pendingReqSig,
+    launchRecovery,
+  ])
+
+  // On remount of a draft tab that has an unresolved pending launch intent,
+  // reconcile its status via GET /api/launch-intents/{id} to restore lock_resend
+  // and reconciliation banners accurately across draft tab switches.
+  useEffect(() => {
+    const intentIdToCheck = initialDraft?.activeIntentId?.trim()
+    if (!intentIdToCheck) return
+    let alive = true
+    const startAuthGen = authGen()
+    void api<LaunchIntentStatusResponse>('GET', `/api/launch-intents/${encodeURIComponent(intentIdToCheck)}`, undefined, {
+      timeoutMs: 8000,
+    })
+      .then((intentSnap) => {
+        if (!alive || !mountedRef.current || authGen() !== startAuthGen) return
+        const recUi = resolveLaunchIntentRecoveryUi(intentSnap)
+        const pendingFirst = first
+        if (intentSnap.status === 'succeeded') {
+          setFirst('')
+          setActiveIntentId('')
+          setPendingReqKey('')
+          setPendingReqSig('')
+          setLaunchRecovery(null)
+          setIntentLockMsg('')
+          setIntentLockResend(false)
+          if (intentSnap.session_id) {
+            const targetSess =
+              allSessionsRef.current.find((s) => s.id === intentSnap.session_id) ??
+              (agyTransport === 'acp' && activeHostId > 0
+                ? ({
+                    id: intentSnap.session_id,
+                    host_id: activeHostId,
+                    host_name: currentHost?.name || `#${activeHostId}`,
+                    state: 'running',
+                    created_at: Math.floor(Date.now() / 1000),
+                    viewers: 0,
+                    cols: 0,
+                    rows: 0,
+                    title: label.trim() || 'Antigravity',
+                    persistence: 'acp',
+                    mux_session: 'acp',
+                    observed: true,
+                  } as SessionInfo)
+                : undefined)
+            if (targetSess) {
+              const targetPane = intentSnap.pane_id ?? (targetSess.persistence === 'acp' ? 'acp' : '')
+              if (pendingFirst.trim() && (targetSess.persistence === 'acp' || agyTransport === 'acp')) {
+                onDone(targetSess, targetPane, pendingFirst, parent, {
+                  kind,
+                  label: label.trim() || undefined,
+                  dir: dir.trim() || undefined,
+                  initialPromptSent: true,
+                  autoSendFirst: true,
+                })
+                return
+              }
+              onOpen(targetSess, targetPane)
+              return
+            }
+          }
+          if (mode === 'tab') onClose()
+          return
+        }
+        setLaunchRecovery(recUi)
+        if (recUi.showReconcilingBanner && recUi.bannerKey) {
+          setIntentLockMsg(t(recUi.bannerKey))
+          setIntentLockResend(recUi.lockResend)
+        } else {
+          setIntentLockMsg('')
+          setIntentLockResend(false)
+          if (intentSnap.status === 'failed_retryable' && recUi.canAutoRetry) {
+            setActiveIntentId('')
+            setPendingReqKey('')
+            setPendingReqSig('')
+            setLaunchRecovery(null)
+          }
+        }
+      })
+      .catch((err) => {
+        if (!alive || !mountedRef.current || authGen() !== startAuthGen) return
+        if (err instanceof ApiError && err.status === 404) {
+          setActiveIntentId('')
+          setPendingReqKey('')
+          setPendingReqSig('')
+          setLaunchRecovery(null)
+          setIntentLockMsg('')
+          setIntentLockResend(false)
+        }
+        // Keep existing persisted launchRecovery UI on transient network error.
+      })
+    return () => {
+      alive = false
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // Historical conversations browser state (paginated, filterable, full-text body search, preview).
   const [searchQ, setSearchQ] = useState(() => (parent ? '' : initialResumeQuery ?? ''))
@@ -1291,6 +2255,11 @@ export function NewAgentDialog({
   // Selection (by stable `kind:id` key), inline maybe-running confirm, & conversation preview.
   const [pickedKey, setPickedKey] = useState<string | null>(null)
   const [pickedHitLoc, setPickedHitLoc] = useState('')
+  const [histCtxMenu, setHistCtxMenu] = useState<{
+    item: OldSession & { snippet?: string; hit_loc?: string }
+    anchor: DOMRect
+    el: HTMLElement | null
+  } | null>(null)
   const [maybeConfirmKey, setMaybeConfirmKey] = useState<string | null>(null)
   const [preview, setPreview] = useState<HistoryPreviewData | null>(null)
   const [previewBusy, setPreviewBusy] = useState(false)
@@ -1350,6 +2319,12 @@ export function NewAgentDialog({
   const toast = useToast()
   const [busy, setBusy] = useState(false)
   const [checkingUncertain, setCheckingUncertain] = useState(false)
+  useEffect(() => {
+    if (!busy && !waitingPreflight && !checkingUncertain) {
+      clearLaunchPhaseTimer()
+      setLaunchPhase('idle')
+    }
+  }, [busy, waitingPreflight, checkingUncertain])
   const [uncertainRec, setUncertainRec] = useState<UncertainNewAgentRef | null>(null)
   const [dupConfirmRec, setDupConfirmRec] = useState<UncertainNewAgentRef | null>(null)
   const [error, setError] = useState('')
@@ -1362,11 +2337,14 @@ export function NewAgentDialog({
     setUncertainRec(null)
   }, [sessId, dir, kind, tab])
 
-  const keyFor = useState(() => ({ sig: '', key: '' }))[0]
+  const keyFor = useState(() => ({
+    sig: initialDraft?.pendingReqSig ?? '',
+    key: initialDraft?.pendingReqKey ?? '',
+  }))[0]
   const keyOf = (sig: string) => {
     if (keyFor.sig !== sig) {
       keyFor.sig = sig
-      keyFor.key = crypto.randomUUID()
+      keyFor.key = localRandomUUID()
     }
     return keyFor.key
   }
@@ -1761,15 +2739,49 @@ export function NewAgentDialog({
 
   useEffect(() => {
     if (tab === 'resume') {
-      requestAnimationFrame(() => searchInput.current?.focus())
+      const isTouch = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)')?.matches)
+      if (!isTouch) requestAnimationFrame(() => searchInput.current?.focus())
     }
   }, [tab])
+
+  // On mobile (< 760px), when the virtual keyboard shrinks visualViewport, keep
+  // the currently focused input/textarea smoothly scrolled into view above the
+  // sticky .dialog-actions footer without trapping focus.
+  useEffect(() => {
+    if (mode === 'tab' || typeof window === 'undefined') return
+    const form = formRef.current
+    if (!form) return
+    const scrollFocusedIntoView = () => {
+      if (window.innerWidth >= 760) return
+      const active = document.activeElement as HTMLElement | null
+      if (!active || !form.contains(active)) return
+      if (!active.matches('input, textarea, select, [contenteditable="true"]')) return
+      requestAnimationFrame(() => {
+        if (document.activeElement === active && typeof active.scrollIntoView === 'function') {
+          active.scrollIntoView({ block: 'nearest' })
+        }
+      })
+    }
+    const onFocusIn = (e: FocusEvent) => {
+      const tgt = e.target as HTMLElement | null
+      if (!tgt || !tgt.matches('input, textarea, select, [contenteditable="true"]')) return
+      scrollFocusedIntoView()
+    }
+    form.addEventListener('focusin', onFocusIn)
+    const vv = window.visualViewport
+    vv?.addEventListener('resize', scrollFocusedIntoView)
+    return () => {
+      form.removeEventListener('focusin', onFocusIn)
+      vv?.removeEventListener('resize', scrollFocusedIntoView)
+    }
+  }, [mode])
 
   const focusedInitialKindRef = useRef(false)
   const showingMainForm =
     !(requestedHostMissing && !sess && !canCreateForLockedHost) &&
     !(
       !herdrs.length &&
+      !attachableDiscoveredShells.length &&
       !canCreateWithoutSessions &&
       !canCreateForLockedHost &&
       !terminalPending &&
@@ -1777,7 +2789,7 @@ export function NewAgentDialog({
     )
   useEffect(() => {
     if (!showingMainForm || tab !== 'new') return
-    if (dirPickerOpen || wtPickerOpen || confirmDiscard || inlineInstallHost) return
+    if (dirPickerOpen || wtPickerOpen || wtMenuOpen || hmPickerOpen || confirmDiscard || inlineInstallHost) return
     const active = typeof document !== 'undefined' ? document.activeElement : null
     const droppedToBody =
       typeof document !== 'undefined' &&
@@ -1796,6 +2808,20 @@ export function NewAgentDialog({
       }
       return
     }
+    if (mode === 'tab' && !parent) {
+      const isTouch = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)')?.matches)
+      if (isTouch) {
+        focusedInitialKindRef.current = true
+        return
+      }
+      const target = draftInputRef.current
+      if (!target) return
+      focusedInitialKindRef.current = true
+      if (!formRef.current || !active || !formRef.current.contains(active)) {
+        target.focus({ preventScroll: true })
+      }
+      return
+    }
     if (visibleKinds.length === 0) return
     focusedInitialKindRef.current = true
     const idx = visibleKinds.indexOf(kind)
@@ -1804,7 +2830,7 @@ export function NewAgentDialog({
     if (!formRef.current || !active || !formRef.current.contains(active)) {
       target.focus({ preventScroll: true })
     }
-  }, [showingMainForm, tab, noneInstalled, visibleKinds, kind, dirPickerOpen, wtPickerOpen, confirmDiscard, inlineInstallHost, recheckingAgents, activeHostId])
+  }, [showingMainForm, tab, mode, parent, noneInstalled, visibleKinds, kind, dirPickerOpen, wtPickerOpen, wtMenuOpen, hmPickerOpen, confirmDiscard, inlineInstallHost, recheckingAgents, activeHostId])
 
   const isSearchMode = searchQ.trim().length > 0
   const bodySearchDirty = isSearchMode && (bodyStatus !== 'done' || bodySearchSig !== historyFilterSig)
@@ -1961,7 +2987,7 @@ export function NewAgentDialog({
   if (kind === 'agy' && agyMode) {
     moreParts.push(agyMode)
   }
-  if (kind === 'agy' && agySandbox) {
+  if (kind === 'agy' && effectiveAgySandbox) {
     moreParts.push('sandbox')
   }
   if (first.trim()) moreParts.push(t('newAgent.summaryFirst'))
@@ -1971,16 +2997,37 @@ export function NewAgentDialog({
   const existingNamesOnTargetHost = useMemo(() => {
     if (!createKind || !selectedNewHost) return []
     const targetKind = createKind === 'tmux_new' ? 'tmux' : 'herdr'
-    const targetSock = selectedNewHost.tmux_socket ?? ''
-    return allSessions
+    const targetSock = normalizeComparableTmuxSocket(selectedNewHost.tmux_socket)
+    const fromSessions = allSessions
       .filter(
         (s) =>
           s.host_id === selectedNewHost.id &&
           s.persistence === targetKind &&
-          (targetKind !== 'tmux' || (s.tmux_socket ?? '') === targetSock),
+          (targetKind !== 'tmux' ||
+            normalizeComparableTmuxSocket(
+              (s.meta?.t === 'tmux' ? s.meta.socket_path : undefined) || s.tmux_socket,
+            ) === targetSock),
       )
       .map((s) => s.mux_session ?? '')
-  }, [createKind, selectedNewHost, allSessions])
+    const fromDiscovered = attachableDiscoveredShells
+      .filter(
+        (sh) =>
+          sh.host_id === selectedNewHost.id &&
+          sh.mux_kind === targetKind &&
+          (targetKind !== 'tmux' || normalizeComparableTmuxSocket(sh.socket_path) === targetSock),
+      )
+      .map((sh) => sh.session_name ?? '')
+    return [...fromSessions, ...fromDiscovered]
+  }, [createKind, selectedNewHost, allSessions, attachableDiscoveredShells])
+  const matchedTakenDiscoveredShell = useMemo(() => {
+    if (!createKind || !selectedNewHost || !newSessionName.trim()) return undefined
+    return findMatchingDiscoveredShellForName(attachableDiscoveredShells, {
+      hostId: selectedNewHost.id,
+      createKind,
+      name: newSessionName,
+      listedSocket: createKind === 'tmux_new' ? (selectedNewHost.tmux_socket ?? '') : undefined,
+    })
+  }, [createKind, selectedNewHost, newSessionName, attachableDiscoveredShells])
   const dupNewNameErr =
     createKind && newSessionName && !liveNewNameErrKey && isDuplicateMuxName(createKind === 'tmux_new' ? 'tmux' : 'herdr', newSessionName, existingNamesOnTargetHost)
       ? t('error.session_name_taken')
@@ -1999,7 +3046,7 @@ export function NewAgentDialog({
     dir.trim() !== defaultDir.trim() ||
     (modelChoice !== '' && (modelChoice !== CUSTOM_MODEL || customModel.trim() !== '')) ||
     effortChoice !== '' ||
-    (kind === 'agy' && (agyMode !== '' || agySandbox))
+    (kind === 'agy' && (agyMode !== '' || agySandbox || agyTransport === 'acp' || !agyAcpSandbox))
   )
   const close = () => {
     cancelPendingStart()
@@ -2026,6 +3073,53 @@ export function NewAgentDialog({
     }
     close()
   }
+  const tabDismissRef = useRef<() => void>(() => {})
+  tabDismissRef.current = () => {
+    if (dirPickerOpen || wtPickerOpen || wtMenuOpen || hmPickerOpen || confirmDiscard || !!inlineInstallHost) return
+    const form = formRef.current
+    if (form?.querySelector('[aria-haspopup][aria-expanded="true"]')) return
+    if (typeof document !== 'undefined' && document.querySelector('[aria-modal="true"], [role="dialog"], .menu[role="menu"], .listbox-select-pop, .new-agent-hm-pop, .new-agent-hm-sheet')) return
+    handleDialogDismiss()
+  }
+  const tabAutoFocusedRef = useRef(false)
+  useEffect(() => {
+    if (mode !== 'tab' || tabAutoFocusedRef.current) return
+    if (typeof window === 'undefined' || typeof document === 'undefined') return
+    const isTouch = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches)
+    if (isTouch) {
+      tabAutoFocusedRef.current = true
+      return
+    }
+    const form = formRef.current
+    if (!form) return
+    const ae = document.activeElement
+    if (ae && form.contains(ae)) {
+      tabAutoFocusedRef.current = true
+      return
+    }
+    const target = !parent && tab === 'new'
+      ? (noneInstalled ? recheckAgentsBtnRef.current : draftInputRef.current)
+      : form.querySelector<HTMLElement>('.new-agent-kinds [role="radio"][aria-checked="true"]')
+    if (target) {
+      target.focus()
+      tabAutoFocusedRef.current = true
+    }
+  })
+  useEffect(() => {
+    if (mode !== 'tab') return
+    if (typeof window === 'undefined' || typeof document === 'undefined') return
+    const onWinKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return
+      if (e.key !== 'Escape') return
+      const form = formRef.current
+      if (form && form.querySelector('[aria-haspopup][aria-expanded="true"]')) return
+      if (document.querySelector('[aria-modal="true"], [role="dialog"], .menu[role="menu"], .listbox-select-pop, .new-agent-hm-pop, .new-agent-hm-sheet')) return
+      e.preventDefault()
+      tabDismissRef.current()
+    }
+    window.addEventListener('keydown', onWinKeyDown)
+    return () => window.removeEventListener('keydown', onWinKeyDown)
+  }, [mode])
   const discardConfirmNode = confirmDiscard ? (
     <Confirm
       title={t('newAgent.discardTitle')}
@@ -2040,65 +3134,80 @@ export function NewAgentDialog({
     />
   ) : null
 
-  if (requestedHostMissing && !sess && !canCreateForLockedHost) {
+  const wrapEarlyShell = (title: string, icon: React.ReactNode, body: React.ReactNode) =>
+    mode === 'tab' ? (
+      <div className="new-agent-draft-pane">
+        <div className="new-agent-draft-notice">{body}</div>
+      </div>
+    ) : (
+      <Dialog title={title} onClose={close} guard={hasUnsavedInput} onGuardedClose={close} icon={icon}>
+        {body}
+      </Dialog>
+    )
+
+  if (requestedHostMissing && !sess && !canCreateForLockedHost && !hasAcpEligibleHost) {
     const hostPending = hostLockCheck?.pendingState ?? 'none'
     const waitingForHost = hostPending === 'none' && !hostsLoaded
     return (
       <>
-        <Dialog title={t('newAgent.title')} onClose={close} guard={hasUnsavedInput} onGuardedClose={close} icon={<Bot size={18} />}>
-          <p className="lead">
-            {waitingForHost || hostPending === 'loading'
-              ? t('newAgent.loadingSessions')
-              : hostPending === 'reconnecting'
-                ? t('newAgent.herdrReconnecting')
-                : t('newAgent.hostNoSession', { name: initialHostName || lockedHost?.name || String(hostLock) })}
-          </p>
-          <div className="dialog-actions">
-            <button type="button" className="btn" onClick={close}>
-              {t('common.close')}
-            </button>
-            {!waitingForHost && hostPending === 'none' && lockedHost && lockedHost.capabilities?.herdr !== 'installed' && (
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  if (onInstallHerdr) onInstallHerdr(lockedHost)
-                  else setInlineInstallHost(lockedHost)
-                }}
-              >
-                <Download size={15} aria-hidden="true" />
-                {t('herdrInstall.btn')}
+        {wrapEarlyShell(
+          t('newAgent.title'),
+          <Bot size={18} />,
+          <>
+            <p className="lead">
+              {waitingForHost || hostPending === 'loading'
+                ? t('newAgent.loadingSessions')
+                : hostPending === 'reconnecting'
+                  ? t('newAgent.herdrReconnecting')
+                  : t('newAgent.hostNoSession', { name: initialHostName || lockedHost?.name || String(hostLock) })}
+            </p>
+            <div className="dialog-actions">
+              <button type="button" className="btn" onClick={close}>
+                {t('common.close')}
               </button>
-            )}
-            {(herdrs.length > 0 || eligibleNewHosts.length > 0) && (
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => {
-                  cancelPendingStart()
-                  invalidateHistoryEpoch(true)
-                  setHostLock(undefined)
-                  setSid(herdrs[0]?.id ?? '')
-                  setNewSessionName('')
-                  setNewSessionNameErr('')
-                  setFork(false)
-                  setWorktree(false)
-                  setWorktreeBranch('')
-                  setPickedKey(null)
-                  setPickedHitLoc('')
-                  setProjectFilter('')
-                  setProjects([])
-                  setPool(null)
-                  setPoolError(null)
-                  setPoolWarnings([])
-                  setError('')
-                }}
-              >
-                {t('newAgent.chooseOtherHost')}
-              </button>
-            )}
-          </div>
-        </Dialog>
+              {!waitingForHost && hostPending === 'none' && lockedHost && lockedHost.capabilities?.herdr !== 'installed' && lockedHost.capabilities?.tmux !== 'installed' && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    if (onInstallHerdr) onInstallHerdr(lockedHost)
+                    else setInlineInstallHost(lockedHost)
+                  }}
+                >
+                  <Download size={15} aria-hidden="true" />
+                  {t('herdrInstall.btn')}
+                </button>
+              )}
+              {(herdrs.length > 0 || eligibleNewHosts.length > 0) && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => {
+                    cancelPendingStart()
+                    invalidateHistoryEpoch(true)
+                    setHostLock(undefined)
+                    setSid(herdrs[0]?.id ?? '')
+                    setNewSessionName('')
+                    setNewSessionNameErr('')
+                    setFork(false)
+                    setWorktree(false)
+                    setWorktreeBranch('')
+                    setPickedKey(null)
+                    setPickedHitLoc('')
+                    setProjectFilter('')
+                    setProjects([])
+                    setPool(null)
+                    setPoolError(null)
+                    setPoolWarnings([])
+                    setError('')
+                  }}
+                >
+                  {t('newAgent.chooseOtherHost')}
+                </button>
+              )}
+            </div>
+          </>,
+        )}
         {discardConfirmNode}
       </>
     )
@@ -2106,30 +3215,30 @@ export function NewAgentDialog({
 
   if (
     !herdrs.length &&
+    !attachableDiscoveredShells.length &&
     !canCreateWithoutSessions &&
     !canCreateForLockedHost &&
+    !hasAcpEligibleHost &&
     !terminalPending &&
     !(terminalHostUnavailable && eligibleNewHosts.length > 0)
   ) {
     if (sessionPendingState !== 'none' || (!parent && !hostsLoaded)) {
       return (
         <>
-          <Dialog
-            title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')}
-            onClose={close}
-            guard={hasUnsavedInput}
-            onGuardedClose={close}
-            icon={parent ? <GitFork size={18} /> : <Bot size={18} />}
-          >
-            <p className="lead">
-              {t(!parent && !hostsLoaded ? 'newAgent.loadingSessions' : sessionPendingState === 'loading' ? 'newAgent.loadingSessions' : 'newAgent.herdrReconnecting')}
-            </p>
-            <div className="dialog-actions">
-              <button type="button" className="btn" onClick={close}>
-                {t('common.close')}
-              </button>
-            </div>
-          </Dialog>
+          {wrapEarlyShell(
+            t(parent ? 'newAgent.subagentTitle' : 'newAgent.title'),
+            parent ? <GitFork size={18} /> : <Bot size={18} />,
+            <>
+              <p className="lead">
+                {t(!parent && !hostsLoaded ? 'newAgent.loadingSessions' : sessionPendingState === 'loading' ? 'newAgent.loadingSessions' : 'newAgent.herdrReconnecting')}
+              </p>
+              <div className="dialog-actions">
+                <button type="button" className="btn" onClick={close}>
+                  {t('common.close')}
+                </button>
+              </div>
+            </>,
+          )}
           {discardConfirmNode}
         </>
       )
@@ -2149,61 +3258,61 @@ export function NewAgentDialog({
         />
       )
     }
-    const installableHosts = availHosts.filter((h) => h.capabilities?.herdr !== 'installed')
+    const installableHosts = availHosts.filter(
+      (h) => h.capabilities?.herdr !== 'installed' && h.capabilities?.tmux !== 'installed',
+    )
     const chosenHost = installableHosts.find((h) => h.id === installHostId) ?? installableHosts[0] ?? null
     return (
       <>
-        <Dialog
-          title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')}
-          onClose={close}
-          guard={hasUnsavedInput}
-          onGuardedClose={close}
-          icon={parent ? <GitFork size={18} /> : <Bot size={18} />}
-        >
-          <p className="lead">{t(parent ? 'newAgent.parentSessionGone' : 'newAgent.noHerdr')}</p>
-          {!parent && installableHosts.length > 0 && (
-            <div className="new-agent-herdr-box">
-              <p className="hint">{t('newAgent.installHerdrLead')}</p>
-              {installableHosts.length > 1 && (
-                <label className="field">
-                  <span>{t('herdrInstall.selectHost')}</span>
-                  <select
-                    className="select"
-                    value={chosenHost?.id ?? ''}
-                    onChange={(e) => setInstallHostId(Number(e.target.value))}
-                  >
-                    {installableHosts.map((h) => (
-                      <option key={h.id} value={h.id}>
-                        {h.name} ({h.username}@{h.address})
-                      </option>
-                    ))}
-                  </select>
-                </label>
+        {wrapEarlyShell(
+          t(parent ? 'newAgent.subagentTitle' : 'newAgent.title'),
+          parent ? <GitFork size={18} /> : <Bot size={18} />,
+          <>
+            <p className="lead">{t(parent ? 'newAgent.parentSessionGone' : 'newAgent.noHerdr')}</p>
+            {!parent && installableHosts.length > 0 && (
+              <div className="new-agent-herdr-box">
+                <p className="hint">{t('newAgent.installHerdrLead')}</p>
+                {installableHosts.length > 1 && (
+                  <label className="field">
+                    <span>{t('herdrInstall.selectHost')}</span>
+                    <select
+                      className="select"
+                      value={chosenHost?.id ?? ''}
+                      onChange={(e) => setInstallHostId(Number(e.target.value))}
+                    >
+                      {installableHosts.map((h) => (
+                        <option key={h.id} value={h.id}>
+                          {h.name} ({h.username}@{h.address})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+              </div>
+            )}
+            <div className="dialog-actions">
+              <button type="button" className="btn" onClick={close}>
+                {t('common.close')}
+              </button>
+              {!parent && chosenHost && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => {
+                    if (onInstallHerdr) {
+                      onInstallHerdr(chosenHost)
+                    } else {
+                      setInlineInstallHost(chosenHost)
+                    }
+                  }}
+                >
+                  <Download size={15} aria-hidden="true" />
+                  {t('herdrInstall.btn')}
+                </button>
               )}
             </div>
-          )}
-          <div className="dialog-actions">
-            <button type="button" className="btn" onClick={close}>
-              {t('common.close')}
-            </button>
-            {!parent && chosenHost && (
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => {
-                  if (onInstallHerdr) {
-                    onInstallHerdr(chosenHost)
-                  } else {
-                    setInlineInstallHost(chosenHost)
-                  }
-                }}
-              >
-                <Download size={15} aria-hidden="true" />
-                {t('herdrInstall.btn')}
-              </button>
-            )}
-          </div>
-        </Dialog>
+          </>,
+        )}
         {discardConfirmNode}
       </>
     )
@@ -2235,6 +3344,8 @@ export function NewAgentDialog({
             ? ' ' + t('newAgent.checkStarted')
             : ''
       setError((/not an available shell/i.test(why) ? t('newAgent.shellNotReady') : t('newAgent.failed', { why })) + suffix)
+    } else if (err.code === 'agy_auth_required') {
+      setError(t('newAgent.agyAuthRequired'))
     } else if (err.code === 'busy' || err.code === 'in_progress') {
       setError(t('newAgent.busy'))
     } else if (err.code === 'gone') {
@@ -2248,12 +3359,17 @@ export function NewAgentDialog({
 
   const finishLaunch = async (
     r: {
+      session_id?: string
       pane?: string
+      workspace?: string
+      acp_sid?: string
+      transport?: 'acp' | 'terminal'
       tmux?: string
       tmux_session_id?: string
       tmux_socket?: string
       in_session?: boolean
       prompt_sent?: boolean
+      prompt_unknown?: boolean
       prompt?: string
       worktree_path?: string
       worktree_branch?: string
@@ -2292,6 +3408,8 @@ export function NewAgentDialog({
         })
       }
       setError(t('newAgent.unknown') + (r.tmux ? ' ' + t('newAgent.which', { w: r.tmux }) : ''))
+      clearLaunchPhaseTimer()
+      setLaunchPhase('idle')
       setBusy(false)
       setCheckingUncertain(false)
       submittingRef.current = false
@@ -2299,8 +3417,14 @@ export function NewAgentDialog({
     }
     setUncertainRec(null)
     setDupConfirmRec(null)
+    setActiveIntentId('')
+    setPendingReqKey('')
+    setPendingReqSig('')
+    setLaunchRecovery(null)
+    setIntentLockMsg('')
+    setIntentLockResend(false)
     if (r.worktree_path) {
-      recordCreatedWorktree(targetSess.host_id, r.worktree_path, useDir, r.worktree_branch)
+      recordCreatedWorktree(targetSess.host_id, r.worktree_path, useDir, r.worktree_branch, targetSess.id)
     }
     writeRecentDirForHost(local, targetSess.host_id, useDir)
     keepLastSession(targetSess.id)
@@ -2330,17 +3454,57 @@ export function NewAgentDialog({
       fork: useFork,
       dialogFirst: launchFirst,
       promptSent: r.prompt_sent,
+      promptUnknown: r.prompt_unknown,
       returnedPrompt: r.prompt,
       fromCheck: opts?.fromCheck,
       fromDupCheck: opts?.fromDupCheck,
     })
-    if (useKind === 'devin' && r.prompt_sent === false) {
-      toast(t(said ? 'newAgent.devinPromptDraft' : 'newAgent.devinPromptManual'))
+    if (useKind === 'devin' && (r.prompt_sent === false || r.prompt_unknown === true)) {
+      toast(t(r.prompt_unknown ? 'newAgent.devinPromptUnknown' : said ? 'newAgent.devinPromptDraft' : 'newAgent.devinPromptManual'))
+    }
+    const isNewWithPrompt = !useResume && !useFork && Boolean(launchFirst.trim())
+    const autoSendFirst =
+      useKind !== 'devin' &&
+      isNewWithPrompt &&
+      !opts?.fromDupCheck &&
+      said.trim().length > 0
+    const initialPromptSent =
+      useKind === 'devin'
+        ? Boolean(launchFirst.trim()) && r.prompt_sent === true
+        : autoSendFirst
+    const doneMeta: NewAgentStartMeta = {
+      kind: useKind,
+      label: launchLabel || undefined,
+      dir: useDir || undefined,
+      initialPromptSent,
+      autoSendFirst,
+    }
+    if (r.transport === 'acp' && r.session_id) {
+      const existingAcp = allSessionsRef.current.find((x) => x.id === r.session_id)
+      const acpSess: SessionInfo = existingAcp ?? {
+        id: r.session_id,
+        host_id: targetSess.host_id,
+        host_name: targetSess.host_name,
+        state: 'running',
+        created_at: Math.floor(Date.now() / 1000),
+        viewers: 0,
+        cols: 0,
+        rows: 0,
+        title: launchLabel || 'Antigravity',
+        persistence: 'acp',
+        mux_session: 'acp',
+        observed: true,
+        source_label: r.acp_sid ? `acp:${r.acp_sid.slice(0, 8)}` : 'acp',
+        ...(r.acp_sid ? { inbox_server_key: `acp:${r.acp_sid}` } : {}),
+      }
+      submittingRef.current = false
+      onDone(acpSess, r.pane || 'acp', said, parent, doneMeta)
+      return
     }
     if (r.tmux) {
       if (r.in_session) {
         submittingRef.current = false
-        onDone(targetSess, r.pane ?? '', said, parent, { kind: useKind, label: launchLabel || undefined, dir: useDir || undefined })
+        onDone(targetSess, r.pane ?? '', said, parent, doneMeta)
         return
       }
       let opened: SessionInfo
@@ -2366,11 +3530,11 @@ export function NewAgentDialog({
       }
       if (isStale()) return
       submittingRef.current = false
-      onDone(opened, '', said, parent, { kind: useKind, label: launchLabel || undefined, dir: useDir || undefined })
+      onDone(opened, '', said, parent, doneMeta)
       return
     }
     submittingRef.current = false
-    onDone(targetSess, r.pane ?? '', said, parent, { kind: useKind, label: launchLabel || undefined, dir: useDir || undefined })
+    onDone(targetSess, r.pane ?? '', said, parent, doneMeta)
   }
 
   const recheckUncertain = async (rec: UncertainNewAgentRef, fromDup = false) => {
@@ -2434,13 +3598,19 @@ export function NewAgentDialog({
     }
   }
 
+  const hasAcpHostTarget = isAgyAcpLaunch && activeHostId > 0 && acpAvailability.available
+  const hasLaunchTarget = Boolean(sess || selectedDiscoveredShell || (createKind && selectedNewHost) || hasAcpHostTarget)
+  const acpTargetBlocked = isAgyAcpLaunch && !hasAcpHostTarget
+
   const startSession = async (
     override?: OldSession,
-    opts?: { confirmDuplicate?: boolean; forceFork?: boolean; confirmMaybeRunning?: boolean },
+    opts?: { confirmDuplicate?: boolean; retrySameKey?: boolean; forceFork?: boolean; confirmMaybeRunning?: boolean },
   ) => {
+    if (intentLockResend) return
     if (submittingRef.current || busy || waitingPreflightRef.current !== null) return
-    if (terminalPending || terminalHostUnavailable) return
-    if (!sess && (!createKind || !selectedNewHost)) return
+    if (!isAgyAcpLaunch && (terminalPending || terminalHostUnavailable)) return
+    if (!hasLaunchTarget) return
+    if (acpTargetBlocked) return
     const target = override ?? (tab === 'resume' ? picked : null)
     const isFreshBodyHit = (item: OldSession | null): boolean =>
       !!item &&
@@ -2490,7 +3660,7 @@ export function NewAgentDialog({
           kind: useKind,
           modelChoice,
           customModel,
-          effortChoice,
+          effortChoice: effortChoiceInvalid ? '' : effortChoice,
           isCustom: modelChoice === CUSTOM_MODEL,
           cachedModels,
           hostModelRaw: launchInfo?.models?.[useKind]?.model,
@@ -2511,28 +3681,32 @@ export function NewAgentDialog({
       setError(t('newAgent.invalidEffort'))
       return
     }
-    if (createKind) {
+    if (createKind && !isAgyAcpLaunch) {
       if (effectiveNewNameErr) {
         setNewSessionNameErr(effectiveNewNameErr)
         return
       }
     }
 
+    const useAgyAcp = !useResume && !parent && !inSession && useKind === 'agy' && agyTransport === 'acp'
+
     // Freeze the exact launch target & options at the moment the user initiates
     // Start so background refreshes (/api/hosts, /api/sessions, model list)
     // cannot mutate or silently cancel the submission.
     const snap = {
-      sess,
-      createKind,
-      selectedNewHost,
-      newSessionName,
+      sess: useAgyAcp ? undefined : sess,
+      selectedDiscoveredShell: useAgyAcp ? undefined : selectedDiscoveredShell,
+      createKind: useAgyAcp ? null : createKind,
+      selectedNewHost: useAgyAcp ? null : selectedNewHost,
+      newSessionName: useAgyAcp ? '' : newSessionName,
       preflightSessId: sessId,
       useDir,
       useKind,
       useModel,
       useEffort,
       useMode: !useResume && useKind === 'agy' && (agyMode === 'accept-edits' || agyMode === 'auto' || agyMode === 'plan') ? agyMode : '',
-      useSandbox: !useResume && useKind === 'agy' && agySandbox,
+      useTransport: useAgyAcp ? ('acp' as const) : undefined,
+      useSandbox: !useResume && useKind === 'agy' && (useAgyAcp ? agyAcpSandbox : agySandbox),
       useLabel: label.trim(),
       useWorktree: !useResume && inWorktree,
       useWorktreeBranch: worktreeBranch.trim(),
@@ -2541,7 +3715,12 @@ export function NewAgentDialog({
       useResume,
       useFork,
       refreshTick: launchInfoRefreshTick,
-      hostId: sess?.host_id ?? selectedNewHost?.id ?? activeHostId,
+      hostId: useAgyAcp
+        ? activeHostId
+        : (sess?.host_id ?? selectedDiscoveredShell?.host_id ?? selectedNewHost?.id ?? activeHostId),
+      hostName: useAgyAcp
+        ? (acpHost?.name ?? currentHost?.name ?? initialHostName ?? '')
+        : (sess?.host_name ?? selectedDiscoveredShell?.host_name ?? selectedNewHost?.name ?? currentHost?.name ?? initialHostName ?? ''),
     }
 
     setPreflightBlockedKind(null)
@@ -2559,6 +3738,7 @@ export function NewAgentDialog({
         const waitToken = ++preflightWaitSeqRef.current
         waitingPreflightRef.current = waitToken
         setWaitingPreflight(true)
+        setLaunchPhase('preflight')
         if (launchInfoTimerRef.current !== null) {
           clearTimeout(launchInfoTimerRef.current)
           launchInfoTimerRef.current = null
@@ -2588,7 +3768,7 @@ export function NewAgentDialog({
           const pre = raced.data?.preflight
           if (pre && !pre.preflight_failed) {
             const dirBlocked = !pre.dir_ok
-            const backendBlocked = !snap.createKind && !pre.backend_ok
+            const backendBlocked = !snap.createKind && !snap.useTransport && !pre.backend_ok
             const latest = newestHostCaps(
               hostCapsByIdRef.current,
               snap.hostId,
@@ -2613,7 +3793,9 @@ export function NewAgentDialog({
 
     const confirmDuplicate = Boolean(
       opts?.confirmDuplicate ||
-        (uncertainRec?.noPane &&
+        (!opts?.retrySameKey &&
+          !useAgyAcp &&
+          uncertainRec?.noPane &&
           uncertainRec.sessionId === (snap.sess?.id ?? '') &&
           uncertainRec.kind === snap.useKind &&
           normalizeLaunchDir(uncertainRec.dir) === normalizeLaunchDir(snap.useDir)),
@@ -2624,15 +3806,216 @@ export function NewAgentDialog({
     }
 
     submittingRef.current = true
+    setWtMenuOpen(false)
     setDupConfirmRec(null)
     setUncertainRec(null)
+    clearLaunchPhaseTimer()
+    setLaunchPhase('preflight')
     setBusy(true)
     setError('')
     setNewSessionNameErr('')
 
+    const intentHostId = snap.sess?.host_id ?? snap.selectedDiscoveredShell?.host_id ?? snap.selectedNewHost?.id ?? snap.hostId
+    const intentMuxKind: '' | 'herdr' | 'tmux' = snap.sess
+      ? snap.sess.persistence === 'herdr' || snap.sess.persistence === 'tmux'
+        ? snap.sess.persistence
+        : ''
+      : snap.selectedDiscoveredShell
+        ? snap.selectedDiscoveredShell.mux_kind
+        : snap.createKind === 'herdr_new'
+          ? 'herdr'
+          : snap.createKind === 'tmux_new'
+            ? 'tmux'
+            : ''
+    const intentMuxSession = snap.sess
+      ? snap.sess.mux_session ?? ''
+      : snap.selectedDiscoveredShell
+        ? snap.selectedDiscoveredShell.mux_kind === 'herdr' && snap.selectedDiscoveredShell.session_name === 'default'
+          ? ''
+          : snap.selectedDiscoveredShell.session_name
+        : snap.createKind
+          ? snap.newSessionName.trim()
+          : ''
+    const preBodySig = {
+      dir: snap.useDir,
+      kind: snap.useKind,
+      label: snap.useLabel,
+      resume: snap.useResume,
+      fork: snap.useFork,
+      worktree: snap.useWorktree,
+      worktree_branch: snap.useWorktreeBranch,
+      model: snap.useModel,
+      effort: snap.useEffort,
+      mode: snap.useMode,
+      agy_transport: snap.useTransport ?? '',
+      sandbox: snap.useSandbox,
+      prompt: snap.useKind === 'devin' && !snap.useResume && snap.useFirst.trim() ? snap.useFirst.trim() : '',
+      create_kind: snap.createKind ?? '',
+      new_session_name: snap.createKind ? snap.newSessionName.trim() : '',
+    }
+    const targetSigId =
+      snap.useTransport === 'acp'
+        ? `acp:${intentHostId}`
+        : (snap.sess?.id ??
+          (snap.selectedDiscoveredShell ? discoveredShellOptionValue(snap.selectedDiscoveredShell) : `${snap.createKind ?? 'none'}:${intentHostId}:${intentMuxSession}`))
+    const reqSig = newAgentRequestSig(preBodySig, targetSigId)
+    const reqKey = keyOf(reqSig)
+    const intentId = 'li_' + reqKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 56)
+    const hasDevinFirstTurn = Boolean(snap.useKind === 'devin' && !snap.useResume && snap.useFirst.trim())
+    const creatingMux = !snap.useTransport && !snap.sess && Boolean(snap.selectedDiscoveredShell || (snap.createKind && snap.selectedNewHost))
+    setIntentLockMsg('')
+    setIntentLockResend(false)
+    setLaunchRecovery(null)
+
+    if (intentHostId > 0) {
+      setActiveIntentId(intentId)
+      setPendingReqKey(reqKey)
+      setPendingReqSig(reqSig)
+      // Write-ahead zero-secret launch_intent MUST complete BEFORE calling
+      // createMuxSession() or any remote host mutation. Never sends prompt plaintext.
+      try {
+        const reg = await api<LaunchIntentStatusResponse>(
+          'POST',
+          '/api/launch-intents',
+          {
+            intent_id: intentId,
+            host_id: intentHostId,
+            agent_kind: snap.useKind,
+            cwd: snap.useDir,
+            mux_kind: intentMuxKind,
+            mux_session: intentMuxSession,
+            session_id: snap.sess?.id ?? '',
+            ...(creatingMux ? { mux_step: 'in_flight' } : {}),
+            has_first_turn: hasDevinFirstTurn,
+          },
+          { timeoutMs: 8000 },
+        )
+        if (isStale()) return
+        const pendingFirst = snap.useFirst
+        if (reg && reg.status === 'succeeded') {
+          setFirst('')
+          setActiveIntentId('')
+          setPendingReqKey('')
+          setPendingReqSig('')
+          setLaunchRecovery(null)
+          setIntentLockMsg('')
+          setIntentLockResend(false)
+          setBusy(false)
+          submittingRef.current = false
+          if (reg.session_id) {
+            const existingSess =
+              allSessionsRef.current.find((s) => s.id === reg.session_id) ??
+              (snap.useTransport === 'acp' && snap.hostId > 0
+                ? ({
+                    id: reg.session_id,
+                    host_id: snap.hostId,
+                    host_name: snap.hostName || `#${snap.hostId}`,
+                    state: 'running',
+                    created_at: Math.floor(Date.now() / 1000),
+                    viewers: 0,
+                    cols: 0,
+                    rows: 0,
+                    title: snap.useLabel || 'Antigravity',
+                    persistence: 'acp',
+                    mux_session: 'acp',
+                    observed: true,
+                  } as SessionInfo)
+                : undefined)
+            if (existingSess) {
+              const targetPane = reg.pane_id ?? (existingSess.persistence === 'acp' ? 'acp' : '')
+              if (pendingFirst.trim() && (existingSess.persistence === 'acp' || snap.useTransport === 'acp')) {
+                onDone(existingSess, targetPane, pendingFirst, parent, {
+                  kind: snap.useKind,
+                  label: snap.useLabel || undefined,
+                  dir: snap.useDir || undefined,
+                  initialPromptSent: true,
+                  autoSendFirst: true,
+                })
+                return
+              }
+              onOpen(existingSess, targetPane)
+              return
+            }
+          }
+          if (mode === 'tab') onClose()
+          return
+        }
+        if (reg && reg.status === 'reconciling' && (reg.cli_step === 'in_flight' || reg.cli_step === 'unknown')) {
+          const recUi = resolveLaunchIntentRecoveryUi({ ...reg, lock_resend: true })
+          setLaunchRecovery(recUi)
+          if (recUi.bannerKey) setIntentLockMsg(t(recUi.bannerKey))
+          setIntentLockResend(true)
+          setBusy(false)
+          submittingRef.current = false
+          return
+        }
+      } catch (err) {
+        if (isStale()) return
+        if (!(err instanceof ApiError && err.status === 409 && err.code !== 'read_only_agent')) {
+          setActiveIntentId('')
+          setPendingReqKey('')
+          setPendingReqSig('')
+          setLaunchRecovery(null)
+          setError(errorText(err))
+          setBusy(false)
+          submittingRef.current = false
+          return
+        }
+      }
+    }
+
     let targetSess: SessionInfo | undefined = snap.sess
     let launchedInNewTmux = false
-    if (!targetSess && snap.createKind && snap.selectedNewHost) {
+    if (!targetSess && !snap.useTransport && snap.selectedDiscoveredShell) {
+      setCreatingSession(true)
+      try {
+        const attached = await attachDiscoveredShellSession(snap.selectedDiscoveredShell)
+        if (isStale()) return
+        targetSess = attached
+        launchedInNewTmux = attached.persistence === 'tmux'
+        const optVal = discoveredShellOptionValue(snap.selectedDiscoveredShell)
+        setCreatedSessions((prev) => (prev.some((x) => x.id === attached.id) ? prev : [...prev, attached]))
+        markInSessionTarget(attached)
+        setSavedDiscoveredTarget(null)
+        setDiscoveredShells((prev) => prev.filter((x) => discoveredShellOptionValue(x) !== optVal))
+        setSid(attached.id)
+        if (intentHostId > 0) {
+          await api<LaunchIntentStatusResponse>(
+            'POST',
+            '/api/launch-intents',
+            {
+              intent_id: intentId,
+              host_id: intentHostId,
+              agent_kind: snap.useKind,
+              cwd: snap.useDir,
+              mux_kind: attached.persistence === 'herdr' || attached.persistence === 'tmux' ? attached.persistence : intentMuxKind,
+              mux_session: attached.mux_session ?? '',
+              session_id: attached.id,
+              mux_step: 'succeeded',
+              has_first_turn: hasDevinFirstTurn,
+            },
+            { timeoutMs: 8000 },
+          ).catch(() => {})
+          if (isStale()) return
+        }
+      } catch (err) {
+        if (isStale()) return
+        if (err instanceof ApiError && !isUncertainNewAgentError(err.code)) {
+          setActiveIntentId('')
+          setPendingReqKey('')
+          setPendingReqSig('')
+          setLaunchRecovery(null)
+        }
+        setError(t('newAgent.createSessionFailed', { why: errorText(err) }))
+        setCreatingSession(false)
+        setBusy(false)
+        submittingRef.current = false
+        return
+      } finally {
+        if (!isStale()) setCreatingSession(false)
+      }
+    }
+    if (!targetSess && !snap.useTransport && snap.createKind && snap.selectedNewHost) {
       setCreatingSession(true)
       try {
         const created = await createMuxSession({
@@ -2645,6 +4028,10 @@ export function NewAgentDialog({
         const expectedPersistence = snap.createKind === 'herdr_new' ? 'herdr' : 'tmux'
         if (created.persistence !== expectedPersistence) {
           void api('DELETE', '/api/sessions/' + created.id).catch(() => {})
+          setActiveIntentId('')
+          setPendingReqKey('')
+          setPendingReqSig('')
+          setLaunchRecovery(null)
           setError(
             t(expectedPersistence === 'herdr' ? 'newAgent.createHerdrFallback' : 'newAgent.createTmuxFallback', {
               name: snap.selectedNewHost.name,
@@ -2658,12 +4045,39 @@ export function NewAgentDialog({
         targetSess = created
         launchedInNewTmux = expectedPersistence === 'tmux'
         setCreatedSessions((prev) => (prev.some((x) => x.id === created.id) ? prev : [...prev, created]))
+        markInSessionTarget(created)
         setSid(created.id)
         onSessionCreated?.(created)
+        if (intentHostId > 0) {
+          await api<LaunchIntentStatusResponse>(
+            'POST',
+            '/api/launch-intents',
+            {
+              intent_id: intentId,
+              host_id: intentHostId,
+              agent_kind: snap.useKind,
+              cwd: snap.useDir,
+              mux_kind: created.persistence === 'herdr' || created.persistence === 'tmux' ? created.persistence : intentMuxKind,
+              mux_session: created.mux_session ?? '',
+              session_id: created.id,
+              mux_step: 'succeeded',
+              has_first_turn: hasDevinFirstTurn,
+            },
+            { timeoutMs: 8000 },
+          ).catch(() => {})
+          if (isStale()) return
+        }
       } catch (err) {
         if (isStale()) return
+        if (err instanceof ApiError && !isUncertainNewAgentError(err.code)) {
+          setActiveIntentId('')
+          setPendingReqKey('')
+          setPendingReqSig('')
+          setLaunchRecovery(null)
+        }
         if (err instanceof ApiError) {
           if (err.code === 'session_name_taken' || err.code === 'invalid_session_name') {
+            if (err.code === 'session_name_taken') refreshDiscoveredShells()
             setNewSessionNameErr(err.human)
             setError(t('newAgent.createSessionFailed', { why: err.human }))
           } else if (err.code === 'password_required') {
@@ -2685,13 +4099,38 @@ export function NewAgentDialog({
       }
     }
 
-    if (!targetSess) {
+    const acpDirectHost = snap.useTransport === 'acp' && !targetSess && snap.hostId > 0
+    if (!targetSess && !acpDirectHost) {
+      setActiveIntentId('')
+      setPendingReqKey('')
+      setPendingReqSig('')
+      setLaunchRecovery(null)
       setBusy(false)
       submittingRef.current = false
       return
     }
+    if (!targetSess) {
+      targetSess = {
+        id: `host_${snap.hostId}`,
+        host_id: snap.hostId,
+        host_name: snap.hostName || `#${snap.hostId}`,
+        state: 'running',
+        created_at: Math.floor(Date.now() / 1000),
+        viewers: 0,
+        cols: 0,
+        rows: 0,
+        title: snap.useLabel || 'Antigravity',
+        persistence: 'acp',
+        mux_session: 'acp',
+        observed: true,
+      }
+    }
 
-    const useInSession = launchedInNewTmux || (targetSess.persistence === 'tmux' && createdSessions.some((x) => x.id === targetSess!.id))
+    const useInSession =
+      !acpDirectHost &&
+      (launchedInNewTmux ||
+        (targetSess.persistence === 'tmux' &&
+          (createdSessions.some((x) => x.id === targetSess!.id) || inSessionTargetIds.includes(targetSess.id))))
     const targetIsHerdr = targetSess.persistence === 'herdr'
     const body = {
       dir: snap.useDir,
@@ -2705,15 +4144,34 @@ export function NewAgentDialog({
       ...(snap.useModel ? { model: snap.useModel } : {}),
       ...(snap.useEffort ? { effort: snap.useEffort } : {}),
       ...(snap.useMode ? { mode: snap.useMode } : {}),
-      ...(snap.useSandbox ? { sandbox: true } : {}),
+      ...(snap.useTransport === 'acp'
+        ? { agy_transport: 'acp' as const, sandbox: snap.useSandbox }
+        : snap.useSandbox
+          ? { sandbox: true }
+          : {}),
       ...(snap.useKind === 'devin' && !snap.useResume && snap.useFirst.trim() ? { prompt: snap.useFirst.trim() } : {}),
       ...(useInSession ? { in_session: true } : {}),
       ...(confirmDuplicate ? { confirm_duplicate: true } : {}),
     }
-    const reqKey = keyOf(newAgentRequestSig(body, targetSess.id))
+    clearLaunchPhaseTimer()
+    if (snap.useWorktree) {
+      setLaunchPhase('worktree')
+      launchPhaseTimerRef.current = setTimeout(() => {
+        if (!isStale()) setLaunchPhase('launch')
+      }, 1800)
+    } else {
+      setLaunchPhase('launch')
+    }
+    const launchEndpoint = acpDirectHost
+      ? `/api/hosts/${snap.hostId}/agents`
+      : `/api/sessions/${targetSess.id}/agents`
     try {
       const r = await api<{
+        session_id?: string
         pane?: string
+        workspace?: string
+        acp_sid?: string
+        transport?: 'acp' | 'terminal'
         tmux?: string
         tmux_session_id?: string
         tmux_socket?: string
@@ -2728,7 +4186,7 @@ export function NewAgentDialog({
         exit_code?: number
         instance_id?: string
         unconfirmed?: boolean
-      }>('POST', `/api/sessions/${targetSess.id}/agents`, { ...body, key: reqKey }, { timeoutMs: 90000 })
+      }>('POST', launchEndpoint, { ...body, key: reqKey, intent_id: intentId }, { timeoutMs: 90000 })
       if (isStale()) return
       await finishLaunch(r, targetSess, snap.useDir, snap.useKind, snap.useResume, snap.useFork, {
         startAuthGen,
@@ -2766,6 +4224,10 @@ export function NewAgentDialog({
         keyFor.sig = ''
       }
       if (!uncertain && err instanceof ApiError) {
+        setActiveIntentId('')
+        setPendingReqKey('')
+        setPendingReqSig('')
+        setLaunchRecovery(null)
         applyDefiniteError(err, snap.useDir)
         setBusy(false)
         submittingRef.current = false
@@ -2778,7 +4240,7 @@ export function NewAgentDialog({
       const errWorkspace = err instanceof ApiError && typeof err.extra.workspace === 'string' ? err.extra.workspace : ''
       const errPane = err instanceof ApiError && typeof err.extra.pane === 'string' ? err.extra.pane.trim() : ''
       const errStage = err instanceof ApiError && typeof err.extra.stage === 'string' ? err.extra.stage : ''
-      if (isPrePaneUnknownNewAgentError(err instanceof ApiError ? err : undefined)) {
+      if (acpDirectHost || isPrePaneUnknownNewAgentError(err instanceof ApiError ? err : undefined)) {
         setUncertainRec({
           sessionId: targetSess.id,
           dir: snap.useDir,
@@ -2823,6 +4285,10 @@ export function NewAgentDialog({
         keyFor.sig = ''
         setUncertainRec(null)
         setDupConfirmRec(null)
+        setActiveIntentId('')
+        setPendingReqKey('')
+        setPendingReqSig('')
+        setLaunchRecovery(null)
         setError(t('newAgent.paneGone'))
         setBusy(false)
         submittingRef.current = false
@@ -2832,6 +4298,10 @@ export function NewAgentDialog({
         if (!shouldPreserveNewAgentKey({ code: reconciled.error, extra: reconciled.extra })) {
           keyFor.sig = ''
         }
+        setActiveIntentId('')
+        setPendingReqKey('')
+        setPendingReqSig('')
+        setLaunchRecovery(null)
         applyDefiniteError({ code: reconciled.error, message: reconciled.message, extra: reconciled.extra ?? {} }, snap.useDir)
         setBusy(false)
         submittingRef.current = false
@@ -2841,6 +4311,22 @@ export function NewAgentDialog({
       // Preserve keyFor.sig / reqKey while the outcome is still uncertain so
       // clicking Start again sends the same idempotency key and replays the
       // server's original result instead of launching a duplicate.
+      try {
+        const intentSnap = await api<LaunchIntentStatusResponse>('GET', `/api/launch-intents/${encodeURIComponent(intentId)}`, undefined, {
+          timeoutMs: 8000,
+        })
+        if (!isStale()) {
+          const recUi = resolveLaunchIntentRecoveryUi(intentSnap)
+          setLaunchRecovery(recUi)
+          if (recUi.showReconcilingBanner && recUi.bannerKey) {
+            setIntentLockMsg(t(recUi.bannerKey))
+            setIntentLockResend(recUi.lockResend)
+          }
+        }
+      } catch {
+        // fallback to existing uncertain UI below
+      }
+      if (isStale()) return
       setUncertainRec({
         sessionId: targetSess.id,
         dir: snap.useDir,
@@ -2935,12 +4421,13 @@ export function NewAgentDialog({
     dedupedBodyHits.some((h) => historyRowKey(h) === historyRowKey(picked))
   const pickedCanLaunch = !!picked && (historyListSynced || pickedIsFreshBody)
   const submitDisabled =
+    intentLockResend ||
     busy ||
     waitingPreflight ||
-    terminalPending ||
-    terminalHostUnavailable ||
-    (!sess && (!createKind || !selectedNewHost)) ||
-    (!!createKind && !!effectiveNewNameErr) ||
+    (!isAgyAcpLaunch && (terminalPending || terminalHostUnavailable)) ||
+    !hasLaunchTarget ||
+    acpTargetBlocked ||
+    (!isAgyAcpLaunch && !!createKind && !!effectiveNewNameErr) ||
     (tab === 'new' && (!activeDir || noneInstalled || customModelInvalid || preflightBlocksSubmit)) ||
     (tab === 'resume' && (!picked || !activeDir || !pickedCanLaunch || (pickedDirMissing && !pickedExactRunning)))
 
@@ -2948,7 +4435,7 @@ export function NewAgentDialog({
     const form = formRef.current
     if (!form) return false
     if (form.querySelector('[aria-haspopup][aria-expanded="true"]')) return true
-    if (dirPickerOpen || wtPickerOpen || confirmDiscard || !!inlineInstallHost) return true
+    if (dirPickerOpen || wtPickerOpen || wtMenuOpen || hmPickerOpen || agyRunModePopOpen || !!corraldSetup || confirmDiscard || !!inlineInstallHost || !!histCtxMenu) return true
     return false
   }
 
@@ -3022,38 +4509,292 @@ export function NewAgentDialog({
         icon: <Folder size={15} aria-hidden="true" />,
         trail: isCurrent ? <Check size={15} /> : undefined,
         onSelect: () => {
+          setWtMenuOpen(false)
           pickDir(d)
         },
       }
     })
   }
-  const dirField = (
-    <div className="field">
-      <div className="new-agent-field-head">
-        <label htmlFor="new-agent-dir-input">{t('newAgent.dir')}</label>
+  const isDraftComposer = mode === 'tab' && !parent
+  const wtResolvedData = activeWtPopData ?? cachedWtList
+  const wtExplicitNoRepo = Boolean(
+    wtResolvedData && !wtResolvedData.repo && wtResolvedData.reason !== 'timeout' && wtResolvedData.reason !== 'oldgit',
+  )
+  const effectiveLinkedWtInfo = wtExplicitNoRepo ? null : linkedWtInfo
+  const wtListSource = wtResolvedData?.repo ? wtResolvedData : null
+  const mainWtEntry = wtListSource?.worktrees?.find((w) => w.main)
+  const mainCheckoutPath = wtExplicitNoRepo
+    ? ''
+    : (wtListSource?.main_path || effectiveLinkedWtInfo?.mainPath || mainWtEntry?.path || '').trim()
+  const isLinkedWt = !inWorktree && effectiveLinkedWtInfo?.worktree === true
+  const isWtActive = inWorktree || isLinkedWt
+  const wtTriggerLabel = inWorktree
+    ? worktreeBranch.trim()
+      ? `+ ${worktreeBranch.trim()}`
+      : `+ ${t(isDraftComposer ? 'newAgent.wtInline.newWorktreeShort' : 'newAgent.wtInline.newShort')}`
+    : isLinkedWt
+      ? effectiveLinkedWtInfo?.branch?.trim() || formatShortDir(effectiveLinkedWtInfo?.path || dir)
+      : mainWtEntry?.branch?.trim() || t(isDraftComposer ? 'newAgent.wtInline.mainCheckoutShort' : 'newAgent.wtInline.localShort')
+  const showDraftBranchChip = (canWorktree || canBrowseRemote) && !(wtExplicitNoRepo && !inWorktree)
+  const linkedWorktrees = activeWtPopData?.repo
+    ? (activeWtPopData.worktrees ?? []).filter((w) => !w.main && !w.bare && !w.prunable)
+    : []
+  const curDirNorm = normalizeLaunchDir(dir)
+  const wtPopNode = isDraftComposer && wtMenuOpen && wtPopPos && typeof document !== 'undefined' ? createPortal(
+    <div
+      ref={wtPopRef}
+      className={'new-agent-wt-pop is-portaled term-vars ' + (isDark() ? 'dark' : 'light')}
+      role="menu"
+      aria-label={t('worktree.picker.title')}
+      style={{
+        left: wtPopPos.left,
+        width: wtPopPos.width,
+        maxHeight: wtPopPos.maxHeight,
+        ...(wtPopPos.top !== undefined ? { top: wtPopPos.top } : {}),
+        ...(wtPopPos.bottom !== undefined ? { bottom: wtPopPos.bottom } : {}),
+      }}
+    >
+      <div className="new-agent-wt-pop-sec">
         <button
-          ref={wtPickerBtn}
+          id="new-agent-wt-opt-local"
           type="button"
-          className="new-agent-label-link"
-          disabled={!hostHelperSess || busy}
-          aria-label={t('worktree.picker.title')}
-          title={t('worktree.picker.title')}
+          role="menuitemradio"
+          aria-checked={!inWorktree && !isLinkedWt}
+          className={'new-agent-wt-opt' + (!inWorktree && !isLinkedWt ? ' is-selected' : '')}
           onClick={() => {
             cancelPendingStart()
+            setWorktree(false)
+            setWorktreeBranch('')
+            if (effectiveLinkedWtInfo?.worktree && mainCheckoutPath) {
+              pickDir(mainCheckoutPath)
+            }
+            setWtMenuOpen(false)
+          }}
+        >
+          <GitBranch size={14} className="new-agent-wt-opt-ic" aria-hidden="true" />
+          <span className="new-agent-wt-opt-body">
+            <span className="new-agent-wt-opt-title">{t('newAgent.wtInline.currentFolder')}</span>
+            <span className="new-agent-wt-opt-sub">
+              {mainWtEntry?.branch?.trim() || formatShortDir(mainCheckoutPath || dir)}
+            </span>
+          </span>
+          {!inWorktree && !isLinkedWt && <Check size={14} className="new-agent-wt-opt-chk" aria-hidden="true" />}
+        </button>
+        {canWorktree && (
+          <button
+            id="new-agent-wt-opt-new"
+            type="button"
+            role="menuitemradio"
+            aria-checked={inWorktree}
+            className={'new-agent-wt-opt' + (inWorktree ? ' is-selected' : '')}
+            onClick={() => {
+              cancelPendingStart()
+              setWorktree(true)
+              if (effectiveLinkedWtInfo?.worktree && mainCheckoutPath) {
+                pickDir(mainCheckoutPath)
+              }
+              if (!canCustomWorktreeBranch) {
+                setWtMenuOpen(false)
+              } else {
+                requestAnimationFrame(() => wtBranchInputRef.current?.focus())
+              }
+            }}
+          >
+            <Plus size={14} className="new-agent-wt-opt-ic" aria-hidden="true" />
+            <span className="new-agent-wt-opt-body">
+              <span className="new-agent-wt-opt-title">{t('newAgent.worktreeShort')}</span>
+            </span>
+            {inWorktree && <Check size={14} className="new-agent-wt-opt-chk" aria-hidden="true" />}
+          </button>
+        )}
+        {inWorktree && (
+          <div className="new-agent-wt-pop-newcfg">
+            <p className="hint">
+              {t(
+                isHerdrSess && (kind === 'agy' || kind === 'opencode' || kind === 'devin' || !!worktreeBranch.trim())
+                  ? 'newAgent.worktreeHintHerdr'
+                  : 'newAgent.worktreeHint',
+                { agent: t(`newAgent.kind.${kind}`) },
+              )}
+            </p>
+            {canCustomWorktreeBranch && (
+              <label className="field new-agent-wt-branch">
+                <span>{t('newAgent.worktreeBranch')}</span>
+                <input
+                  ref={wtBranchInputRef}
+                  id="new-agent-wt-branch-input"
+                  className="input"
+                  value={worktreeBranch}
+                  maxLength={120}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  placeholder={t('newAgent.worktreeBranchHint')}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      setWtMenuOpen(false)
+                    }
+                  }}
+                  onChange={(e) => {
+                    cancelPendingStart()
+                    setWorktreeBranch(e.target.value)
+                  }}
+                />
+              </label>
+            )}
+          </div>
+        )}
+      </div>
+
+      {activeWtPopLoading ? (
+        <div className="new-agent-wt-pop-sec new-agent-wt-pop-sep">
+          <p className="new-agent-wt-pop-note">{t('common.loading')}</p>
+        </div>
+      ) : activeWtPopErr ? (
+        <div className="new-agent-wt-pop-sec new-agent-wt-pop-sep">
+          <p className="new-agent-wt-pop-note">{activeWtPopErr}</p>
+        </div>
+      ) : activeWtPopData && !activeWtPopData.repo ? (
+        <div className="new-agent-wt-pop-sec new-agent-wt-pop-sep">
+          <p className="new-agent-wt-pop-note">{t('worktree.err.norepo')}</p>
+        </div>
+      ) : linkedWorktrees.length > 0 ? (
+        <div className="new-agent-wt-pop-sec new-agent-wt-pop-sep">
+          <div className="new-agent-wt-pop-head">{t('newAgent.wtInline.existingHeading')}</div>
+          <div className="new-agent-wt-pop-list">
+            {linkedWorktrees.map((w) => {
+              const selected = !inWorktree && normalizeLaunchDir(w.path) === curDirNorm
+              const wTitle =
+                w.branch?.trim() ||
+                (w.detached && w.head ? t('worktree.detachedHead', { head: w.head.slice(0, 7) }) : formatShortDir(w.path))
+              const wPath = formatDisplayDir(w.path, currentHost?.username)
+              return (
+                <button
+                  key={w.path}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={selected}
+                  className={'new-agent-wt-opt' + (selected ? ' is-selected' : '')}
+                  title={w.path}
+                  onClick={() => {
+                    cancelPendingStart()
+                    setWorktree(false)
+                    setWorktreeBranch('')
+                    pickDir(w.path)
+                    setWtMenuOpen(false)
+                  }}
+                >
+                  <GitFork size={13} className="new-agent-wt-opt-ic" aria-hidden="true" />
+                  <span className="new-agent-wt-opt-body">
+                    <span className="new-agent-wt-opt-title">{wTitle}</span>
+                    <span className="new-agent-wt-opt-sub">{wPath}</span>
+                  </span>
+                  {selected && <Check size={14} className="new-agent-wt-opt-chk" aria-hidden="true" />}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      ) : null}
+
+      <div className="new-agent-wt-pop-foot">
+        <button
+          id="new-agent-wt-manage-btn"
+          type="button"
+          className="new-agent-wt-manage"
+          disabled={!canBrowseRemote || busy}
+          onClick={() => {
+            cancelPendingStart()
+            setWtMenuOpen(false)
             setWtPickerOpen(true)
           }}
         >
           <GitFork size={13} aria-hidden="true" />
-          <span>{t('newAgent.dirWorktree')}</span>
+          <span>{t('newAgent.wtInline.manage')}</span>
         </button>
       </div>
-      <div className={'new-agent-dir-box' + (preflightDirWarn ? ' is-invalid' : '')}>
+    </div>,
+    document.body,
+  ) : null
+  const crossHostDirSuggestNode = crossHostDirSuggest && crossHostDirSuggest.candidates.length > 0 && !busy ? (
+    <div className="new-agent-dir-suggest" role="status">
+      <span className="new-agent-dir-suggest-label">
+        <Folder size={13} aria-hidden="true" />
+        <span>{t('newAgent.dirSuggest.label')}</span>
+      </span>
+      {crossHostDirSuggest.candidates.length === 1 ? (
+        <>
+          <code className="new-agent-dir-suggest-path" title={crossHostDirSuggest.candidates[0]}>
+            <bdi dir="ltr">{formatShortDir(crossHostDirSuggest.candidates[0])}</bdi>
+          </code>
+          <span className="new-agent-dir-suggest-acts">
+            <button
+              type="button"
+              className="btn new-agent-dir-suggest-btn is-adopt"
+              onClick={() => pickDir(crossHostDirSuggest.candidates[0])}
+            >
+              {t('newAgent.dirSuggest.adopt')}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost new-agent-dir-suggest-btn"
+              onClick={() => setCrossHostDirSuggest(null)}
+            >
+              {t('newAgent.dirSuggest.dismiss')}
+            </button>
+          </span>
+        </>
+      ) : (
+        <div className="new-agent-dir-suggest-chips">
+          {crossHostDirSuggest.candidates.map((cand) => (
+            <button
+              key={cand}
+              type="button"
+              className="new-agent-dir-suggest-chip"
+              title={cand}
+              onClick={() => pickDir(cand)}
+            >
+              <bdi dir="ltr">{formatShortDir(cand)}</bdi>
+            </button>
+          ))}
+          <button
+            type="button"
+            className="btn btn-ghost new-agent-dir-suggest-btn"
+            onClick={() => setCrossHostDirSuggest(null)}
+          >
+            {t('newAgent.dirSuggest.dismiss')}
+          </button>
+        </div>
+      )}
+    </div>
+  ) : null
+  const draftBottomStrip = (
+    <div className="new-agent-draft-bottom">
+      <label htmlFor="new-agent-dir-input" className="sr-only">{t('newAgent.dir')}</label>
+      <div className={'new-agent-draft-folder-chip' + (dirFocused ? ' is-focused' : '') + (preflightDirWarn ? ' is-invalid' : '')}>
+        <button
+          ref={browseDirBtn}
+          type="button"
+          className="new-agent-dir-browse"
+          aria-label={t('newAgent.dirBrowse')}
+          title={t('newAgent.dirBrowse')}
+          disabled={!canBrowseRemote || busy}
+          onClick={() => {
+            cancelPendingStart()
+            setDirPickerOpen(true)
+          }}
+        >
+          <Folder size={14} aria-hidden="true" />
+        </button>
         <div className="new-agent-dir-field">
           <input
             id="new-agent-dir-input"
             className={'input new-agent-dir-input' + (!dirFocused && displayDir ? ' is-masked' : '')}
             value={dir}
             title={dir.trim() || displayDir}
+            aria-label={t('newAgent.dir')}
             data-touch-nofocus=""
             autoCapitalize="none"
             autoCorrect="off"
@@ -3062,11 +4803,12 @@ export function NewAgentDialog({
             onFocus={() => setDirFocused(true)}
             onBlur={() => setDirFocused(false)}
             onChange={(e) => {
+              setWtMenuOpen(false)
               pickDir(e.target.value)
             }}
           />
-          {!dirFocused && displayDir && (
-            <span className="new-agent-dir-display" aria-hidden="true">
+          {displayDir && (
+            <span className={'new-agent-dir-display' + (dirFocused ? ' is-hidden' : '')} aria-hidden="true">
               <span className="new-agent-dir-display-text">
                 <bdi dir="ltr">{displayDir}</bdi>
               </span>
@@ -3089,26 +4831,129 @@ export function NewAgentDialog({
                 disabled={busy}
                 onClick={toggle}
               >
-                <ChevronDown size={15} aria-hidden="true" />
+                <ChevronDown size={13} aria-hidden="true" />
               </button>
             )}
           />
         )}
-        <button
-          ref={browseDirBtn}
-          type="button"
-          className="new-agent-dir-browse"
-          aria-label={t('newAgent.dirBrowse')}
-          title={t('newAgent.dirBrowse')}
-          disabled={!hostHelperSess || busy}
-          onClick={() => {
-            cancelPendingStart()
-            setDirPickerOpen(true)
-          }}
-        >
-          <Folder size={16} aria-hidden="true" />
-        </button>
       </div>
+      {showDraftBranchChip && (
+        <>
+          <span className="new-agent-dot-sep" aria-hidden="true">·</span>
+          <div className="new-agent-draft-wt-wrap">
+            <button
+              ref={wtTriggerRef}
+              id="new-agent-worktree-trigger"
+              type="button"
+              className={'new-agent-ghost-chip new-agent-dir-wt-trigger' + (isWtActive ? ' is-active' : '') + (wtMenuOpen ? ' is-open' : '')}
+              aria-haspopup="menu"
+              aria-expanded={wtMenuOpen}
+              title={wtTriggerLabel}
+              disabled={busy}
+              onClick={() => setWtMenuOpen((v) => !v)}
+            >
+              {isLinkedWt ? (
+                <GitFork size={13} aria-hidden="true" />
+              ) : (
+                <GitBranch size={13} aria-hidden="true" />
+              )}
+              <span className="new-agent-dir-wt-label">{wtTriggerLabel}</span>
+              <ChevronDown size={12} aria-hidden="true" />
+            </button>
+            {wtPopNode}
+          </div>
+        </>
+      )}
+    </div>
+  )
+  const dirField = (
+    <div className="field">
+      <div className="new-agent-field-head">
+        <label htmlFor="new-agent-dir-input">{t('newAgent.dir')}</label>
+        {!isDraftComposer && (
+          <button
+            ref={wtPickerBtn}
+            type="button"
+            className="new-agent-label-link"
+            disabled={!canBrowseRemote || busy}
+            aria-label={t('worktree.picker.title')}
+            title={t('worktree.picker.title')}
+            onClick={() => {
+              cancelPendingStart()
+              setWtPickerOpen(true)
+            }}
+          >
+            <GitFork size={13} aria-hidden="true" />
+            <span>{t('newAgent.dirWorktree')}</span>
+          </button>
+        )}
+      </div>
+      <div className="new-agent-dir-wrap">
+        <div className={'new-agent-dir-box' + (preflightDirWarn ? ' is-invalid' : '')}>
+          <div className="new-agent-dir-field">
+            <input
+              id="new-agent-dir-input"
+              className={'input new-agent-dir-input' + (!dirFocused && displayDir ? ' is-masked' : '')}
+              value={dir}
+              title={dir.trim() || displayDir}
+              data-touch-nofocus=""
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              disabled={busy}
+              onFocus={() => setDirFocused(true)}
+              onBlur={() => setDirFocused(false)}
+              onChange={(e) => {
+                setWtMenuOpen(false)
+                pickDir(e.target.value)
+              }}
+            />
+            {!dirFocused && displayDir && (
+              <span className="new-agent-dir-display" aria-hidden="true">
+                <span className="new-agent-dir-display-text">
+                  <bdi dir="ltr">{displayDir}</bdi>
+                </span>
+              </span>
+            )}
+          </div>
+          {dirs.length > 0 && (
+            <Menu
+              label={t('newAgent.dirRecent')}
+              heading={t('newAgent.dirRecent')}
+              items={buildRecentDirMenuItems}
+              button={(open, toggle) => (
+                <button
+                  type="button"
+                  className="new-agent-dir-recent"
+                  aria-label={t('newAgent.dirRecent')}
+                  title={t('newAgent.dirRecent')}
+                  aria-haspopup="menu"
+                  aria-expanded={open}
+                  disabled={busy}
+                  onClick={toggle}
+                >
+                  <ChevronDown size={15} aria-hidden="true" />
+                </button>
+              )}
+            />
+          )}
+          <button
+            ref={browseDirBtn}
+            type="button"
+            className="new-agent-dir-browse"
+            aria-label={t('newAgent.dirBrowse')}
+            title={t('newAgent.dirBrowse')}
+            disabled={!canBrowseRemote || busy}
+            onClick={() => {
+              cancelPendingStart()
+              setDirPickerOpen(true)
+            }}
+          >
+            <Folder size={16} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+      {crossHostDirSuggestNode}
       {preflightDirWarn && (
         <p className="err new-agent-field-err" role="status">
           {preflightDirWarn}
@@ -3163,7 +5008,7 @@ export function NewAgentDialog({
   const activeKindIdx = visibleKinds.indexOf(kind)
   const kindField = (
     <div className="field">
-      <span>{t('newAgent.kind')}</span>
+      <span className={isDraftComposer ? 'sr-only' : undefined}>{t('newAgent.kind')}</span>
       {noneInstalled ? (
         <div ref={noneBoxRef} className="new-agent-none-box" role="status">
           <p>{t(piInstalled ? 'newAgent.piOnlyInstalled' : 'newAgent.noneInstalled')}</p>
@@ -3300,16 +5145,191 @@ export function NewAgentDialog({
     }
   }
 
-  const effortState = resolveEffortState({
-    kind,
-    modelChoice,
-    isCustom: modelChoice === CUSTOM_MODEL,
-    cachedModels,
-    hostModelRaw: hostConfigModelRaw,
-    hostEffortRaw: hostConfigEffortRaw,
-    hostLaunchInfo: hostLaunchModel,
-    customModelRaw: customModel,
-  })
+  const loadHarnessCatalog = (targetKind: Kind, opts?: { forceRefresh?: boolean }) => {
+    if (!sessId || !agentSupportsStartupModel(targetKind)) return
+    const key = `${sessId}|${sessHostId}|${targetKind}`
+    const existing = hmCatalogsRef.current[key]
+    if (!opts?.forceRefresh && existing && (existing.loading || existing.refreshing || existing.models.length > 0 || existing.source !== 'none')) {
+      return
+    }
+    if (targetKind === kind && opts?.forceRefresh) {
+      if (modelLoadFailed) setModelRetryTick((n) => n + 1)
+      else void refreshModelList()
+      return
+    }
+    const flightKey = agentModelFlightKey(sessHostId, sessId, targetKind)
+    const startAuthGen = authGen()
+    const isFresh = () => mountedRef.current && authGen() === startAuthGen
+
+    if (opts?.forceRefresh) {
+      if (agentModelFlights.has(flightKey)) return
+      const hadList = (existing?.models.length ?? 0) > 0
+      updateHmCatalog(key, { refreshing: true, loading: !hadList, failed: false, notice: '' })
+      const p = agentModelFlights.run(flightKey, () =>
+        api<AgentModelsResponse>(
+          'GET',
+          `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(targetKind)}&refresh=1`,
+        ),
+      )
+      void p
+        .then((r) => {
+          if (!isFresh()) return
+          const list = Array.isArray(r.models) ? r.models : []
+          const src: ModelListSource = r.source ?? (list.length > 0 ? 'detected' : 'none')
+          if (r.refreshed === false) {
+            const notice = t(modelRefreshErrorKey(targetKind, r.refresh_error))
+            updateHmCatalog(key, {
+              ...(hadList ? {} : { models: list, source: src }),
+              canRefresh: !!r.can_refresh || true,
+              failed: false,
+              notice,
+            })
+          } else {
+            updateHmCatalog(key, {
+              ...(list.length > 0 || !hadList ? { models: list, source: src } : {}),
+              canRefresh: !!r.can_refresh,
+              failed: false,
+              notice: '',
+            })
+          }
+        })
+        .catch((err) => {
+          if (!isFresh()) return
+          const code = err instanceof ApiError && (err.code === 'timeout' || err.code === 'aborted') ? 'timeout' : undefined
+          updateHmCatalog(key, { notice: t(modelRefreshErrorKey(targetKind, code)) })
+        })
+        .finally(() => {
+          if (!isFresh()) return
+          updateHmCatalog(key, { loading: false, refreshing: false })
+        })
+      return
+    }
+
+    updateHmCatalog(key, { loading: true, failed: false, notice: '' })
+    void api<AgentModelsResponse>('GET', `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(targetKind)}`)
+      .then((r) => {
+        if (!isFresh()) return
+        const list = Array.isArray(r.models) ? r.models : []
+        const src: ModelListSource = r.source ?? (list.length > 0 ? 'detected' : 'none')
+        const canRef = !!r.can_refresh
+        updateHmCatalog(key, { models: list, source: src, canRefresh: canRef, failed: false, notice: '', loading: false })
+        const needInitial = shouldAutoFetchAgentModels(targetKind) && canRef && (src === 'none' || src === 'fallback')
+        const needStale =
+          shouldAutoFetchAgentModels(targetKind) &&
+          canRef &&
+          src === 'detected' &&
+          isAgentModelCacheStale(r) &&
+          !wasModelAutoRefreshed(flightKey)
+        if (needInitial || needStale) {
+          if (needStale) markModelAutoRefreshed(flightKey)
+          const runBg = list.length > 0
+          updateHmCatalog(key, { refreshing: true, loading: !runBg })
+          const p = agentModelFlights.run(flightKey, () =>
+            api<AgentModelsResponse>(
+              'GET',
+              `/api/sessions/${sessId}/agent-models?kind=${encodeURIComponent(targetKind)}&refresh=1`,
+            ),
+          )
+          void p
+            .then((rr) => {
+              if (!isFresh()) return
+              const nl = Array.isArray(rr.models) ? rr.models : []
+              const ns: ModelListSource = rr.source ?? (nl.length > 0 ? 'detected' : 'none')
+              if (rr.refreshed === false) {
+                updateHmCatalog(key, {
+                  ...(!runBg ? { models: nl, source: ns } : {}),
+                  canRefresh: !!rr.can_refresh || true,
+                  notice: t(modelRefreshErrorKey(targetKind, rr.refresh_error)),
+                })
+              } else {
+                updateHmCatalog(key, {
+                  ...(!runBg || nl.length > 0 ? { models: nl, source: ns } : {}),
+                  canRefresh: !!rr.can_refresh,
+                  notice: '',
+                })
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              if (isFresh()) updateHmCatalog(key, { loading: false, refreshing: false })
+            })
+        }
+      })
+      .catch((err) => {
+        if (!isFresh()) return
+        const isTimeout = err instanceof ApiError && (err.code === 'timeout' || err.code === 'aborted')
+        const isBusy = err instanceof ApiError && err.code === 'ssh_channels_busy'
+        updateHmCatalog(key, {
+          models: [],
+          source: 'none',
+          canRefresh: false,
+          failed: true,
+          loading: false,
+          refreshing: false,
+          notice: t(isTimeout ? 'newAgent.modelLoadTimeout' : isBusy ? 'newAgent.modelRefreshBusy' : 'newAgent.modelLoadFailed'),
+        })
+      })
+  }
+
+  const hmCatalogsByKind: Partial<Record<Kind, HarnessModelCatalogEntry>> = {}
+  for (const k of STARTABLE_AGENT_KINDS) {
+    if (k === kind) {
+      hmCatalogsByKind[k] = {
+        models: cachedModels,
+        source: modelSource,
+        canRefresh: canRefreshModels,
+        loading: fetchingModels,
+        refreshing: refreshingModels,
+        failed: modelLoadFailed,
+        notice: refreshNotice,
+      }
+    } else {
+      const entry = hmCatalogs[`${sessId}|${sessHostId}|${k}`]
+      if (entry) hmCatalogsByKind[k] = entry
+    }
+  }
+
+  const handlePickerCommit = (next: { kind: Kind; modelChoice: string; customModel?: string }) => {
+    cancelPendingStart()
+    const nextKind = next.kind
+    const nextModel = next.modelChoice
+    const nextCustom = nextModel === CUSTOM_MODEL ? (next.customModel ?? customModel) : ''
+    markKindPickedManually(nextKind)
+    const nextTargetKey = `${sessId}|${sessHostId}|${nextKind}`
+    const nextEntry = hmCatalogsRef.current[nextTargetKey]
+    const nextModels = nextKind === kind ? cachedModels : (nextEntry?.models ?? [])
+    const nextHostLaunchModel = launchInfo?.models?.[nextKind]
+    if (nextKind !== kind) {
+      preserveModelOnKindCommitRef.current = { hostId: sessHostId, sessId, kind: nextKind }
+      setKind(nextKind)
+      if (nextEntry && nextEntry.models.length > 0) {
+        setCachedModels(nextEntry.models)
+        setModelSource(nextEntry.source)
+        setCanRefreshModels(nextEntry.canRefresh)
+        setModelLoadFailed(nextEntry.failed)
+        setRefreshNotice(nextEntry.notice)
+      }
+    }
+    setModelChoice(nextModel)
+    setCustomModel(nextCustom)
+    const nextEffState = resolveEffortState({
+      kind: nextKind,
+      modelChoice: nextModel,
+      isCustom: nextModel === CUSTOM_MODEL,
+      cachedModels: nextModels,
+      hostModelRaw: (nextHostLaunchModel?.model ?? '').trim(),
+      hostEffortRaw: (nextHostLaunchModel?.effort ?? '').trim(),
+      hostLaunchInfo: nextHostLaunchModel,
+      customModelRaw: nextCustom,
+    })
+    if (
+      effortChoice !== '' &&
+      (nextEffState.disabled || !nextEffState.visible || !nextEffState.efforts.some((e) => e.level === effortChoice))
+    ) {
+      setEffortChoice('')
+    }
+  }
+
   const selectedModelItem =
     modelChoice && modelChoice !== CUSTOM_MODEL ? cachedModels.find((m) => m.value === modelChoice) ?? null : null
   const matchedHostChoice = effortState.matchedHost?.choice ?? null
@@ -3614,8 +5634,14 @@ export function NewAgentDialog({
       </span>
     ) : modelChoice === '' ? (
       <span className="new-agent-model-val">
-        {hostModelDisplay && <ModelGlyph model={hostModelIconArg} desc={hostModelDisplay} size={16} />}
-        <span className="new-agent-model-val-text">{hostModelDisplay || t('newAgent.modelDefault')}</span>
+        {isDraftComposer ? (
+          <ModelGlyph model={hostModelIconArg} desc={hostModelDisplay} size={15} />
+        ) : (
+          hostModelDisplay && <ModelGlyph model={hostModelIconArg} desc={hostModelDisplay} size={16} />
+        )}
+        <span className="new-agent-model-val-text">
+          {hostModelDisplay || t(isDraftComposer ? 'newAgent.draftModelDefault' : 'newAgent.modelDefault')}
+        </span>
         {hostModelDisplay && hostModelOriginLabel && <span className="new-agent-model-origin">{hostModelOriginLabel}</span>}
       </span>
     ) : modelChoice === CUSTOM_MODEL ? (
@@ -3633,6 +5659,7 @@ export function NewAgentDialog({
 
   const effortTriggerContent = effortState.disabled ? (
     <span className="new-agent-effort-val">
+      {isDraftComposer && <Gauge size={13} className="new-agent-trigger-ic" aria-hidden="true" />}
       <span className="new-agent-model-val-text">
         {effortState.disabledReason === 'unsupported'
           ? t('newAgent.effortUnsupported')
@@ -3641,11 +5668,15 @@ export function NewAgentDialog({
     </span>
   ) : effortChoice !== '' ? (
     <span className="new-agent-effort-val">
+      {isDraftComposer && <Gauge size={13} className="new-agent-trigger-ic" aria-hidden="true" />}
       <span className="new-agent-model-val-text">{effortName(effortChoice)}</span>
     </span>
   ) : (
     <span className="new-agent-effort-val">
-      <span className="new-agent-model-val-text">{effortDefaultDisplay}</span>
+      {isDraftComposer && <Gauge size={13} className="new-agent-trigger-ic" aria-hidden="true" />}
+      <span className="new-agent-model-val-text">
+        {isDraftComposer && !effortState.defaultEffort ? t('newAgent.draftEffortDefault') : effortDefaultDisplay}
+      </span>
       {effortDefaultOriginLabel && <span className="new-agent-model-origin">{effortDefaultOriginLabel}</span>}
     </span>
   )
@@ -3664,25 +5695,42 @@ export function NewAgentDialog({
       void refreshModelList()
     }
   }
+  const cliDraftCaps = getCliDraftCapabilities(kind)
+  const showEffortStatic = !isDraftComposer && cliDraftCaps.effortDisplay === 'tool_default'
+  const modelRefreshBtn = (canRefreshModels || modelLoadFailed) ? (
+    <button
+      type="button"
+      className="new-agent-model-refresh"
+      aria-label={modelRefreshLabel}
+      title={modelRefreshLabel}
+      disabled={refreshingModels || fetchingModels || busy}
+      onClick={triggerModelRetryOrRefresh}
+    >
+      <RotateCw size={13} className={refreshingModels || fetchingModels ? 'spin' : undefined} aria-hidden="true" />
+    </button>
+  ) : null
+  const modelRefreshNoticeNode = refreshNotice ? (
+    <p className="hint new-agent-model-notice" role="status">
+      <span>{refreshNotice}</span>
+      {(canRefreshModels || modelLoadFailed) && !refreshingModels && !fetchingModels && !busy && (
+        <button
+          type="button"
+          className="new-agent-model-retry-link"
+          onClick={triggerModelRetryOrRefresh}
+        >
+          {t('newAgent.modelRetry')}
+        </button>
+      )}
+    </p>
+  ) : null
   const modelField = !noneInstalled ? (
     agentSupportsStartupModel(kind) ? (
       <div className="field new-agent-model">
-        <div className={'new-agent-model-row' + (effortState.visible ? ' has-effort' : '')}>
+        <div className={'new-agent-model-row' + (effortState.visible || showEffortStatic ? ' has-effort' : '')}>
           <div className="new-agent-model-col">
             <div className="new-agent-field-head">
-              <span id="new-agent-model-label">{t('newAgent.model')}</span>
-              {(canRefreshModels || modelLoadFailed) && (
-                <button
-                  type="button"
-                  className="new-agent-model-refresh"
-                  aria-label={modelRefreshLabel}
-                  title={modelRefreshLabel}
-                  disabled={refreshingModels || fetchingModels || busy}
-                  onClick={triggerModelRetryOrRefresh}
-                >
-                  <RotateCw size={13} className={refreshingModels || fetchingModels ? 'spin' : undefined} aria-hidden="true" />
-                </button>
-              )}
+              <span id="new-agent-model-label" className={isDraftComposer ? 'sr-only' : undefined}>{t('newAgent.model')}</span>
+              {!isDraftComposer && modelRefreshBtn}
             </div>
             <ListboxSelect
               id="new-agent-model-select"
@@ -3701,11 +5749,12 @@ export function NewAgentDialog({
               emptyText={t('newAgent.modelNoMatch')}
               onChange={selectModelValue}
             />
+            {isDraftComposer && modelRefreshBtn}
           </div>
-          {effortState.visible && (
+          {effortState.visible ? (
             <div className="new-agent-effort-col">
               <div className="new-agent-field-head">
-                <span id="new-agent-effort-label">{t('newAgent.effort')}</span>
+                <span id="new-agent-effort-label" className={isDraftComposer ? 'sr-only' : undefined}>{t('newAgent.effort')}</span>
               </div>
               <ListboxSelect
                 id="new-agent-effort-select"
@@ -3727,7 +5776,16 @@ export function NewAgentDialog({
                 }}
               />
             </div>
-          )}
+          ) : showEffortStatic ? (
+            <div className="new-agent-effort-col">
+              <div className="new-agent-field-head">
+                <span className={isDraftComposer ? 'sr-only' : undefined}>{t('newAgent.effort')}</span>
+              </div>
+              <div className="new-agent-effort-static" aria-label={t('newAgent.effortToolDefault')}>
+                {t('newAgent.effortToolDefault')}
+              </div>
+            </div>
+          ) : null}
         </div>
         {modelChoice === CUSTOM_MODEL && (
           <>
@@ -3759,24 +5817,11 @@ export function NewAgentDialog({
         {effortDisabledReasonText && (
           <span id="new-agent-effort-hint" className="sr-only">{effortDisabledReasonText}</span>
         )}
-        {refreshNotice && (
-          <p className="hint new-agent-model-notice" role="status">
-            <span>{refreshNotice}</span>
-            {(canRefreshModels || modelLoadFailed) && !refreshingModels && !fetchingModels && !busy && (
-              <button
-                type="button"
-                className="new-agent-model-retry-link"
-                onClick={triggerModelRetryOrRefresh}
-              >
-                {t('newAgent.modelRetry')}
-              </button>
-            )}
-          </p>
-        )}
+        {!isDraftComposer && modelRefreshNoticeNode}
       </div>
     ) : (
       <div className="field new-agent-model">
-        <span>{t('newAgent.model')}</span>
+        <span className={isDraftComposer ? 'sr-only' : undefined}>{t('newAgent.model')}</span>
         <p className="hint">{t('newAgent.modelUnsupported')}</p>
       </div>
     )
@@ -3785,6 +5830,7 @@ export function NewAgentDialog({
     <label className="field">
       <span>{t('newAgent.label')}</span>
       <input
+        id="new-agent-label-input"
         className="input"
         value={label}
         maxLength={40}
@@ -3801,6 +5847,7 @@ export function NewAgentDialog({
       <div className="field">
         <label className="check">
           <input
+            id="new-agent-worktree-check"
             type="checkbox"
             checked={worktree}
             onChange={(e) => {
@@ -3845,9 +5892,210 @@ export function NewAgentDialog({
       title: `--mode ${m}`,
     })),
   ]
+  const openCorraldSetup = (host: Host | null, reason: string) => {
+    if (!host || !agyCorraldSetupActionForReason(reason)) return
+    cancelPendingStart()
+    setAgyRunModePopOpen(false)
+    setCorraldSetup({ hostId: host.id, hostName: host.name || `#${host.id}`, reason })
+  }
+  const handleCorraldSetupReady = async (readyHostId: number) => {
+    setCorraldSetup(null)
+    acpHostPickedRef.current = true
+    acpHostRestoredRef.current = false
+    setAcpHostId(readyHostId)
+    setAgyTransport('acp')
+    setLaunchInfoRec(null)
+    setLaunchInfoRefreshTick((n) => n + 1)
+    const startAuthGen = authGen()
+    try {
+      const list = await api<Host[]>('GET', '/api/hosts')
+      if (!mountedRef.current || authGen() !== startAuthGen) return
+      setAvailHosts(list)
+      onHostsLoaded?.(list)
+      setLaunchInfoRefreshTick((n) => n + 1)
+    } catch {
+      /* keep current host list if refresh fails */
+    }
+  }
+  const selectAgyTransport = (nextMode: AgyTransportMode) => {
+    if (nextMode === agyTransport) return
+    cancelPendingStart()
+    if (nextMode === 'acp') {
+      if (terminalActiveHostId > 0 && !acpHostPickedRef.current) {
+        setAcpHostId(terminalActiveHostId)
+      } else if (acpHostPickedRef.current && acpHost && acpHost.id !== terminalActiveHostId) {
+        // Switching back to a previously chosen ACP host on a different machine resets dir cleanly.
+        hostPickedRef.current = true
+      }
+      setAgyTransport('acp')
+    } else {
+      let switchedHost = false
+      if (acpHost && (!termSess || termSess.host_id !== acpHost.id)) {
+        const matchSess = herdrs.find((s) => s.host_id === acpHost.id)
+        if (matchSess) {
+          setSid(matchSess.id)
+        } else if (terminalActiveHostId !== acpHost.id) {
+          // P1-14: Switching ACP -> Terminal onto a different host must reset manually typed dir.
+          switchedHost = true
+        }
+      }
+      if (switchedHost) {
+        hostPickedRef.current = true
+      }
+      setAgyTransport('terminal')
+    }
+  }
+  const acpSetupHost = isAgyAcpLaunch ? acpHost : currentHost
+  const acpSetupAction = !acpAvailability.available ? agyCorraldSetupActionForReason(acpAvailability.reason) : null
+  const agyRunModeRadios = (inPopover: boolean) => {
+    const canActionableSetup = Boolean(acpSetupAction && acpSetupHost)
+    const acpRowClickable = acpAvailability.available || canActionableSetup || otherHostHasAcp
+    const onRadioKeyDown = (ev: KeyboardEvent<HTMLButtonElement>, curVal: AgyTransportMode) => {
+      if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return
+      ev.preventDefault()
+      const nextVal: AgyTransportMode = curVal === 'terminal' ? 'acp' : 'terminal'
+      if (nextVal === 'acp' && !acpAvailability.available && !otherHostHasAcp) return
+      selectAgyTransport(nextVal)
+      const parentGroup = ev.currentTarget.closest('[role="radiogroup"]')
+      const nextBtn = parentGroup?.querySelector<HTMLButtonElement>(`[data-agy-mode="${nextVal}"]`)
+      nextBtn?.focus()
+    }
+    return (
+      <div className="new-agent-acp-radios" role="radiogroup" aria-label={t('newAgent.agyRunModeHeading')}>
+        <button
+          type="button"
+          role="radio"
+          data-agy-mode="terminal"
+          aria-checked={agyTransport === 'terminal'}
+          className={'new-agent-acp-opt' + (agyTransport === 'terminal' ? ' is-selected' : '')}
+          disabled={busy}
+          onKeyDown={(e) => onRadioKeyDown(e, 'terminal')}
+          onClick={() => {
+            selectAgyTransport('terminal')
+            if (inPopover) {
+              setAgyRunModePopOpen(false)
+              agyRunModeTriggerRef.current?.focus()
+            }
+          }}
+        >
+          <span className="new-agent-acp-opt-ic" aria-hidden="true">
+            <MuxIcon kind={termSess?.persistence === 'tmux' ? 'tmux' : 'herdr'} size={14} />
+          </span>
+          <span className="new-agent-acp-opt-body">
+            <span className="new-agent-acp-opt-head">
+              <span className="new-agent-acp-opt-title">{t('newAgent.agyTransport.terminal')}</span>
+              <span className="new-agent-acp-default-tag">{t('newAgent.agyRunModeDefaultTag')}</span>
+            </span>
+            <span className="new-agent-acp-opt-desc">{t('newAgent.agyRunModeDesc.terminal')}</span>
+          </span>
+          {agyTransport === 'terminal' && <Check size={14} className="new-agent-acp-opt-chk" aria-hidden="true" />}
+        </button>
+        <div className={'new-agent-acp-opt-item' + (!acpAvailability.available ? ' is-unavail' : '')}>
+          <button
+            type="button"
+            role="radio"
+            data-agy-mode="acp"
+            aria-checked={agyTransport === 'acp'}
+            className={'new-agent-acp-opt' + (agyTransport === 'acp' ? ' is-selected' : '') + (!acpAvailability.available ? ' is-unavail' : '')}
+            disabled={busy || !acpRowClickable}
+            onKeyDown={(e) => onRadioKeyDown(e, 'acp')}
+            onClick={() => {
+              if (acpAvailability.available) {
+                selectAgyTransport('acp')
+                if (inPopover) {
+                  setAgyRunModePopOpen(false)
+                  agyRunModeTriggerRef.current?.focus()
+                }
+                return
+              }
+              if (canActionableSetup && !otherHostHasAcp) {
+                openCorraldSetup(acpSetupHost, acpAvailability.reason)
+                return
+              }
+              if (otherHostHasAcp) {
+                selectAgyTransport('acp')
+                if (inPopover) {
+                  setAgyRunModePopOpen(false)
+                  agyRunModeTriggerRef.current?.focus()
+                }
+              }
+            }}
+          >
+            <span className="new-agent-acp-opt-ic" aria-hidden="true">
+              <MuxIcon kind="acp" size={14} />
+            </span>
+            <span className="new-agent-acp-opt-body">
+              <span className="new-agent-acp-opt-head">
+                <span className="new-agent-acp-opt-title">{t('newAgent.agyTransport.acp')}</span>
+              </span>
+              <span className="new-agent-acp-opt-desc">{t('newAgent.agyRunModeDesc.acp')}</span>
+              {!acpAvailability.available && (
+                <span className="new-agent-acp-opt-warn">
+                  {t(agyAcpReasonI18nKey(acpAvailability.reason) as I18nKey)}
+                </span>
+              )}
+              {!acpAvailability.available && otherHostHasAcp && (
+                <span className="new-agent-acp-opt-hint">{t('newAgent.agyAcpOtherHostsHint')}</span>
+              )}
+            </span>
+            {agyTransport === 'acp' && <Check size={14} className="new-agent-acp-opt-chk" aria-hidden="true" />}
+          </button>
+          {canActionableSetup && (
+            <div className="new-agent-acp-opt-cta-row">
+              <button
+                type="button"
+                className="btn btn-sm btn-primary new-agent-acp-setup-btn"
+                disabled={busy}
+                onClick={() => openCorraldSetup(acpSetupHost, acpAvailability.reason)}
+              >
+                {t(agyCorraldSetupCtaI18nKey(acpSetupAction!) as I18nKey)}
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    )
+  }
+  const agyAcpUnavailableNotice =
+    isAgyAcpLaunch && !acpAvailability.available && !acpHostMissing ? (
+      <div className="new-agent-acp-unavail-bar" role="status">
+        <span className="new-agent-acp-unavail-text">
+          {t(agyAcpReasonI18nKey(acpAvailability.reason) as I18nKey)}
+        </span>
+        <span className="new-agent-acp-unavail-acts">
+          {acpSetupAction && acpHost && (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary new-agent-acp-setup-btn"
+              disabled={busy}
+              onClick={() => openCorraldSetup(acpHost, acpAvailability.reason)}
+            >
+              {t(agyCorraldSetupCtaI18nKey(acpSetupAction) as I18nKey)}
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-sm new-agent-acp-switch-btn"
+            disabled={busy}
+            onClick={() => selectAgyTransport('terminal')}
+          >
+            {t('newAgent.agySwitchToTerminal')}
+          </button>
+        </span>
+      </div>
+    ) : null
+  const agyModalRunModeField =
+    !isDraftComposer && tab === 'new' && kind === 'agy' && !parent && !inSession ? (
+      <div className="field new-agent-agy-transport">
+        <span>{t('newAgent.agyRunModeHeading')}</span>
+        {agyRunModeRadios(false)}
+        {agyAcpUnavailableNotice}
+      </div>
+    ) : null
   const agyOptionsField =
     tab === 'new' && kind === 'agy' ? (
       <div className="field new-agent-agy-opts">
+        {agyModalRunModeField}
         <div className="field">
           <span id="new-agent-agy-mode-label">{t('newAgent.agyMode')}</span>
           <ListboxSelect
@@ -3859,29 +6107,67 @@ export function NewAgentDialog({
             disabled={busy}
             onChange={(v) => {
               cancelPendingStart()
-              setAgyMode((v === 'accept-edits' || v === 'auto' || v === 'plan' ? v : '') as AgyStartupMode)
+              const nextMode = (v === 'accept-edits' || v === 'auto' || v === 'plan' ? v : '') as AgyStartupMode
+              setAgyMode(nextMode)
+              setPermissionMode((nextMode || 'default') as DraftPermissionMode)
+              setPermissionResetNotice(false)
             }}
           />
         </div>
         <label className="check">
           <input
             type="checkbox"
-            checked={agySandbox}
+            checked={effectiveAgySandbox}
             disabled={busy}
             onChange={(e) => {
               cancelPendingStart()
-              setAgySandbox(e.target.checked)
+              if (isAgyAcpLaunch) setAgyAcpSandbox(e.target.checked)
+              else setAgySandbox(e.target.checked)
             }}
           />
-          <span>{t('newAgent.agySandbox')}</span>
+          <span>{t(isAgyAcpLaunch ? 'newAgent.agyAcpSandbox' : 'newAgent.agySandbox')}</span>
         </label>
       </div>
     ) : null
+  const permissionModeField =
+    tab === 'new' && mode === 'tab' && kind !== 'agy' ? (
+      cliDraftCaps.permissionModes.length > 1 ? (
+        <div className="field new-agent-perm-field">
+          <span id="new-agent-perm-mode-label" className={isDraftComposer ? 'sr-only' : undefined}>{t('newAgent.permissionMode')}</span>
+          <ListboxSelect
+            id="new-agent-perm-mode-select"
+            label={t('newAgent.permissionMode')}
+            labelledBy="new-agent-perm-mode-label"
+            value={permissionMode}
+            disabled={busy}
+            options={cliDraftCaps.permissionModes.map((pm) => ({
+              value: pm,
+              text: t(`newAgent.permission.${pm}` as 'newAgent.permission.default'),
+            }))}
+            onChange={(v) => {
+              cancelPendingStart()
+              setPermissionMode(v as DraftPermissionMode)
+              setPermissionResetNotice(false)
+            }}
+          />
+        </div>
+      ) : isDraftComposer ? null : (
+        <span className="new-agent-perm-inline" aria-label={t('newAgent.permissionPostLaunch')}>
+          {t('newAgent.permissionPostLaunch')}
+        </span>
+      )
+    ) : null
+  const permissionResetBanner = permissionResetNotice ? (
+    <p className="hint new-agent-perm-reset" role="status">
+      {t('newAgent.permissionAutoReset')}
+    </p>
+  ) : null
   const isDevinNew = kind === 'devin' && tab === 'new'
   const firstField = (
     <label className="field">
       <span>{t('newAgent.first')}</span>
       <textarea
+        id="new-agent-first-input"
         className="input"
         rows={3}
         value={first}
@@ -3915,17 +6201,23 @@ export function NewAgentDialog({
     cancelPendingStart()
     setTerminalUserPicked(true)
     hostPickedRef.current = true
-    if (hostScopedExisting.length === 1 && newMuxOptions.length === 0) recoverSessionFocusRef.current = true
+    if (hostScopedExisting.length === 1 && attachableDiscoveredShells.length === 0 && newMuxOptions.length === 0) recoverSessionFocusRef.current = true
     invalidateHistoryEpoch(true)
     const nextCreate = newSessionKindOf(nextId)
-    const nextSess = nextCreate ? undefined : herdrs.find((s) => s.id === nextId)
+    const nextDiscovered = isDiscoveredShellChoice(nextId)
+      ? attachableDiscoveredShells.find((sh) => discoveredShellOptionValue(sh) === nextId)
+      : undefined
+    const nextSess = nextCreate || nextDiscovered ? undefined : herdrs.find((s) => s.id === nextId)
     if (nextCreate) {
       const fallbackNewHost = terminalHostUnavailable && newMuxOptions.length === 0 ? eligibleNewHosts[0] ?? null : null
       const nextHost = newMuxOptions.length > 0 ? selectedNewHost : fallbackNewHost
       if (nextHost && newHostId !== nextHost.id) {
         setNewHostId(nextHost.id)
       }
+    } else if (nextDiscovered && newHostId !== nextDiscovered.host_id) {
+      setNewHostId(nextDiscovered.host_id)
     }
+    setSavedDiscoveredTarget(nextDiscovered ?? null)
     setSid(nextId)
     setNewSessionNameErr('')
     setPool(null)
@@ -3955,10 +6247,39 @@ export function NewAgentDialog({
     setBodySearchSig('')
     setError('')
     if (isNarrow) setHistoryView('list')
-    if (nextSess && sess && nextSess.host_id !== sess.host_id) {
+    const prevHostId = sess?.host_id ?? selectedDiscoveredShell?.host_id
+    const nextHostIdVal = nextSess?.host_id ?? nextDiscovered?.host_id
+    if (nextHostIdVal && prevHostId && nextHostIdVal !== prevHostId) {
       setFork(false)
       setWorktree(false)
       setWorktreeBranch('')
+    }
+    if (nextDiscovered) {
+      const seq = ++attachShellSeqRef.current
+      const startAuthGen = authGen()
+      setAttachingShell(true)
+      void attachDiscoveredShellSession(nextDiscovered)
+        .then((attached) => {
+          if (!mountedRef.current || authGen() !== startAuthGen) return
+          setCreatedSessions((prev) => (prev.some((x) => x.id === attached.id) ? prev : [...prev, attached]))
+          markInSessionTarget(attached)
+          setDiscoveredShells((prev) => prev.filter((x) => discoveredShellOptionValue(x) !== nextId))
+          if (sidRef.current === nextId) {
+            setSavedDiscoveredTarget(null)
+            setSid(attached.id)
+          }
+        })
+        .catch((err) => {
+          if (!mountedRef.current || authGen() !== startAuthGen) return
+          if (sidRef.current === nextId) {
+            setError(t('newAgent.createSessionFailed', { why: errorText(err) }))
+          }
+        })
+        .finally(() => {
+          if (mountedRef.current && attachShellSeqRef.current === seq) {
+            setAttachingShell(false)
+          }
+        })
     }
   }
 
@@ -3998,6 +6319,16 @@ export function NewAgentDialog({
           }
         }}
         onClick={() => selectHistoryItem(o, isNarrow)}
+        onContextMenu={(e) => {
+          if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+          e.preventDefault()
+          selectHistoryItem(o, false)
+          setHistCtxMenu({
+            item: o,
+            anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+            el: e.currentTarget,
+          })
+        }}
       >
         <span className="hist-row-ic">
           <AgentGlyph program={o.kind} />
@@ -4128,14 +6459,33 @@ export function NewAgentDialog({
         onSelect: () => switchTargetSession(s.id),
       }
     })
+    for (const sh of attachableDiscoveredShells) {
+      const val = discoveredShellOptionValue(sh)
+      const parts = sessionOptionParts(discoveredShellLabelInput(sh))
+      items.push({
+        label: [parts.host, parts.name].filter(Boolean).join(' · '),
+        labelClassName: 'mux-name',
+        ariaLabel: parts.fullText,
+        title: parts.fullText,
+        trail: (
+          <span className="term-switcher-trail">
+            <MuxBadge kind={sh.mux_kind} size={12} />
+            {val === sid && <Check size={14} />}
+          </span>
+        ),
+        onSelect: () => switchTargetSession(val),
+      })
+    }
     return items
   }
 
   const targetSessionLabel = sess
     ? [sess.host_name, sess.display_name || sess.mux_session].filter(Boolean).join(' · ')
-    : selectedNewHost
-      ? selectedNewHost.name
-      : t('newAgent.selectSession')
+    : selectedDiscoveredShell
+      ? [selectedDiscoveredShell.host_name, selectedDiscoveredShell.session_name].filter(Boolean).join(' · ')
+      : selectedNewHost
+        ? selectedNewHost.name
+        : t('newAgent.selectSession')
 
   // How far the search has come. The titles and the text are searched separately, so the
   // date and the number must come from the same one: the one that is not finished.
@@ -4358,28 +6708,819 @@ export function NewAgentDialog({
     )
   }
 
-  return (
+  const launchActionKey = resolveLaunchButtonCopyKey({
+    kind,
+    hasFirstMessage: first.trim().length > 0,
+    tabMode: tab,
+    isFork: fork && canFork,
+    isRunningHistory: pickedExactRunning,
+  })
+  const draftLaunchLabel = t(
+    checkingUncertain
+      ? 'newAgent.checking'
+      : creatingSession
+        ? 'newAgent.creatingSession'
+        : busy || waitingPreflight
+          ? 'newAgent.starting'
+          : launchActionKey,
+  )
+  const launchStages = resolveNewAgentLaunchStages({
+    busy,
+    waitingPreflight,
+    checkingUncertain,
+    worktree: inWorktree,
+    phase: launchPhase,
+  })
+  const launchStageBarNode =
+    launchStages.length > 0 ? (
+      <div className="new-agent-stage-bar" role="status" aria-live="polite" aria-label={t('newAgent.stage.aria')}>
+        <ol className="new-agent-stage-list">
+          {launchStages.map((st, idx) => (
+            <li key={st.id} className={'new-agent-stage-step is-' + st.state}>
+              <span className="new-agent-stage-ind" aria-hidden="true">
+                {st.state === 'done' ? <Check size={11} /> : <span>{idx + 1}</span>}
+              </span>
+              <span className="new-agent-stage-text">{t(st.labelKey)}</span>
+            </li>
+          ))}
+        </ol>
+      </div>
+    ) : null
+  const switchAcpHost = (rawHostId: string) => {
+    const nextId = Number(rawHostId)
+    if (!Number.isFinite(nextId) || nextId <= 0 || nextId === acpHost?.id) return
+    cancelPendingStart()
+    hostPickedRef.current = true
+    acpHostPickedRef.current = true
+    acpHostRestoredRef.current = false
+    setAcpHostId(nextId)
+    setWorktree(false)
+    setWorktreeBranch('')
+    setError('')
+  }
+  const sessionTargetField = isAgyAcpLaunch ? (
+    <div className="field">
+      <span id="new-agent-session-label">{t('newAgent.targetHost')}</span>
+      <ListboxSelect
+        id="new-agent-session-select"
+        label={t('newAgent.targetHost')}
+        labelledBy="new-agent-session-label"
+        value={acpHost ? String(acpHost.id) : ''}
+        placeholder={t('newAgent.selectSession')}
+        disabled={busy}
+        invalid={acpHostMissing || !acpAvailability.available}
+        popMinWidth={360}
+        triggerContent={
+          acpHost ? (
+            <span className="session-opt" data-mux="acp">
+              <span className="session-opt-main mux-name" title={`${acpHost.name} · ACP`}>
+                <span className="session-opt-host">{acpHost.name}</span>
+              </span>
+              <span className="sr-only">, </span>
+              <MuxBadge kind="acp" size={12} className="session-opt-kind" />
+            </span>
+          ) : undefined
+        }
+        options={acpEligibleHosts.map((h) => {
+          const hDirs = dedupeHostDirs(computeHostDirs({ id: '', host_id: h.id }, local))
+          const hDef = computeHostDefaultDir({ id: '', host_id: h.id }, local)
+          const hint = resolveHostOptionDirHint(dir, hDirs, hDef)
+          const hintText = hint.path && hint.path !== '~/' ? formatShortDir(hint.path) : undefined
+          const hAvail = resolveAgyAcpAvailability({ host: h })
+          return {
+            value: String(h.id),
+            text: `${h.name} · ${h.username}@${h.address} · ACP`,
+            title: !hAvail.available ? t(agyAcpReasonI18nKey(hAvail.reason) as I18nKey) : `${h.name} (${h.username}@${h.address})`,
+            render: (
+              <span className="session-opt" data-mux="acp">
+                <span className="session-opt-main mux-name">
+                  <span className="session-opt-host">{h.name}</span>
+                  <span className="session-opt-sep" aria-hidden="true"> · </span>
+                  <span className="sr-only">, </span>
+                  <span className="session-opt-name">{`${h.username}@${h.address}`}</span>
+                </span>
+                {hintText && (
+                  <span className={'session-opt-dir' + (hint.matched ? ' is-match' : '')} title={hintText} aria-hidden="true">
+                    <bdi dir="ltr">{hintText}</bdi>
+                  </span>
+                )}
+                <span className="sr-only">, </span>
+                <MuxBadge kind="acp" size={12} className="session-opt-kind" />
+              </span>
+            ),
+          }
+        })}
+        onChange={switchAcpHost}
+      />
+      {acpHostMissing && (
+        <p className="err new-agent-field-err" role="alert">
+          {t('newAgent.acpHostDeleted')}
+        </p>
+      )}
+    </div>
+  ) : (
     <>
-      <Dialog
-        title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')}
-        onClose={handleDialogDismiss}
-        busy={busy}
-        hideTitle={isHistoryTab}
-        className={'new-agent-dialog' + (isHistoryTab ? ' is-history' : '')}
-        guard={hasUnsavedInput}
-        onGuardedClose={handleDialogDismiss}
-        initialFocus='.new-agent-kinds [role="radio"][aria-checked="true"]'
-        dialogProps={{ 'data-touch-nofocus': '' } as HTMLAttributes<HTMLDivElement>}
-        icon={parent ? <GitFork size={18} /> : tab === 'resume' ? <History size={18} /> : <Bot size={18} />}
+      {!parent && !isHistoryTab && terminalPending && !terminalPickable && (
+        <div className="field">
+          <span>{t('newAgent.where')}</span>
+          <div className="new-agent-session-static" role="status" aria-busy="true">
+            {t(terminalHostReconnecting ? 'newAgent.herdrReconnecting' : 'newAgent.loadingSessions')}
+          </div>
+        </div>
+      )}
+      {!parent && !isHistoryTab && (!terminalPending || terminalPickable) && (terminalPickable || sess || createKind || selectedDiscoveredShell || attachableDiscoveredShells.length > 0 || sessionGone || terminalHostUnavailable) && (
+        showStaticSession && sess && !sessionGone && !terminalHostUnavailable ? (
+          <div className="field">
+            <span>{t(sess.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')}</span>
+            <div ref={staticSessionRef} tabIndex={-1} className="new-agent-session-static">
+              <SessionOptionRow session={sess} hostOnly={sess.persistence === 'tmux'} />
+            </div>
+            {preflightBackendWarn && (
+              <p className="err new-agent-field-err" role="status">
+                {preflightBackendWarn}
+              </p>
+            )}
+          </div>
+        ) : (() => {
+          const existingOptions: ListboxOption<string>[] = [
+            ...hostScopedExisting.map((s) => {
+              const hDirs = dedupeHostDirs(computeHostDirs(s, local))
+              const hDef = computeHostDefaultDir(s, local)
+              const hint = resolveHostOptionDirHint(dir, hDirs, hDef)
+              const hintText = hint.path && hint.path !== '~/' ? formatShortDir(hint.path) : undefined
+              return {
+                value: s.id,
+                text: sessionOptionLabel(s),
+                render: <SessionOptionRow session={s} dirHint={hintText} dirHintMatched={hint.matched} />,
+              }
+            }),
+            ...attachableDiscoveredShells.map((sh) => {
+              const labelInput = discoveredShellLabelInput(sh)
+              const hDirs = dedupeHostDirs(computeHostDirs({ id: '', host_id: sh.host_id }, local))
+              const hDef = computeHostDefaultDir({ id: '', host_id: sh.host_id }, local)
+              const hint = resolveHostOptionDirHint(dir, hDirs, hDef)
+              const hintText = hint.path && hint.path !== '~/' ? formatShortDir(hint.path) : undefined
+              return {
+                value: discoveredShellOptionValue(sh),
+                text: sessionOptionLabel(labelInput),
+                render: <SessionOptionRow session={labelInput} dirHint={hintText} dirHintMatched={hint.matched} />,
+              }
+            }),
+          ]
+          const fallbackNewHost = terminalHostUnavailable && newMuxOptions.length === 0 ? eligibleNewHosts[0] ?? null : null
+          const displayedNewMuxOptions =
+            newMuxOptions.length > 0
+              ? newMuxOptions
+              : fallbackNewHost
+                ? resolveHostNewMuxOptions(fallbackNewHost, allSessions)
+                : []
+          const newOptions: ListboxOption<string>[] = displayedNewMuxOptions.map((opt, idx) => {
+            const muxKind = opt.kind === 'herdr_new' ? 'herdr' : 'tmux'
+            const actionLabel = t(opt.kind === 'herdr_new' ? 'picker.herdrNew' : 'picker.tmuxNew')
+            return {
+              value: opt.kind === 'herdr_new' ? NEW_HERDR_SESSION_VALUE : NEW_TMUX_SESSION_VALUE,
+              text: `${actionLabel} · ${muxKind}`,
+              separator: existingOptions.length > 0 && idx === 0,
+              render: (
+                <span className="session-opt is-new-action" data-mux={muxKind}>
+                  <Plus size={15} className="session-opt-ic" aria-hidden="true" />
+                  <span className="session-opt-main">
+                    <span className="session-opt-name">{actionLabel}</span>
+                  </span>
+                  <span className="sr-only">, </span>
+                  <MuxBadge kind={muxKind} size={12} className="session-opt-kind" />
+                </span>
+              ),
+            }
+          })
+          const sessionSelectOptions = [...existingOptions, ...newOptions]
+          const sessionLabelText = t(sess?.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')
+          const sessionTriggerContent = sess ? (
+            <SessionOptionRow session={sess} />
+          ) : selectedDiscoveredShell ? (
+            <SessionOptionRow session={discoveredShellLabelInput(selectedDiscoveredShell)} />
+          ) : undefined
+          return (
+            <div
+              className="field"
+              onFocus={() => {
+                sessionFieldHadFocusRef.current = true
+              }}
+              onBlur={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                  sessionFieldHadFocusRef.current = false
+                }
+              }}
+            >
+              <span id="new-agent-session-label">{sessionLabelText}</span>
+              <ListboxSelect
+                id="new-agent-session-select"
+                label={sessionLabelText}
+                labelledBy="new-agent-session-label"
+                value={sess || createKind || selectedDiscoveredShell ? sid : ''}
+                placeholder={t(terminalPickable && !terminalHostReconnecting ? 'newAgent.loadingSessions' : 'newAgent.selectSession')}
+                triggerContent={sessionTriggerContent}
+                popMinWidth={360}
+                disabled={busy}
+                invalid={sessionGone || terminalHostUnavailable}
+                fallbackFocus={() =>
+                  staticSessionRef.current ??
+                  formRef.current?.querySelector<HTMLElement>(
+                    'button:not(:disabled), input:not(:disabled), textarea:not(:disabled)',
+                  ) ??
+                  null
+                }
+                options={sessionSelectOptions}
+                onChange={switchTargetSession}
+              />
+              {terminalHostReconnecting && (
+                <p className="hint" role="status">
+                  {t('newAgent.terminalHostReconnecting', {
+                    name: resolvedTerminalHostName || terminalTargetHostObj?.name || String(resolvedTerminalHostId ?? ''),
+                  })}
+                </p>
+              )}
+              {terminalHostUnavailable && (
+                <p className="err new-agent-field-err" role="alert">
+                  {t('newAgent.hostNoSession', {
+                    name: resolvedTerminalHostName || terminalTargetHostObj?.name || String(resolvedTerminalHostId ?? ''),
+                  })}
+                </p>
+              )}
+              {!terminalHostUnavailable && sessionGone && (
+                <p className="err new-agent-field-err" role="alert">
+                  {t('newAgent.sessionGone')}
+                </p>
+              )}
+              {!terminalHostUnavailable && !sessionGone && preflightBackendWarn && (
+                <p className="err new-agent-field-err" role="status">
+                  {preflightBackendWarn}
+                </p>
+              )}
+              {createKind && selectedNewHost && (
+                <div className="new-agent-new-session">
+                  {(canCreateForLockedHost || canCreateForUnlockedInitialHost || canCreateWithoutSessions) && (
+                    <p className="hint">
+                      {canCreateForLockedHost || canCreateForUnlockedInitialHost
+                        ? t('newAgent.hostNoSessionCreateHint', { name: selectedNewHost.name })
+                        : t('newAgent.noSessionsCreateHint')}
+                    </p>
+                  )}
+                  {!hostLock && eligibleNewHosts.length > 1 && (
+                    <div className="field">
+                      <span id="new-agent-new-host-label">{t('newAgent.newSessionHost')}</span>
+                      <ListboxSelect
+                        id="new-agent-new-host-select"
+                        label={t('newAgent.newSessionHost')}
+                        labelledBy="new-agent-new-host-label"
+                        value={String(selectedNewHost.id)}
+                        disabled={busy}
+                        options={eligibleNewHosts.map((h) => {
+                          const hDirs = dedupeHostDirs(computeHostDirs({ id: '', host_id: h.id }, local))
+                          const hDef = computeHostDefaultDir({ id: '', host_id: h.id }, local)
+                          const hint = resolveHostOptionDirHint(dir, hDirs, hDef)
+                          const hintText = hint.path && hint.path !== '~/' ? formatShortDir(hint.path) : undefined
+                          return {
+                            value: String(h.id),
+                            text: `${h.name} (${h.username}@${h.address})`,
+                            render: (
+                              <span className="session-opt">
+                                <span className="session-opt-main mux-name">
+                                  <span className="session-opt-host">{h.name}</span>
+                                  <span className="session-opt-sep" aria-hidden="true"> · </span>
+                                  <span className="sr-only">, </span>
+                                  <span className="session-opt-name">{h.username}@{h.address}</span>
+                                </span>
+                                {hintText && (
+                                  <span
+                                    className={'session-opt-dir' + (hint.matched ? ' is-match' : '')}
+                                    title={hint.path}
+                                  >
+                                    <bdi dir="ltr">{hintText}</bdi>
+                                  </span>
+                                )}
+                              </span>
+                            ),
+                          }
+                        })}
+                        onChange={(val) => {
+                          cancelPendingStart()
+                          setTerminalUserPicked(true)
+                          hostPickedRef.current = true
+                          const nextHostId = Number(val)
+                          if (nextHostId > 0) {
+                            setNewHostId(nextHostId)
+                            setNewSessionNameErr('')
+                            setError('')
+                          }
+                        }}
+                      />
+                    </div>
+                  )}
+                  <label className="field" htmlFor="new-agent-new-session-name">
+                    <span>{t('picker.newName')}</span>
+                    <input
+                      id="new-agent-new-session-name"
+                      className="input"
+                      type="text"
+                      maxLength={256}
+                      autoComplete="off"
+                      spellCheck={false}
+                      disabled={busy}
+                      value={newSessionName}
+                      placeholder={t('newAgent.newSessionNamePlaceholder')}
+                      aria-invalid={!!effectiveNewNameErr || undefined}
+                      aria-describedby={effectiveNewNameErr ? 'new-agent-new-session-err' : undefined}
+                      onChange={(e) => {
+                        cancelPendingStart()
+                        setNewSessionName(e.target.value)
+                        if (newSessionNameErr) setNewSessionNameErr('')
+                      }}
+                    />
+                  </label>
+                  {effectiveNewNameErr && (
+                    <div id="new-agent-new-session-err" className="err" role="alert">
+                      <span>{effectiveNewNameErr}</span>
+                      {matchedTakenDiscoveredShell && (
+                        <>
+                          {' '}
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={busy}
+                            onClick={() => switchTargetSession(discoveredShellOptionValue(matchedTakenDiscoveredShell))}
+                          >
+                            {t('newAgent.useExistingSession')}
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+                  {tmuxNewNamePreview && (
+                    <p className="hint">{t('sessionRename.willSaveAs', { name: tmuxNewNamePreview })}</p>
+                  )}
+                  {!effectiveNewNameErr && !tmuxNewNamePreview && (
+                    <p className="hint">
+                      {t(createKind === 'herdr_new' ? 'picker.nameRule.herdrOnly' : 'picker.nameRule.tmuxOnly')}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          )
+        })()
+      )}
+    </>
+  )
+  const draftSessionChipAndExtra = (() => {
+    if (!isDraftComposer || isHistoryTab) return { chip: null as React.ReactNode, extra: null as React.ReactNode }
+    if (isAgyAcpLaunch) {
+      const chip = (
+        <div className="new-agent-draft-host-chip">
+          <span id="new-agent-session-label" className="sr-only">{t('newAgent.targetHost')}</span>
+          <ListboxSelect
+            id="new-agent-session-select"
+            label={t('newAgent.targetHost')}
+            labelledBy="new-agent-session-label"
+            value={acpHost ? String(acpHost.id) : ''}
+            placeholder={t('newAgent.selectSession')}
+            disabled={busy}
+            invalid={acpHostMissing || !acpAvailability.available}
+            className="new-agent-ghost-chip new-agent-host-trigger"
+            popMinWidth={360}
+            triggerContent={
+              acpHost ? (
+                <span className="new-agent-host-chip-inner">
+                  <Monitor size={14} className="new-agent-top-ic" aria-hidden="true" />
+                  <span className="new-agent-host-name">{acpHost.name}</span>
+                </span>
+              ) : (
+                <span className="new-agent-host-chip-inner">
+                  <Monitor size={14} className="new-agent-top-ic" aria-hidden="true" />
+                  <span>{t('newAgent.selectSession')}</span>
+                </span>
+              )
+            }
+            options={acpEligibleHosts.map((h) => {
+              const hDirs = dedupeHostDirs(computeHostDirs({ id: '', host_id: h.id }, local))
+              const hDef = computeHostDefaultDir({ id: '', host_id: h.id }, local)
+              const hint = resolveHostOptionDirHint(dir, hDirs, hDef)
+              const hintText = hint.path && hint.path !== '~/' ? formatShortDir(hint.path) : undefined
+              const hAvail = resolveAgyAcpAvailability({ host: h })
+              return {
+                value: String(h.id),
+                text: `${h.name} · ${h.username}@${h.address} · ACP`,
+                title: !hAvail.available ? t(agyAcpReasonI18nKey(hAvail.reason) as I18nKey) : `${h.name} (${h.username}@${h.address})`,
+                render: (
+                  <span className="session-opt" data-mux="acp">
+                    <span className="session-opt-main mux-name">
+                      <span className="session-opt-host">{h.name}</span>
+                      <span className="session-opt-sep" aria-hidden="true"> · </span>
+                      <span className="sr-only">, </span>
+                      <span className="session-opt-name">{`${h.username}@${h.address}`}</span>
+                    </span>
+                    {hintText && (
+                      <span className={'session-opt-dir' + (hint.matched ? ' is-match' : '')} title={hintText} aria-hidden="true">
+                        <bdi dir="ltr">{hintText}</bdi>
+                      </span>
+                    )}
+                    <span className="sr-only">, </span>
+                    <MuxBadge kind="acp" size={12} className="session-opt-kind" />
+                  </span>
+                ),
+              }
+            })}
+            onChange={switchAcpHost}
+          />
+        </div>
+      )
+      const extra = acpHostMissing ? (
+        <p className="err new-agent-field-err" role="alert">
+          {t('newAgent.acpHostDeleted')}
+        </p>
+      ) : null
+      return { chip, extra }
+    }
+    if (terminalPending && !terminalPickable) {
+      return {
+        chip: (
+          <div className="new-agent-draft-host-chip">
+            <span className="sr-only">{t('newAgent.where')}</span>
+            <div className="new-agent-session-static new-agent-ghost-chip" role="status" aria-busy="true">
+              <Monitor size={14} className="new-agent-top-ic" aria-hidden="true" />
+              <span>{t(terminalHostReconnecting ? 'newAgent.herdrReconnecting' : 'newAgent.loadingSessions')}</span>
+            </div>
+          </div>
+        ),
+        extra: null,
+      }
+    }
+    if (
+      !(
+        terminalPickable ||
+        sess ||
+        createKind ||
+        selectedDiscoveredShell ||
+        attachableDiscoveredShells.length > 0 ||
+        sessionGone ||
+        terminalHostUnavailable
+      )
+    ) {
+      return { chip: null, extra: null }
+    }
+    if (showStaticSession && sess && !sessionGone && !terminalHostUnavailable) {
+      return {
+        chip: (
+          <div className="new-agent-draft-host-chip">
+            <span className="sr-only">{t(sess.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')}</span>
+            <div ref={staticSessionRef} tabIndex={-1} className="new-agent-session-static new-agent-ghost-chip">
+              <Monitor size={14} className="new-agent-top-ic" aria-hidden="true" />
+              <SessionOptionRow session={sess} hostOnly={sess.persistence === 'tmux'} />
+            </div>
+          </div>
+        ),
+        extra: preflightBackendWarn ? (
+          <p className="err new-agent-field-err" role="status">
+            {preflightBackendWarn}
+          </p>
+        ) : null,
+      }
+    }
+    const existingOptions: ListboxOption<string>[] = [
+      ...hostScopedExisting.map((s) => {
+        const hDirs = dedupeHostDirs(computeHostDirs(s, local))
+        const hDef = computeHostDefaultDir(s, local)
+        const hint = resolveHostOptionDirHint(dir, hDirs, hDef)
+        const hintText = hint.path && hint.path !== '~/' ? formatShortDir(hint.path) : undefined
+        return {
+          value: s.id,
+          text: sessionOptionLabel(s),
+          render: <SessionOptionRow session={s} dirHint={hintText} dirHintMatched={hint.matched} />,
+        }
+      }),
+      ...attachableDiscoveredShells.map((sh) => {
+        const labelInput = discoveredShellLabelInput(sh)
+        const hDirs = dedupeHostDirs(computeHostDirs({ id: '', host_id: sh.host_id }, local))
+        const hDef = computeHostDefaultDir({ id: '', host_id: sh.host_id }, local)
+        const hint = resolveHostOptionDirHint(dir, hDirs, hDef)
+        const hintText = hint.path && hint.path !== '~/' ? formatShortDir(hint.path) : undefined
+        return {
+          value: discoveredShellOptionValue(sh),
+          text: sessionOptionLabel(labelInput),
+          render: <SessionOptionRow session={labelInput} dirHint={hintText} dirHintMatched={hint.matched} />,
+        }
+      }),
+    ]
+    const fallbackNewHost = terminalHostUnavailable && newMuxOptions.length === 0 ? eligibleNewHosts[0] ?? null : null
+    const displayedNewMuxOptions =
+      newMuxOptions.length > 0
+        ? newMuxOptions
+        : fallbackNewHost
+          ? resolveHostNewMuxOptions(fallbackNewHost, allSessions)
+          : []
+    const newOptions: ListboxOption<string>[] = displayedNewMuxOptions.map((opt, idx) => {
+      const muxKind = opt.kind === 'herdr_new' ? 'herdr' : 'tmux'
+      const actionLabel = t(opt.kind === 'herdr_new' ? 'picker.herdrNew' : 'picker.tmuxNew')
+      return {
+        value: opt.kind === 'herdr_new' ? NEW_HERDR_SESSION_VALUE : NEW_TMUX_SESSION_VALUE,
+        text: `${actionLabel} · ${muxKind}`,
+        separator: existingOptions.length > 0 && idx === 0,
+        render: (
+          <span className="session-opt is-new-action" data-mux={muxKind}>
+            <Plus size={15} className="session-opt-ic" aria-hidden="true" />
+            <span className="session-opt-main">
+              <span className="session-opt-name">{actionLabel}</span>
+            </span>
+            <span className="sr-only">, </span>
+            <MuxBadge kind={muxKind} size={12} className="session-opt-kind" />
+          </span>
+        ),
+      }
+    })
+    const sessionSelectOptions = [...existingOptions, ...newOptions]
+    const sessionLabelText = t(sess?.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')
+    const sessionTriggerContent = sess ? (
+      <span className="new-agent-host-chip-inner">
+        <Monitor size={14} className="new-agent-top-ic" aria-hidden="true" />
+        <SessionOptionRow session={sess} />
+      </span>
+    ) : selectedDiscoveredShell ? (
+      <span className="new-agent-host-chip-inner">
+        <Monitor size={14} className="new-agent-top-ic" aria-hidden="true" />
+        <SessionOptionRow session={discoveredShellLabelInput(selectedDiscoveredShell)} />
+      </span>
+    ) : createKind ? (
+      <span className="new-agent-host-chip-inner">
+        <Monitor size={14} className="new-agent-top-ic" aria-hidden="true" />
+        <span>{t(createKind === 'herdr_new' ? 'picker.herdrNew' : 'picker.tmuxNew')}</span>
+      </span>
+    ) : undefined
+    const chip = (
+      <div
+        className="new-agent-draft-host-chip"
+        onFocus={() => {
+          sessionFieldHadFocusRef.current = true
+        }}
+        onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            sessionFieldHadFocusRef.current = false
+          }
+        }}
       >
-      <form ref={formRef} className={'new-agent' + (isHistoryTab ? ' is-history' : '')} data-hosts-loaded={hostsLoaded ? '1' : '0'} onSubmit={submit} onKeyDown={onFormKeyDown}>
+        <span id="new-agent-session-label" className="sr-only">{sessionLabelText}</span>
+        <ListboxSelect
+          id="new-agent-session-select"
+          label={sessionLabelText}
+          labelledBy="new-agent-session-label"
+          value={sess || createKind || selectedDiscoveredShell ? sid : ''}
+          placeholder={t(terminalPickable && !terminalHostReconnecting ? 'newAgent.loadingSessions' : 'newAgent.selectSession')}
+          triggerContent={sessionTriggerContent}
+          className="new-agent-ghost-chip new-agent-host-trigger"
+          popMinWidth={360}
+          disabled={busy}
+          invalid={sessionGone || terminalHostUnavailable}
+          fallbackFocus={() =>
+            staticSessionRef.current ??
+            formRef.current?.querySelector<HTMLElement>(
+              'button:not(:disabled), input:not(:disabled), textarea:not(:disabled)',
+            ) ??
+            null
+          }
+          options={sessionSelectOptions}
+          onChange={switchTargetSession}
+        />
+      </div>
+    )
+    const hasExtra =
+      terminalHostReconnecting ||
+      terminalHostUnavailable ||
+      sessionGone ||
+      !!preflightBackendWarn ||
+      Boolean(createKind && selectedNewHost)
+    const extra = hasExtra ? (
+      <div className="new-agent-draft-top-extra">
+        {terminalHostReconnecting && (
+          <p className="hint" role="status">
+            {t('newAgent.terminalHostReconnecting', {
+              name: resolvedTerminalHostName || terminalTargetHostObj?.name || String(resolvedTerminalHostId ?? ''),
+            })}
+          </p>
+        )}
+        {terminalHostUnavailable && (
+          <p className="err new-agent-field-err" role="alert">
+            {t('newAgent.hostNoSession', {
+              name: resolvedTerminalHostName || terminalTargetHostObj?.name || String(resolvedTerminalHostId ?? ''),
+            })}
+          </p>
+        )}
+        {!terminalHostUnavailable && sessionGone && (
+          <p className="err new-agent-field-err" role="alert">
+            {t('newAgent.sessionGone')}
+          </p>
+        )}
+        {!terminalHostUnavailable && !sessionGone && preflightBackendWarn && (
+          <p className="err new-agent-field-err" role="status">
+            {preflightBackendWarn}
+          </p>
+        )}
+        {createKind && selectedNewHost && (
+          <div className="new-agent-new-session">
+            {(canCreateForLockedHost || canCreateForUnlockedInitialHost || canCreateWithoutSessions) && (
+              <p className="hint">
+                {canCreateForLockedHost || canCreateForUnlockedInitialHost
+                  ? t('newAgent.hostNoSessionCreateHint', { name: selectedNewHost.name })
+                  : t('newAgent.noSessionsCreateHint')}
+              </p>
+            )}
+            {!hostLock && eligibleNewHosts.length > 1 && (
+              <div className="field">
+                <span id="new-agent-new-host-label">{t('newAgent.newSessionHost')}</span>
+                <ListboxSelect
+                  id="new-agent-new-host-select"
+                  label={t('newAgent.newSessionHost')}
+                  labelledBy="new-agent-new-host-label"
+                  value={String(selectedNewHost.id)}
+                  disabled={busy}
+                  options={eligibleNewHosts.map((h) => {
+                    const hDirs = dedupeHostDirs(computeHostDirs({ id: '', host_id: h.id }, local))
+                    const hDef = computeHostDefaultDir({ id: '', host_id: h.id }, local)
+                    const hint = resolveHostOptionDirHint(dir, hDirs, hDef)
+                    const hintText = hint.path && hint.path !== '~/' ? formatShortDir(hint.path) : undefined
+                    return {
+                      value: String(h.id),
+                      text: `${h.name} (${h.username}@${h.address})`,
+                      render: (
+                        <span className="session-opt">
+                          <span className="session-opt-main mux-name">
+                            <span className="session-opt-host">{h.name}</span>
+                            <span className="session-opt-sep" aria-hidden="true"> · </span>
+                            <span className="sr-only">, </span>
+                            <span className="session-opt-name">{h.username}@{h.address}</span>
+                          </span>
+                          {hintText && (
+                            <span
+                              className={'session-opt-dir' + (hint.matched ? ' is-match' : '')}
+                              title={hint.path}
+                            >
+                              <bdi dir="ltr">{hintText}</bdi>
+                            </span>
+                          )}
+                        </span>
+                      ),
+                    }
+                  })}
+                  onChange={(val) => {
+                    cancelPendingStart()
+                    setTerminalUserPicked(true)
+                    hostPickedRef.current = true
+                    const nextHostId = Number(val)
+                    if (nextHostId > 0) {
+                      setNewHostId(nextHostId)
+                      setNewSessionNameErr('')
+                      setError('')
+                    }
+                  }}
+                />
+              </div>
+            )}
+            <label className="field" htmlFor="new-agent-new-session-name">
+              <span>{t('picker.newName')}</span>
+              <input
+                id="new-agent-new-session-name"
+                className="input"
+                type="text"
+                maxLength={256}
+                autoComplete="off"
+                spellCheck={false}
+                disabled={busy}
+                value={newSessionName}
+                placeholder={t('newAgent.newSessionNamePlaceholder')}
+                aria-invalid={!!effectiveNewNameErr || undefined}
+                aria-describedby={effectiveNewNameErr ? 'new-agent-new-session-err' : undefined}
+                onChange={(e) => {
+                  cancelPendingStart()
+                  setNewSessionName(e.target.value)
+                  if (newSessionNameErr) setNewSessionNameErr('')
+                }}
+              />
+            </label>
+            {effectiveNewNameErr && (
+              <div id="new-agent-new-session-err" className="err" role="alert">
+                <span>{effectiveNewNameErr}</span>
+                {matchedTakenDiscoveredShell && (
+                  <>
+                    {' '}
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={busy}
+                      onClick={() => switchTargetSession(discoveredShellOptionValue(matchedTakenDiscoveredShell))}
+                    >
+                      {t('newAgent.useExistingSession')}
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+            {tmuxNewNamePreview && (
+              <p className="hint">{t('sessionRename.willSaveAs', { name: tmuxNewNamePreview })}</p>
+            )}
+            {!effectiveNewNameErr && !tmuxNewNamePreview && (
+              <p className="hint">
+                {t(createKind === 'herdr_new' ? 'picker.nameRule.herdrOnly' : 'picker.nameRule.tmuxOnly')}
+              </p>
+            )}
+          </div>
+        )}
+      </div>
+    ) : null
+    return { chip, extra }
+  })()
+  const closedDraftModelText =
+    modelChoice === ''
+      ? hostModelDisplay || t('newAgent.hmDefaultShort')
+      : modelChoice === CUSTOM_MODEL
+        ? customModel.trim() || t('newAgent.modelCustom')
+        : selectedAliasMapped
+          ? `${selectedModelDisplay} · ${selectedAliasRunsLabel}`
+          : selectedModelDisplay
+  const closedDraftIconModelStr =
+    modelChoice === ''
+      ? hostModelDisplay ? hostModelIconArg : undefined
+      : modelChoice === CUSTOM_MODEL
+        ? customModel.trim() || undefined
+        : selectedModelIconArg
+  const closedDraftIconDescStr =
+    modelChoice === ''
+      ? hostModelDisplay || undefined
+      : modelChoice === CUSTOM_MODEL
+        ? undefined
+        : selectedModelIconDesc
+  const draftEffortValText = effortState.disabled
+    ? effortState.disabledReason === 'unsupported'
+      ? t('newAgent.effortUnsupported')
+      : t('newAgent.effortPickModelFirst')
+    : effortChoice !== ''
+      ? effortName(effortChoice)
+      : effortState.defaultEffort
+        ? effortName(effortState.defaultEffort)
+        : t('newAgent.thinkingValDefault')
+  const draftEffortTriggerContent = effortState.disabled ? (
+    <span className="new-agent-effort-val">
+      <Lightbulb size={13.5} className="new-agent-trigger-ic" aria-hidden="true" />
+      <span className="new-agent-chip-val">{draftEffortValText}</span>
+    </span>
+  ) : (
+    <span className="new-agent-effort-val">
+      <Lightbulb size={13.5} className="new-agent-trigger-ic" aria-hidden="true" />
+      <span className="new-agent-chip-cat">{t('newAgent.thinkingPrefix')}</span>
+      <span className="new-agent-chip-val">{draftEffortValText}</span>
+    </span>
+  )
+  const formNode = (
+      <form ref={formRef} className={'new-agent' + (isHistoryTab ? ' is-history' : '') + (mode === 'tab' ? ' is-draft-tab' : '')} data-hosts-loaded={hostsLoaded ? '1' : '0'} onSubmit={submit} onKeyDown={onFormKeyDown}>
         {parent && (
           <p className="new-agent-parent">
             <GitFork size={14} aria-hidden="true" />
             <span>{t('newAgent.subagentUnder', { name: parent.title })}</span>
           </p>
         )}
-        {isHistoryTab ? (
+        {mode === 'tab' && !parent ? (
+          isHistoryTab ? (
+            <div className="new-agent-draft-subbar">
+              {showNarrowPreview ? (
+                <div className="new-agent-draft-back-row">
+                  <button
+                    type="button"
+                    className="icon-btn hist-back"
+                    onClick={returnToHistoryList}
+                    aria-label={t('newAgent.history.backToList')}
+                  >
+                    <ChevronDown size={18} className="hist-ic-left" aria-hidden="true" />
+                  </button>
+                  <span className="new-agent-draft-back-title">{t('newAgent.history.previewTitle')}</span>
+                </div>
+              ) : (
+                <div className="new-agent-draft-back-row">
+                  <button
+                    id="new-agent-back-to-new-btn"
+                    type="button"
+                    className="new-agent-ghost-chip new-agent-draft-back-btn"
+                    onClick={() => {
+                      cancelPendingStart()
+                      setTab('new')
+                    }}
+                  >
+                    <ArrowLeft size={14} aria-hidden="true" />
+                    <span>{t('newAgent.hmBackToNew')}</span>
+                  </button>
+                  <span className="new-agent-dot-sep" aria-hidden="true">·</span>
+                  <span className="new-agent-draft-back-title">{t('newAgent.tab.resume')}</span>
+                </div>
+              )}
+            </div>
+          ) : null
+        ) : isHistoryTab ? (
           <div className={'hist-head' + (showNarrowPreview ? ' is-preview' : '')}>
             {showNarrowPreview ? (
               <>
@@ -4463,202 +7604,7 @@ export function NewAgentDialog({
             </button>
           </div>
         ) : null}
-        {!parent && !isHistoryTab && terminalPending && !terminalPickable && (
-          <div className="field">
-            <span>{t('newAgent.where')}</span>
-            <div className="new-agent-session-static" role="status" aria-busy="true">
-              {t(terminalHostReconnecting ? 'newAgent.herdrReconnecting' : 'newAgent.loadingSessions')}
-            </div>
-          </div>
-        )}
-        {!parent && !isHistoryTab && (!terminalPending || terminalPickable) && (terminalPickable || sess || createKind || sessionGone || terminalHostUnavailable) && (
-          showStaticSession && sess && !sessionGone && !terminalHostUnavailable ? (
-            <div className="field">
-              <span>{t(sess.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')}</span>
-              <div ref={staticSessionRef} tabIndex={-1} className="new-agent-session-static">
-                <SessionOptionRow session={sess} hostOnly={sess.persistence === 'tmux'} />
-              </div>
-              {preflightBackendWarn && (
-                <p className="err new-agent-field-err" role="status">
-                  {preflightBackendWarn}
-                </p>
-              )}
-            </div>
-          ) : (() => {
-            const existingOptions: ListboxOption<string>[] = hostScopedExisting.map((s) => ({
-              value: s.id,
-              text: sessionOptionLabel(s),
-              render: <SessionOptionRow session={s} />,
-            }))
-            const fallbackNewHost = terminalHostUnavailable && newMuxOptions.length === 0 ? eligibleNewHosts[0] ?? null : null
-            const displayedNewMuxOptions =
-              newMuxOptions.length > 0
-                ? newMuxOptions
-                : fallbackNewHost
-                  ? resolveHostNewMuxOptions(fallbackNewHost, allSessions)
-                  : []
-            const newOptions: ListboxOption<string>[] = displayedNewMuxOptions.map((opt, idx) => {
-              const muxKind = opt.kind === 'herdr_new' ? 'herdr' : 'tmux'
-              const actionLabel = t(opt.kind === 'herdr_new' ? 'picker.herdrNew' : 'picker.tmuxNew')
-              return {
-                value: opt.kind === 'herdr_new' ? NEW_HERDR_SESSION_VALUE : NEW_TMUX_SESSION_VALUE,
-                text: `${actionLabel} · ${muxKind}`,
-                separator: existingOptions.length > 0 && idx === 0,
-                render: (
-                  <span className="session-opt is-new-action" data-mux={muxKind}>
-                    <Plus size={15} className="session-opt-ic" aria-hidden="true" />
-                    <span className="session-opt-main">
-                      <span className="session-opt-name">{actionLabel}</span>
-                    </span>
-                    <span className="sr-only">, </span>
-                    <MuxBadge kind={muxKind} size={12} className="session-opt-kind" />
-                  </span>
-                ),
-              }
-            })
-            const sessionSelectOptions = [...existingOptions, ...newOptions]
-            const sessionLabelText = t(sess?.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')
-            return (
-              <div
-                className="field"
-                onFocus={() => {
-                  sessionFieldHadFocusRef.current = true
-                }}
-                onBlur={(e) => {
-                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                    sessionFieldHadFocusRef.current = false
-                  }
-                }}
-              >
-                <span id="new-agent-session-label">{sessionLabelText}</span>
-                <ListboxSelect
-                  id="new-agent-session-select"
-                  label={sessionLabelText}
-                  labelledBy="new-agent-session-label"
-                  value={sess || createKind ? sid : ''}
-                  placeholder={t(terminalPickable && !terminalHostReconnecting ? 'newAgent.loadingSessions' : 'newAgent.selectSession')}
-                  disabled={busy}
-                  invalid={sessionGone || terminalHostUnavailable}
-                  fallbackFocus={() =>
-                    staticSessionRef.current ??
-                    formRef.current?.querySelector<HTMLElement>(
-                      'button:not(:disabled), input:not(:disabled), textarea:not(:disabled)',
-                    ) ??
-                    null
-                  }
-                  options={sessionSelectOptions}
-                  onChange={switchTargetSession}
-                />
-                {terminalHostReconnecting && (
-                  <p className="hint" role="status">
-                    {t('newAgent.terminalHostReconnecting', {
-                      name: resolvedTerminalHostName || terminalTargetHostObj?.name || String(resolvedTerminalHostId ?? ''),
-                    })}
-                  </p>
-                )}
-                {terminalHostUnavailable && (
-                  <p className="err new-agent-field-err" role="alert">
-                    {t('newAgent.hostNoSession', {
-                      name: resolvedTerminalHostName || terminalTargetHostObj?.name || String(resolvedTerminalHostId ?? ''),
-                    })}
-                  </p>
-                )}
-                {!terminalHostUnavailable && sessionGone && (
-                  <p className="err new-agent-field-err" role="alert">
-                    {t('newAgent.sessionGone')}
-                  </p>
-                )}
-                {!terminalHostUnavailable && !sessionGone && preflightBackendWarn && (
-                  <p className="err new-agent-field-err" role="status">
-                    {preflightBackendWarn}
-                  </p>
-                )}
-                {createKind && selectedNewHost && (
-                  <div className="new-agent-new-session">
-                    {(canCreateForLockedHost || canCreateForUnlockedInitialHost || canCreateWithoutSessions) && (
-                      <p className="hint">
-                        {canCreateForLockedHost || canCreateForUnlockedInitialHost
-                          ? t('newAgent.hostNoSessionCreateHint', { name: selectedNewHost.name })
-                          : t('newAgent.noSessionsCreateHint')}
-                      </p>
-                    )}
-                    {!hostLock && eligibleNewHosts.length > 1 && (
-                      <div className="field">
-                        <span id="new-agent-new-host-label">{t('newAgent.newSessionHost')}</span>
-                        <ListboxSelect
-                          id="new-agent-new-host-select"
-                          label={t('newAgent.newSessionHost')}
-                          labelledBy="new-agent-new-host-label"
-                          value={String(selectedNewHost.id)}
-                          disabled={busy}
-                          options={eligibleNewHosts.map((h) => ({
-                            value: String(h.id),
-                            text: `${h.name} (${h.username}@${h.address})`,
-                            render: (
-                              <span className="session-opt">
-                                <span className="session-opt-main mux-name">
-                                  <span className="session-opt-host">{h.name}</span>
-                                  <span className="session-opt-sep" aria-hidden="true"> · </span>
-                                  <span className="sr-only">, </span>
-                                  <span className="session-opt-name">{h.username}@{h.address}</span>
-                                </span>
-                              </span>
-                            ),
-                          }))}
-                          onChange={(val) => {
-                            cancelPendingStart()
-                            setTerminalUserPicked(true)
-                            hostPickedRef.current = true
-                            const nextHostId = Number(val)
-                            if (nextHostId > 0) {
-                              setNewHostId(nextHostId)
-                              setNewSessionNameErr('')
-                              setError('')
-                            }
-                          }}
-                        />
-                      </div>
-                    )}
-                    <label className="field" htmlFor="new-agent-new-session-name">
-                      <span>{t('picker.newName')}</span>
-                      <input
-                        id="new-agent-new-session-name"
-                        className="input"
-                        type="text"
-                        maxLength={256}
-                        autoComplete="off"
-                        spellCheck={false}
-                        disabled={busy}
-                        value={newSessionName}
-                        placeholder={t('newAgent.newSessionNamePlaceholder')}
-                        aria-invalid={!!effectiveNewNameErr || undefined}
-                        aria-describedby={effectiveNewNameErr ? 'new-agent-new-session-err' : undefined}
-                        onChange={(e) => {
-                          cancelPendingStart()
-                          setNewSessionName(e.target.value)
-                          if (newSessionNameErr) setNewSessionNameErr('')
-                        }}
-                      />
-                    </label>
-                    {effectiveNewNameErr && (
-                      <p id="new-agent-new-session-err" className="err" role="alert">
-                        {effectiveNewNameErr}
-                      </p>
-                    )}
-                    {tmuxNewNamePreview && (
-                      <p className="hint">{t('sessionRename.willSaveAs', { name: tmuxNewNamePreview })}</p>
-                    )}
-                    {!effectiveNewNameErr && !tmuxNewNamePreview && (
-                      <p className="hint">
-                        {t(createKind === 'herdr_new' ? 'picker.nameRule.herdrOnly' : 'picker.nameRule.tmuxOnly')}
-                      </p>
-                    )}
-                  </div>
-                )}
-              </div>
-            )
-          })()
-        )}
+        {mode !== 'tab' && sessionTargetField}
         {parent && (
           <div className="field">
             <span>{t('newAgent.placement')}</span>
@@ -4684,13 +7630,382 @@ export function NewAgentDialog({
         )}
 
         {tab === 'new' ? (
-          parent ? (
+          mode === 'tab' && !parent ? (
+            <div className="new-agent-draft-body">
+              <div className="new-agent-draft-center">
+                {!noneInstalled && (
+                  <div className="new-agent-draft-mascot-row">
+                    <span
+                      className={
+                        'new-agent-draft-mascot-stage' +
+                        (busy || waitingPreflight
+                          ? ' is-launching'
+                          : (draftPromptFocused && first.length > 0) || hmPickerOpen || agyRunModePopOpen
+                            ? ' is-listening'
+                            : '') +
+                        (first.trim().length > 0 ? ' has-prompt' : '')
+                      }
+                      title={t('settings.about.petHint')}
+                      onClick={handlePetDraftMascot}
+                    >
+                      <span className="new-agent-draft-mascot-posture">
+                        <CorralMascot
+                          variant="chibi"
+                          mood={draftMascotPetted || busy || waitingPreflight ? 'petted' : 'alert'}
+                          height={98}
+                        />
+                      </span>
+                      <span className="new-agent-draft-mascot-shadow" aria-hidden="true" />
+                    </span>
+                  </div>
+                )}
+                {/* Zone 1: Borderless Top Execution Bar */}
+                <div className="new-agent-draft-top">
+                  <div className="new-agent-draft-top-left">
+                    {draftSessionChipAndExtra.chip}
+                    {kind === 'agy' && !parent && !inSession && (
+                      <>
+                        {draftSessionChipAndExtra.chip && <span className="new-agent-dot-sep" aria-hidden="true">·</span>}
+                        <button
+                          ref={agyRunModeTriggerRef}
+                          id="new-agent-agy-transport-trigger"
+                          type="button"
+                          className={
+                            'new-agent-ghost-chip new-agent-acp-trigger' +
+                            (agyTransport === 'acp' ? ' is-acp' : '') +
+                            (agyRunModePopOpen ? ' is-open' : '')
+                          }
+                          aria-haspopup="dialog"
+                          aria-expanded={agyRunModePopOpen}
+                          disabled={busy}
+                          onClick={() => setAgyRunModePopOpen((v) => !v)}
+                        >
+                          <span className="new-agent-chip-cat">{t('newAgent.runtimePrefix')}</span>
+                          <span className="new-agent-chip-val">
+                            {t(agyTransport === 'acp' ? 'newAgent.runtimeVal.acp' : 'newAgent.runtimeVal.terminal')}
+                          </span>
+                          {agyTransport === 'acp' && !effectiveAgySandbox && (
+                            <span
+                              className="new-agent-acp-nosb-badge"
+                              title={t('newAgent.agyAcpNoSandboxHint')}
+                              aria-label={t('newAgent.agyAcpNoSandboxHint')}
+                            >
+                              !
+                            </span>
+                          )}
+                          <ChevronDown size={12} className="new-agent-acp-trigger-chev" aria-hidden="true" />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                  <div className="new-agent-draft-top-right">
+                    <button
+                      id="new-agent-history-btn"
+                      type="button"
+                      className="new-agent-ghost-chip new-agent-history-btn"
+                      disabled={busy}
+                      onClick={() => {
+                        cancelPendingStart()
+                        setTab('resume')
+                      }}
+                    >
+                      <History size={13.5} aria-hidden="true" />
+                      <span>{t('newAgent.tab.resume')}</span>
+                    </button>
+                  </div>
+                </div>
+                {draftSessionChipAndExtra.extra}
+
+                {/* Zone 2: Center Hero Composer Card (sole bordered surface) */}
+                {noneInstalled ? (
+                  <div ref={noneBoxRef} className="new-agent-none-box" role="status">
+                    <p>{t(piInstalled ? 'newAgent.piOnlyInstalled' : 'newAgent.noneInstalled')}</p>
+                    <p className="hint">{t('newAgent.installOnServerHint')}</p>
+                    <div className="access-tier-cmds">
+                      {AGENT_INSTALL_GUIDES.map((g) => (
+                        <div key={g.kind} className="access-tier-cmd">
+                          <span className="access-tier-cmd-label">{t(`newAgent.kind.${g.kind}`)}</span>
+                          <div className="access-tier-cmd-box">
+                            <code>{g.cmd}</code>
+                            <button
+                              type="button"
+                              className="btn access-tier-copy"
+                              aria-label={copiedGuide === g.kind ? t('common.copied') : t('common.copy')}
+                              onClick={() => void copyGuideCmd(g.kind, g.cmd)}
+                            >
+                              {copiedGuide === g.kind ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                    {recheckErr && (
+                      <p className="err" role="alert">
+                        {recheckErr}
+                      </p>
+                    )}
+                    <div className="access-tier-acts">
+                      <button
+                        ref={recheckAgentsBtnRef}
+                        type="button"
+                        className="btn"
+                        disabled={!activeHostId}
+                        aria-disabled={recheckingAgents || !activeHostId || undefined}
+                        aria-busy={recheckingAgents || undefined}
+                        onClick={() => {
+                          if (recheckingAgents || !activeHostId) return
+                          void recheckHostAgents()
+                        }}
+                      >
+                        <RefreshCw size={14} className={recheckingAgents ? 'herdr-install-spin' : undefined} aria-hidden="true" />
+                        {recheckingAgents ? t('hostCaps.checking') : t('newAgent.recheck')}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="new-agent-draft-composer">
+                    <textarea
+                      ref={draftInputRef}
+                      id="new-agent-first-input"
+                      className="new-agent-draft-input"
+                      rows={3}
+                      value={first}
+                      aria-label={t('newAgent.first')}
+                      placeholder={t(isDevinNew ? 'newAgent.firstPlaceholderDevin' : 'newAgent.firstHint')}
+                      onFocus={() => setDraftPromptFocused(true)}
+                      onBlur={() => setDraftPromptFocused(false)}
+                      onChange={(e) => {
+                        cancelPendingStart()
+                        setFirst(normalizeSendText(e.target.value))
+                      }}
+                    />
+                    <div className="new-agent-draft-toolbar">
+                      <div className="new-agent-draft-triggers">
+                        <NewAgentHarnessModelPicker
+                          kind={kind}
+                          installedCount={visibleKinds.length}
+                          modelChoice={modelChoice}
+                          customModel={customModel}
+                          disabled={busy}
+                          inSession={inSession}
+                          parent={Boolean(parent)}
+                          effectiveHostAgents={effectiveHostAgents}
+                          unknownKindSet={unknownKindSet}
+                          launchInfo={launchInfo}
+                          catalogs={hmCatalogsByKind}
+                          agyTransport={agyTransport}
+                          acpAvailability={acpAvailability}
+                          otherHostHasAcp={otherHostHasAcp}
+                          acpSetupAction={acpSetupAction}
+                          canOpenCorraldSetup={Boolean(acpSetupHost)}
+                          recheckingAgents={recheckingAgents}
+                          recheckErr={recheckErr}
+                          activeHostId={activeHostId}
+                          copiedGuide={copiedGuide}
+                          triggerTitle={modelTriggerTitle}
+                          closedModelText={closedDraftModelText}
+                          iconModelStr={closedDraftIconModelStr}
+                          iconDescStr={closedDraftIconDescStr}
+                          fetchingCurrentModels={fetchingModels && modelChoice === '' && cachedModels.length === 0}
+                          onCopyGuide={(k, cmd) => void copyGuideCmd(k, cmd)}
+                          onRecheckAgents={() => void recheckHostAgents()}
+                          onPreviewKind={(k) => loadHarnessCatalog(k)}
+                          onSearchAllHarnesses={() => {
+                            for (const k of STARTABLE_AGENT_KINDS) loadHarnessCatalog(k)
+                          }}
+                          onRefreshKind={(k) => loadHarnessCatalog(k, { forceRefresh: true })}
+                          onSelectAgyTransport={selectAgyTransport}
+                          onOpenCorraldSetup={() => openCorraldSetup(acpSetupHost, acpAvailability.reason)}
+                          onCommit={handlePickerCommit}
+                          onOpenChange={setHmPickerOpen}
+                        />
+                        {effortState.visible && (
+                          <div className="new-agent-effort-col">
+                            <span id="new-agent-effort-label" className="sr-only">{t('newAgent.effort')}</span>
+                            <ListboxSelect
+                              id="new-agent-effort-select"
+                              label={t('newAgent.effort')}
+                              labelledBy="new-agent-effort-label"
+                              describedBy={effortDisabledReasonText ? 'new-agent-effort-hint' : undefined}
+                              title={effortTriggerTitle}
+                              value={effortChoice}
+                              options={effortListboxOptions}
+                              triggerContent={draftEffortTriggerContent}
+                              disabled={busy || effortState.disabled}
+                              className="new-agent-effort-trigger"
+                              popClassName="new-agent-effort-pop"
+                              popMinWidth={280}
+                              onChange={(v) => {
+                                cancelPendingStart()
+                                if (v !== '') markKindPickedManually(kind)
+                                setEffortChoice(v)
+                              }}
+                            />
+                            {effortDisabledReasonText && (
+                              <span id="new-agent-effort-hint" className="sr-only">{effortDisabledReasonText}</span>
+                            )}
+                          </div>
+                        )}
+                        {kind === 'agy' ? (
+                          <div className="field new-agent-perm-field">
+                            <span id="new-agent-agy-mode-label" className="sr-only">{t('newAgent.agyMode')}</span>
+                            <ListboxSelect
+                              id="new-agent-agy-mode-select"
+                              label={t('newAgent.agyMode')}
+                              labelledBy="new-agent-agy-mode-label"
+                              value={agyMode}
+                              options={agyModeOptions}
+                              triggerContent={
+                                <span className="new-agent-agy-mode-val">
+                                  <Shield size={13.5} className="new-agent-trigger-ic" aria-hidden="true" />
+                                  <span className="new-agent-chip-val">
+                                    {t(`newAgent.permPill.${agyMode || 'default'}` as I18nKey)}
+                                  </span>
+                                </span>
+                              }
+                              disabled={busy}
+                              onChange={(v) => {
+                                cancelPendingStart()
+                                const nextMode = (v === 'accept-edits' || v === 'auto' || v === 'plan' ? v : '') as AgyStartupMode
+                                setAgyMode(nextMode)
+                                setPermissionMode((nextMode || 'default') as DraftPermissionMode)
+                                setPermissionResetNotice(false)
+                              }}
+                            />
+                          </div>
+                        ) : cliDraftCaps.permissionModes.length > 1 ? (
+                          <div className="field new-agent-perm-field">
+                            <span id="new-agent-perm-mode-label" className="sr-only">{t('newAgent.permissionMode')}</span>
+                            <ListboxSelect
+                              id="new-agent-perm-mode-select"
+                              label={t('newAgent.permissionMode')}
+                              labelledBy="new-agent-perm-mode-label"
+                              value={permissionMode}
+                              disabled={busy}
+                              triggerContent={
+                                <span className="new-agent-agy-mode-val">
+                                  <Shield size={13.5} className="new-agent-trigger-ic" aria-hidden="true" />
+                                  <span className="new-agent-chip-val">
+                                    {t(`newAgent.permPill.${permissionMode || 'default'}` as I18nKey)}
+                                  </span>
+                                </span>
+                              }
+                              options={cliDraftCaps.permissionModes.map((pm) => ({
+                                value: pm,
+                                text: t(`newAgent.permission.${pm}` as 'newAgent.permission.default'),
+                              }))}
+                              onChange={(v) => {
+                                cancelPendingStart()
+                                setPermissionMode(v as DraftPermissionMode)
+                                setPermissionResetNotice(false)
+                              }}
+                            />
+                          </div>
+                        ) : null}
+                        <button
+                          type="button"
+                          className={'new-agent-more-toggle new-agent-draft-more-btn' + (label.trim() ? ' has-value' : '')}
+                          title={t('newAgent.more')}
+                          aria-label={t('newAgent.more')}
+                          aria-expanded={moreOpen}
+                          aria-controls="new-agent-more-panel"
+                          onClick={() => setMoreOpen((v) => !v)}
+                        >
+                          <MoreHorizontal size={15} aria-hidden="true" />
+                          {label.trim() && <span className="new-agent-more-dot" aria-hidden="true" />}
+                        </button>
+                      </div>
+                      <div className="new-agent-draft-actions dialog-actions">
+                        <span className="new-agent-send-hint" aria-hidden="true">
+                          {typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘↵' : 'Ctrl+↵'}
+                        </span>
+                        <button
+                          type="submit"
+                          className="new-agent-launch-circle"
+                          title={
+                            !busy && !waitingPreflight && !terminalPending && !checkingUncertain && !creatingSession
+                              ? t('newAgent.launchWithEnter', { label: draftLaunchLabel })
+                              : draftLaunchLabel
+                          }
+                          aria-label={draftLaunchLabel}
+                          aria-busy={busy || waitingPreflight || undefined}
+                          disabled={submitDisabled || intentLockResend}
+                        >
+                          <svg
+                            width="16"
+                            height="16"
+                            viewBox="0 0 20 20"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2.1"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            aria-hidden="true"
+                          >
+                            <path d="M10 15V5M5.8 9.2L10 5l4.2 4.2" />
+                          </svg>
+                          <span className="sr-only">{draftLaunchLabel}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Zone 3: Borderless Bottom Workspace Context Strip */}
+                {draftBottomStrip}
+
+                {crossHostDirSuggestNode}
+                {preflightDirWarn && (
+                  <p className="err new-agent-field-err" role="status">
+                    {preflightDirWarn}
+                  </p>
+                )}
+                {!noneInstalled && (preflightKindMissing || preflightBlockedKind) && (
+                  <p className="err new-agent-field-err" role="status">
+                    {t('newAgent.kindNotInstalled', { agent: t(`newAgent.kind.${preflightKindMissing ? kind : preflightBlockedKind!}`) })}
+                  </p>
+                )}
+                {agyAcpUnavailableNotice}
+                {launchStageBarNode}
+                {!noneInstalled && agentSupportsStartupModel(kind) && modelRefreshNoticeNode}
+                {isDevinNew && <p className="hint">{t('newAgent.firstHintDevin')}</p>}
+                {permissionResetBanner}
+
+                <div className="new-agent-draft-more-panel" id="new-agent-more-panel" hidden={!moreOpen}>
+                  {labelField}
+                  {kind === 'agy' && (Boolean(parent) || inSession) && (
+                    <label className="check">
+                      <input
+                        type="checkbox"
+                        checked={effectiveAgySandbox}
+                        disabled={busy}
+                        onChange={(e) => {
+                          cancelPendingStart()
+                          if (isAgyAcpLaunch) setAgyAcpSandbox(e.target.checked)
+                          else setAgySandbox(e.target.checked)
+                        }}
+                      />
+                      <span>{t(isAgyAcpLaunch ? 'newAgent.agyAcpSandbox' : 'newAgent.agySandbox')}</span>
+                    </label>
+                  )}
+                  {kind !== 'agy' && cliDraftCaps.permissionModes.length <= 1 && (
+                    <div className="field new-agent-more-perm-note">
+                      <span>{t('newAgent.permissionMode')}</span>
+                      <p className="hint">{t('newAgent.permissionPostLaunch')}</p>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          ) : parent ? (
             <>
               {dirField}
+              {worktreeField(false)}
               {kindField}
               {modelField}
+              {permissionModeField}
               {agyOptionsField}
-              {worktreeField(false)}
+              {permissionResetBanner}
               {labelField}
               {firstField}
             </>
@@ -4700,6 +8015,7 @@ export function NewAgentDialog({
               {kindField}
               {modelField}
               {agyOptionsField}
+              {permissionResetBanner}
               <div className="new-agent-more">
                 <div className="new-agent-more-head">
                   <button type="button" className="new-agent-more-toggle" aria-expanded={moreOpen} aria-controls="new-agent-more-panel" onClick={() => setMoreOpen((v) => !v)}>
@@ -4753,6 +8069,18 @@ export function NewAgentDialog({
                   )}
                 </div>
                 <div className="hist-dds">
+                  {hostScopedExisting.length > 1 && (
+                    <button
+                      type="button"
+                      className={'hist-scope-btn' + (historyHostScope === 'all' ? ' is-on' : '')}
+                      aria-pressed={historyHostScope === 'all'}
+                      onClick={() => setHistoryHostScope((s) => (s === 'all' ? 'current' : 'all'))}
+                    >
+                      <span className="hist-dd-txt">
+                        {t(historyHostScope === 'all' ? 'newAgent.history.allHosts' : 'newAgent.history.currentHost')}
+                      </span>
+                    </button>
+                  )}
                   <Menu
                     label={t('newAgent.kind')}
                     heading={t('newAgent.kind')}
@@ -5083,6 +8411,11 @@ export function NewAgentDialog({
           </div>
         )}
 
+        {intentLockMsg && (
+          <div className="new-agent-uncertain-box" role="status">
+            <p>{intentLockMsg}</p>
+          </div>
+        )}
         {dupConfirmRec && (
           <div className="new-agent-uncertain-box" role="alert">
             <p ref={errRef}>{error || t('newAgent.dupWarn')}</p>
@@ -5126,7 +8459,7 @@ export function NewAgentDialog({
                       type="button"
                       className="btn btn-sm btn-primary"
                       disabled={busy}
-                      onClick={() => void startSession(undefined, { confirmDuplicate: true })}
+                      onClick={() => void startSession(undefined, { retrySameKey: true })}
                     >
                       {t('common.retry')}
                     </button>
@@ -5197,7 +8530,7 @@ export function NewAgentDialog({
                 )}
               </div>
               <div className="hist-foot-acts">
-                {!isPhone && (
+                {!isPhone && mode !== 'tab' && (
                   <button
                     type="button"
                     className="btn"
@@ -5207,6 +8540,11 @@ export function NewAgentDialog({
                     }}
                     disabled={busy}
                   >
+                    {t('common.cancel')}
+                  </button>
+                )}
+                {fork && mode === 'tab' && (
+                  <button type="button" className="btn" disabled={busy} onClick={() => setFork(false)}>
                     {t('common.cancel')}
                   </button>
                 )}
@@ -5251,59 +8589,238 @@ export function NewAgentDialog({
               </div>
             </div>
           )
-        ) : (
-          <div className="dialog-actions">
-            <button type="button" className="btn" onClick={close} disabled={busy}>
-              {t('common.cancel')}
-            </button>
+        ) : mode !== 'tab' || parent ? (
+          <>
+            {launchStageBarNode}
+            <div className="dialog-actions">
+            {mode !== 'tab' && (
+              <button type="button" className="btn" onClick={close} disabled={busy}>
+                {t('common.cancel')}
+              </button>
+            )}
             <button
               type="submit"
               className="btn btn-primary"
               aria-busy={busy || waitingPreflight || undefined}
-              disabled={submitDisabled}
+              disabled={submitDisabled || intentLockResend}
             >
-              {t(
-                checkingUncertain
-                  ? 'newAgent.checking'
-                  : creatingSession
-                    ? 'newAgent.creatingSession'
-                    : busy || waitingPreflight
-                      ? 'newAgent.starting'
-                      : 'newAgent.start',
-              )}
+              {draftLaunchLabel}
               {tab === 'new' && !busy && !waitingPreflight && !terminalPending && !checkingUncertain && !creatingSession && (
                 <kbd className="new-agent-start-kbd" aria-hidden="true">↵</kbd>
               )}
             </button>
           </div>
-        )}
+          </>
+        ) : null}
       </form>
-    </Dialog>
-      {dirPickerOpen && hostHelperSess && (
-        <RemoteDirPickerDialog
-          sessionId={hostHelperSess.id}
-          initialPath={dir}
-          onSelect={(pickedDir) => {
-            pickDir(pickedDir)
-          }}
-          onClose={() => setDirPickerOpen(false)}
-          returnFocus={() => browseDirBtn.current}
-        />
+  )
+
+  return (
+    <>
+      {mode === 'tab' ? (
+        <div className={'new-agent-draft-pane' + (isHistoryTab ? ' is-history' : '')}>
+          {formNode}
+        </div>
+      ) : (
+        <Dialog
+          title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')}
+          onClose={handleDialogDismiss}
+          busy={busy}
+          hideTitle={isHistoryTab}
+          className={'new-agent-dialog' + (isHistoryTab ? ' is-history' : '')}
+          guard={hasUnsavedInput}
+          onGuardedClose={handleDialogDismiss}
+          initialFocus='.new-agent-kinds [role="radio"][aria-checked="true"]'
+          dialogProps={{ 'data-touch-nofocus': '' } as HTMLAttributes<HTMLDivElement>}
+          icon={parent ? <GitFork size={18} /> : tab === 'resume' ? <History size={18} /> : <Bot size={18} />}
+        >
+          {formNode}
+        </Dialog>
       )}
-      {wtPickerOpen && hostHelperSess && (
-        <WorktreePickerDialog
-          sessionId={hostHelperSess.id}
-          hostId={hostHelperSess.host_id}
-          initialDir={dir}
-          runningAgents={hostRunningAgents}
-          onSelect={(pickedDir) => {
-            pickDir(pickedDir)
+      {dirPickerOpen && canBrowseRemote && (
+        <LazyDialogSlot
+          reset={RemoteDirPickerDialog.reset}
+          onError={() => {
+            setDirPickerOpen(false)
+            toast(t('app.partFailed'), true)
           }}
-          onClose={() => setWtPickerOpen(false)}
-          returnFocus={() => wtPickerBtn.current}
-        />
+        >
+          <RemoteDirPickerDialog
+            sessionId={browseSessionId}
+            hostId={browseHostId}
+            preferHostApi={preferHostBrowseApi}
+            initialPath={dir}
+            onSelect={(pickedDir) => {
+              setWtMenuOpen(false)
+              pickDir(pickedDir)
+            }}
+            onClose={() => setDirPickerOpen(false)}
+            returnFocus={() => browseDirBtn.current}
+          />
+        </LazyDialogSlot>
+      )}
+      {wtPickerOpen && canBrowseRemote && (browseHostId ?? 0) > 0 && (
+        <LazyDialogSlot
+          reset={WorktreePickerDialog.reset}
+          onError={() => {
+            setWtPickerOpen(false)
+            toast(t('app.partFailed'), true)
+          }}
+        >
+          <WorktreePickerDialog
+            sessionId={browseSessionId}
+            hostId={browseHostId ?? activeHostId}
+            preferHostApi={preferHostBrowseApi}
+            initialDir={dir}
+            runningAgents={hostRunningAgents}
+            onSelect={(pickedDir) => {
+              setWtMenuOpen(false)
+              setWorktree(false)
+              setWorktreeBranch('')
+              pickDir(pickedDir)
+            }}
+            onClose={() => setWtPickerOpen(false)}
+            returnFocus={() => wtPickerBtn.current ?? wtTriggerRef.current}
+          />
+        </LazyDialogSlot>
       )}
       {discardConfirmNode}
+      {histCtxMenu && tab === 'resume' && (() => {
+        const item = histCtxMenu.item
+        const itemRunning = matchRunningAgentSession(item, running, runningOpenCodeDirs)
+        const itemExactRunning = itemRunning?.match === 'exact'
+        const itemDirMissing = Boolean(
+          preview &&
+            preview.found &&
+            preview.id === item.id &&
+            preview.kind === item.kind &&
+            !preview.dir_exists,
+        )
+        const canResumeItem =
+          !intentLockResend &&
+          !busy &&
+          !waitingPreflight &&
+          !terminalPending &&
+          !terminalHostUnavailable &&
+          hasLaunchTarget &&
+          Boolean(item.dir) &&
+          !(itemDirMissing && !itemExactRunning)
+        const ctxItems: MenuItem[] = [
+          {
+            label: t(itemExactRunning ? 'newAgent.openRunning' : 'newAgent.resume'),
+            icon: <History size={15} />,
+            disabled: !canResumeItem,
+            onSelect: () => {
+              void startSession(item, { forceFork: false })
+            },
+          },
+        ]
+        if (canForkHistoryKind(item.kind) && !itemDirMissing) {
+          ctxItems.push({
+            label: t('newAgent.history.copyResume'),
+            icon: <GitFork size={15} />,
+            disabled: busy,
+            onSelect: () => {
+              selectHistoryItem(item, false)
+              setFork(true)
+              requestAnimationFrame(() => forkMsgRef.current?.focus())
+            },
+          })
+        }
+        ctxItems.push({
+          label: t('convo.copySession'),
+          icon: <Copy size={15} />,
+          separator: true,
+          onSelect: () => {
+            void copyText(item.id).then((ok) => {
+              if (ok) toast(t('common.copied'))
+            })
+          },
+        })
+        if (item.dir) {
+          const itemDir = item.dir
+          ctxItems.push({
+            label: t('convo.path.copy'),
+            icon: <Folder size={15} />,
+            onSelect: () => {
+              void copyText(itemDir).then((ok) => {
+                if (ok) toast(t('convo.copiedPath'))
+              })
+            },
+          })
+        }
+        return (
+          <MenuLayer
+            label={t('common.more')}
+            anchor={histCtxMenu.anchor}
+            at="point"
+            sheet={false}
+            trigger={() => histCtxMenu.el}
+            items={ctxItems}
+            onClose={() => setHistCtxMenu(null)}
+          />
+        )
+      })()}
+      {corraldSetup && (
+        <LazyDialogSlot
+          reset={AgyCorraldSetupDialog.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setCorraldSetup(null)
+          }}
+        >
+          <AgyCorraldSetupDialog
+            request={corraldSetup}
+            onReady={(readyHostId) => void handleCorraldSetupReady(readyHostId)}
+            onClose={() => setCorraldSetup(null)}
+          />
+        </LazyDialogSlot>
+      )}
+      {agyRunModePopOpen &&
+        agyRunModePopPos &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={agyRunModePopRef}
+            className={'new-agent-acp-pop term-vars ' + (isDark() ? 'dark' : 'light')}
+            role="dialog"
+            aria-label={t('newAgent.agyRunModeHeading')}
+            style={{
+              left: agyRunModePopPos.left,
+              width: agyRunModePopPos.width,
+              ...(agyRunModePopPos.top !== undefined ? { top: agyRunModePopPos.top } : {}),
+              ...(agyRunModePopPos.bottom !== undefined ? { bottom: agyRunModePopPos.bottom } : {}),
+            }}
+          >
+            <div className="new-agent-acp-pop-head">{t('newAgent.agyRunModeHeading')}</div>
+            <div className="new-agent-acp-pop-sec">{agyRunModeRadios(true)}</div>
+            <div className="new-agent-acp-pop-sep" />
+            <div className="new-agent-acp-pop-sec">
+              <label className="check new-agent-acp-sb-row">
+                <input
+                  type="checkbox"
+                  checked={effectiveAgySandbox}
+                  disabled={busy}
+                  onChange={(e) => {
+                    cancelPendingStart()
+                    if (isAgyAcpLaunch) setAgyAcpSandbox(e.target.checked)
+                    else setAgySandbox(e.target.checked)
+                  }}
+                />
+                <span className="new-agent-acp-sb-text">
+                  <span className="new-agent-acp-sb-title">{t('newAgent.agyAcpSandbox')}</span>
+                  <span className="new-agent-acp-sb-sub">{t('newAgent.agySandboxSub')}</span>
+                </span>
+              </label>
+            </div>
+            <div className="new-agent-acp-pop-foot">{t('newAgent.agyRunModeFoot')}</div>
+          </div>,
+          document.body,
+        )}
     </>
   )
+}
+
+export function NewAgentDraftPane(props: Omit<Parameters<typeof NewAgentDialog>[0], 'mode'>) {
+  return <NewAgentDialog {...props} mode="tab" />
 }

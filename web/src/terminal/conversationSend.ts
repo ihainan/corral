@@ -22,7 +22,7 @@ export type PreparedSendText =
 
 export type ConversationSendOutcome =
   | { ok: true; status: 'sent' | 'queued'; inBox?: boolean }
-  | { ok: false; status: 'rejected' | 'skipped'; error: string; uncertain?: boolean }
+  | { ok: false; status: 'rejected' | 'skipped'; error: string; errorCode?: string; uncertain?: boolean; initialRebound?: boolean; reboundSession?: string }
 
 export function prepareConversationSendText(opts: {
   rawText: string
@@ -103,8 +103,19 @@ export function describeConversationRefusal(
   if (e.code === 'agent_waiting' && opts?.hasDialog) return t('agents.dialogOpen')
   if (e.code === 'refused') return t('convo.err.refused')
   if (e.code === 'picker') {
+    if (!opts?.forModel) return t('convo.err.pickerOpenSend')
     const a = opts?.agent
-    return t(a === 'codex' ? 'convo.err.codexPicker' : a === 'opencode' ? 'convo.err.opencodePicker' : a === 'devin' ? 'convo.err.devinPicker' : 'convo.err.picker')
+    return t(
+      a === 'codex'
+        ? 'convo.err.codexPicker'
+        : a === 'opencode'
+          ? 'convo.err.opencodePicker'
+          : a === 'devin'
+            ? 'convo.err.devinPicker'
+            : a === 'agy'
+              ? 'convo.err.agyPicker'
+              : 'convo.err.picker',
+    )
   }
   if (e.code === 'opencode_picker_open') return t('convo.err.opencodePickerOpen')
   if (e.code === 'dialog_open') return t('convo.err.dialogOpen')
@@ -119,7 +130,23 @@ export function describeConversationRefusal(
   if (e.code === 'default_changed') return t('convo.err.defaultChanged')
   if (e.code === 'default_settling') return t('convo.err.defaultSettling')
   if (e.code === 'default_pending') return t('convo.err.defaultPending')
-  if (e.code === 'model_elsewhere') return t('convo.err.modelElsewhere')
+  if (e.code === 'model_elsewhere') {
+    const a = opts?.agent
+    if (a && a !== 'claude') {
+      const label =
+        a === 'agy'
+          ? 'Antigravity'
+          : a === 'codex'
+            ? 'Codex'
+            : a === 'opencode'
+              ? 'OpenCode'
+              : a === 'devin'
+                ? 'Devin'
+                : a
+      return t('convo.err.modelElsewhereAgent', { agent: label })
+    }
+    return t('convo.err.modelElsewhere')
+  }
   if (e.code === 'draft') return t('convo.err.draft')
   if (e.code === 'box_draft') return t('convo.err.boxDraft', { draft: String(e.extra.draft ?? '') })
   if (e.code === 'screen_changed') return t('convo.err.screenChanged')

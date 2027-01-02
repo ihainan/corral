@@ -43,7 +43,7 @@ func TestRound6_N1_SummaryIncludesTerminalIDAndBlocksStaleLineage(t *testing.T) 
 	if err != nil {
 		t.Fatalf("terms.Get tmux: %v", err)
 	}
-	tmuxSess.Persistence = store.PersistTmux
+	tmuxSess.SetPersistence(store.PersistTmux)
 	tmuxSess.TmuxSession = "dev"
 	tmuxSess.HostConfig = "cfg-n1"
 	tmuxSess.SetTmuxIdentity("$0", "555", "/tmp/tmux-n1.sock")
@@ -87,7 +87,7 @@ func TestRound6_N1_SummaryIncludesTerminalIDAndBlocksStaleLineage(t *testing.T) 
 	if err != nil {
 		t.Fatalf("terms.Get herdr: %v", err)
 	}
-	herdrSess.Persistence = store.PersistHerdr
+	herdrSess.SetPersistence(store.PersistHerdr)
 
 	srvKey := "host-n1|/tmp/herdr.sock"
 	lt := h.srv.newLineageTracker(herdrSess, srvKey, "/tmp/herdr.sock", "default")
@@ -193,7 +193,7 @@ func TestRound6_N3_SeenAndUnreadRejectUnknownFieldsWhenOff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("terms.Get: %v", err)
 	}
-	sess.Persistence = store.PersistTmux
+	sess.SetPersistence(store.PersistTmux)
 	sess.TmuxSession = "dev"
 	sess.HostConfig = "cfg-n3"
 	sess.SetTmuxIdentity("$0", "556", "/tmp/tmux-n3.sock")
@@ -312,7 +312,7 @@ func TestRound6_N4_TmuxMarkUnreadDuringProcessSwapMatchesBaselineWhenOff(t *test
 			if err != nil {
 				t.Fatalf("terms.Get: %v", err)
 			}
-			sess.Persistence = store.PersistTmux
+			sess.SetPersistence(store.PersistTmux)
 			sess.TmuxSession = "dev"
 			sess.HostConfig = "cfg-n4"
 			sess.SetTmuxIdentity("$0", "557", "/tmp/tmux-n4.sock")

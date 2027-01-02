@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
-import { Download, Eye, FileCode2, BookOpen, RotateCw, WrapText } from 'lucide-react'
+import { Download, Eye, FileCode2, BookOpen, Quote, RotateCw, WrapText } from 'lucide-react'
 import { api, ApiError, errorText } from '../api'
 import { t } from '../i18n'
 import { Dialog, DialogHead, HeadTool } from '../components/ui'
@@ -10,8 +10,10 @@ import { Markdown, type PreviewImgProps } from './markdown'
 import { resolvePreviewImageApiUrl } from './htmlSanitize'
 import { createPreviewImageToken, FileTools, fileWhere, QueuedPreviewImg, useDownload } from './picture'
 import { FileTypeIcon } from './fileIcons'
-import { formatSize } from './FilesDialog'
+import { formatSize } from './fileSize'
+import { formatCodeSelectionQuote, resolvePreviewSelectionQuote, type PreviewSelectionQuote } from './textQuote'
 import type { LineSpan } from './paths'
+export { isDockImagePath, isHtmlPath, isRasterImagePath, isSvgPath } from './filePreviewMeta'
 
 // A text file of the host looked at in the page (GET …/files/text: its
 // words as JSON, up to a megabyte — a longer one's beginning, said so, with
@@ -135,7 +137,7 @@ function countLines(text: string): number {
 // as its source, where its lines are (not with tail: its lines are not counted).
 // docked: in the dock's Files tab, its frame the tab's (its close: back to the folder).
 // (asked: each ask of it, counted — the same lines asked again are scrolled to again.)
-export function TextPreview({ sid, path, size, tail = false, lines: at0, onClose, onReveal, docked = false, asked = 0 }: { sid: string; path: string; size?: number; tail?: boolean; lines?: LineSpan; onClose: () => void; onReveal?: () => void; docked?: boolean; asked?: number }) {
+export function TextPreview({ sid, path, size, tail = false, lines: at0, onClose, onReveal, onQuoteSelection, docked = false, asked = 0, initialRaw = false }: { sid: string; path: string; size?: number; tail?: boolean; lines?: LineSpan; onClose: () => void; onReveal?: () => void; onQuoteSelection?: (formattedQuote: string) => void; docked?: boolean; asked?: number; initialRaw?: boolean }) {
   usePrefs() // (its colours follow the theme)
   const download = useDownload()
   const [read, setRead] = useState<Read | null>(null)
@@ -169,8 +171,8 @@ export function TextPreview({ sid, path, size, tail = false, lines: at0, onClose
   // (Another file, refresh, or lines asked for in the same view: reset immediately on
   // render so an HTML preview iframe never flashes for the new path; returning from a
   // background tab keeps the same key and preserves the user's mode — review 6.)
-  const modeKey = [sid, path, atFrom ?? '', atTo ?? '', asked, again].join('\0')
-  const defaultSource = at !== undefined || isHtml
+  const modeKey = [sid, path, atFrom ?? '', atTo ?? '', asked, again, initialRaw ? '1' : '0'].join('\0')
+  const defaultSource = Boolean(initialRaw) || at !== undefined || isHtml
   const [mode, setMode] = useState<{ key: string; source: boolean }>(() => ({ key: modeKey, source: defaultSource }))
   const source = mode.key === modeKey ? mode.source : defaultSource
   const [htmlTry, setHtmlTry] = useState(0)
@@ -252,6 +254,41 @@ export function TextPreview({ sid, path, size, tail = false, lines: at0, onClose
   const marked = at && at.from <= lines ? { from: at.from, to: Math.min(at.to, lines) } : null
   const previewing = (md && !source) || htmlPreview || htmlTooLarge || svgPreview || svgTooLarge
   const asSource = !!read && read.text !== '' && !previewing
+  const codeRef = useRef<HTMLDivElement>(null)
+  const [selQuote, setSelQuote] = useState<PreviewSelectionQuote | null>(null)
+  useEffect(() => {
+    setSelQuote(null)
+  }, [sid, path, asSource, read])
+  useEffect(() => {
+    if (!onQuoteSelection || !asSource || !read || typeof document === 'undefined') return
+    const syncSel = () => {
+      const next = resolvePreviewSelectionQuote(codeRef.current, read.text)
+      setSelQuote((prev) =>
+        prev?.fromLine === next?.fromLine && prev?.toLine === next?.toLine && prev?.text === next?.text ? prev : next,
+      )
+    }
+    document.addEventListener('selectionchange', syncSel)
+    return () => document.removeEventListener('selectionchange', syncSel)
+  }, [onQuoteSelection, asSource, read])
+  const handleQuoteSelection = () => {
+    if (!onQuoteSelection || !selQuote) return
+    const formatted = formatCodeSelectionQuote({
+      path,
+      fromLine: selQuote.fromLine,
+      toLine: selQuote.toLine,
+      text: selQuote.text,
+      lang,
+    })
+    onQuoteSelection(formatted)
+    setSelQuote(null)
+    if (typeof window !== 'undefined' && typeof window.getSelection === 'function') {
+      try {
+        window.getSelection()?.removeAllRanges()
+      } catch {
+        /* ignore selection clear error */
+      }
+    }
+  }
   const knownSize = read?.size ?? errorSize ?? size
   const bodyDark = docked ? isDark() : isDark() || (typeof document !== 'undefined' && document.documentElement.classList.contains('term-dark'))
   const resolvePreviewImage = useCallback((rel: string) => resolvePreviewImageApiUrl(sid, path, rel), [sid, path])
@@ -302,6 +339,17 @@ export function TextPreview({ sid, path, size, tail = false, lines: at0, onClose
             onReveal={onReveal}
             extra={
               <>
+                {onQuoteSelection && asSource && selQuote && (
+                  <button
+                    type="button"
+                    className="btn btn-primary text-preview-quote-btn"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={handleQuoteSelection}
+                  >
+                    <Quote size={13} aria-hidden="true" />
+                    <span>{t('preview.quoteSelection', { range: selQuote.rangeLabel })}</span>
+                  </button>
+                )}
                 {shownTail && (
                   <HeadTool label={t('preview.reload')} onClick={() => setAgain((n) => n + 1)}>
                     <RotateCw size={16} />
@@ -428,6 +476,7 @@ export function TextPreview({ sid, path, size, tail = false, lines: at0, onClose
           )
         ) : (
           <div
+            ref={codeRef}
             className={'text-preview-code' + (wrap ? ' is-wrap' : '')}
             style={{ '--num-ch': String(Math.max(1, lines)).length } as CSSProperties}
           >

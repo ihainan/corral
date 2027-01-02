@@ -423,10 +423,12 @@ func TestCorraldSemanticGateCapabilityNegotiation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sess.Persistence = store.PersistTmux
+		sess.SetPersistence(store.PersistTmux)
 		sess.TmuxSession = "work"
 		sess.SetTmuxIdentity("$0", "504", "/tmp/tmux-1000/default")
-		return &Server{store: st, corrald: mgr}, sess, &sshCount
+		srv := &Server{store: st}
+		srv.setCorraldManager(mgr)
+		return srv, sess, &sshCount
 	}
 
 	t.Run("old_corrald_without_semantic_feature_disables_sem_gate", func(t *testing.T) {

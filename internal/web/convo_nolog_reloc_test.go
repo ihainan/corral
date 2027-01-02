@@ -33,7 +33,7 @@ func TestClaudeNoLogSkipsLocateTTLAndRelocatesOnSend(t *testing.T) {
 		if err != nil {
 			t.Fatalf("session not found: %v", err)
 		}
-		sess.Persistence = store.PersistHerdr
+		sess.SetPersistence(store.PersistHerdr)
 		h.srv.herdrSocks.set(sessID, agents.herdrSock)
 
 		var clockMu sync.Mutex
@@ -108,7 +108,7 @@ func TestClaudeNoLogSkipsLocateTTLAndRelocatesOnSend(t *testing.T) {
 		if err != nil {
 			t.Fatalf("session not found: %v", err)
 		}
-		sess.Persistence = store.PersistHerdr
+		sess.SetPersistence(store.PersistHerdr)
 		h.srv.herdrSocks.set(sessID, agents.herdrSock)
 
 		var clockMu sync.Mutex
@@ -175,7 +175,7 @@ func TestHerdrClosePaneAndSeenPushAgentsHint(t *testing.T) {
 	}
 
 	hd := newFakeHerdr(t)
-	sess.Persistence = store.PersistHerdr
+	sess.SetPersistence(store.PersistHerdr)
 	h.srv.herdrSocks.set(sessID, hd.path)
 
 	var poked atomic.Bool

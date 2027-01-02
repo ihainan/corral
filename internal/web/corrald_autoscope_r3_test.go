@@ -69,13 +69,13 @@ func TestCorraldAutoScopeRound3_HTTPBaseHashAndOpInProgress(t *testing.T) {
 		BoundGateway: "gw-r3.local", ManifestJSON: string(baseJSON), Version: "0.3.1", Release: 1000,
 	})
 
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      &gw.Dist{Version: "0.3.2", Release: 2000, Manifest: targetM, ManifestHash: targetHash},
 		GatewayID: "gw-r3.local",
 		SSH:       &stubWebSSH{bindings: map[int64][2]string{hostRec.ID: {"alice", "fp-r3"}}},
-	})
-	t.Cleanup(func() { h.srv.corrald.Close() })
+	}))
+	t.Cleanup(func() { h.srv.CorraldManager().Close() })
 
 	// 1. Both GET /api/hosts/{id}/corrald and GET /api/corrald/notices expose base_manifest_hash.
 	stRes := admin.do("GET", fmt.Sprintf("/api/hosts/%d/corrald", hostRec.ID), nil)
@@ -162,5 +162,5 @@ func TestCorraldAutoScopeRound3_HTTPBaseHashAndOpInProgress(t *testing.T) {
 		"base_manifest_hash": narrowerHash,
 	})
 	mustStatus(t, okRes, http.StatusAccepted, "retry consent after op finishes")
-	_ = h.srv.corrald.WaitOpsIdle(ctx)
+	_ = h.srv.CorraldManager().WaitOpsIdle(ctx)
 }

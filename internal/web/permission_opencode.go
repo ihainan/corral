@@ -194,8 +194,8 @@ func (s *Server) openCodePermissionAllowed(ownerID, hostID int64) bool {
 	if s == nil || ownerID <= 0 || hostID <= 0 {
 		return false
 	}
-	if s.corrald != nil && (s.corrald.Available() || s.corrald.AdminDisabled()) {
-		return s.corrald.SupportsOpenCodePermission(ownerID, hostID)
+	if mgr := s.CorraldManager(); mgr != nil && (mgr.Available() || mgr.AdminDisabled()) {
+		return mgr.SupportsOpenCodePermission(ownerID, hostID)
 	}
 	return true
 }
@@ -434,10 +434,11 @@ func (n *openCodeBridgeNudger) forgetUser(ownerID int64) {
 }
 
 func (s *Server) nudgeOpenCodeBridge(ownerID, hostID int64) {
-	if s == nil || s.closed.Load() || s.corrald == nil || ownerID <= 0 || hostID <= 0 {
+	mgr := s.CorraldManager()
+	if s == nil || s.closed.Load() || mgr == nil || ownerID <= 0 || hostID <= 0 {
 		return
 	}
-	if !s.corrald.SupportsOpenCodePermission(ownerID, hostID) {
+	if !mgr.SupportsOpenCodePermission(ownerID, hostID) {
 		return
 	}
 	cl, ok := s.CorraldClient(ownerID, hostID, "locate")

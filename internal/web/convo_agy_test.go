@@ -896,6 +896,76 @@ func TestAgyNonInterShellHelper(t *testing.T) {
 	}
 }
 
+func TestAgyFdsNumericOrderTargetAndCmdlineHint(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh")
+	}
+	root := t.TempDir()
+	rootSID := "513a6dde-6e11-4a02-bcd9-aec56443fd09"
+	subSID := "37b2eeaa-1111-4222-8333-444444444444"
+	otherSID := "99999999-1111-4222-8333-444444444444"
+
+	presDir := filepath.Join(root, ".gemini", "antigravity-cli", "presence")
+	if err := os.MkdirAll(presDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rootLock := filepath.Join(presDir, rootSID+".lock")
+	subLock := filepath.Join(presDir, subSID+".lock")
+	_ = os.WriteFile(rootLock, nil, 0o600)
+	_ = os.WriteFile(subLock, nil, 0o600)
+	rootLogDir := filepath.Join(root, ".gemini", "antigravity-cli", "brain", rootSID, ".system_generated", "logs")
+	_ = os.MkdirAll(rootLogDir, 0o700)
+	rootLog := filepath.Join(rootLogDir, "transcript_full.jsonl")
+	_ = os.WriteFile(rootLog, []byte("{}\n"), 0o600)
+
+	runAgyFds := func(pidDir, wantSID string) (string, string) {
+		t.Helper()
+		script := agyFdsSh + "\nagy_fds \"$1\" \"$2\"\nprintf '%s\\t%s\\n' \"$agysid\" \"$agylog\"\n"
+		out, err := exec.Command(sh, "-c", script, "test", pidDir, wantSID).CombinedOutput()
+		if err != nil {
+			t.Fatalf("agy_fds(%s, %s) failed: %v\nout=%s", pidDir, wantSID, err, out)
+		}
+		parts := strings.SplitN(strings.TrimRight(string(out), "\n"), "\t", 2)
+		if len(parts) != 2 {
+			t.Fatalf("unexpected output: %q", out)
+		}
+		return parts[0], parts[1]
+	}
+
+	// 1. fd/64 -> rootLock and fd/102 -> subLock ("102" < "64" in ASCII glob order!):
+	//    agy_fds without hint MUST pick numeric lowest FD (64 -> rootSID).
+	p1 := filepath.Join(root, "proc1")
+	_ = os.MkdirAll(filepath.Join(p1, "fd"), 0o700)
+	_ = os.WriteFile(filepath.Join(p1, "cmdline"), []byte("agy\x00"), 0o600)
+	_ = os.Symlink(rootLock, filepath.Join(p1, "fd", "64"))
+	_ = os.Symlink(subLock, filepath.Join(p1, "fd", "102"))
+	if sid, lg := runAgyFds(p1, ""); sid != rootSID || lg != rootLog {
+		t.Fatalf("agy_fds(fd/64 vs fd/102) = (%q, %q), want (%q, %q)", sid, lg, rootSID, rootLog)
+	}
+
+	// 2. Recycled lower fd/12 -> subLock and fd/64 -> rootLock WITH --conversation hint in cmdline:
+	//    agy_fds without $2 MUST pick rootSID via cmdline hint.
+	p2 := filepath.Join(root, "proc2")
+	_ = os.MkdirAll(filepath.Join(p2, "fd"), 0o700)
+	_ = os.WriteFile(filepath.Join(p2, "cmdline"), []byte("agy\x00--conversation="+strings.ToUpper(rootSID)+"\x00"), 0o600)
+	_ = os.Symlink(subLock, filepath.Join(p2, "fd", "12"))
+	_ = os.Symlink(rootLock, filepath.Join(p2, "fd", "64"))
+	if sid, lg := runAgyFds(p2, ""); sid != rootSID || lg != rootLog {
+		t.Fatalf("agy_fds(cmdline --conversation= hint) = (%q, %q), want (%q, %q)", sid, lg, rootSID, rootLog)
+	}
+
+	// 3. Target SID verification (as called by front()): bare cmdline with fd/12 subagent
+	//    and fd/64 root MUST match rootSID when passed as $2, and MUST NOT match otherSID.
+	_ = os.WriteFile(filepath.Join(p2, "cmdline"), []byte("agy\x00"), 0o600)
+	if sid, _ := runAgyFds(p2, rootSID); sid != rootSID {
+		t.Fatalf("agy_fds(target rootSID) = %q, want %q", sid, rootSID)
+	}
+	if sid, _ := runAgyFds(p2, otherSID); sid == otherSID {
+		t.Fatalf("agy_fds(target otherSID) unexpectedly matched %q", sid)
+	}
+}
+
 func TestAgySFTP64ByteRewriteAnchor(t *testing.T) {
 	h := newHarness(t)
 	adm := h.admin()
@@ -4277,4 +4347,75 @@ exit 0
 			t.Fatalf("SSH persistent blank frame = (exit=%d, keys=%q), want exit 5 + empty keys", code, keys)
 		}
 	})
+}
+
+func TestAgyNarrowTruncatedActiveAgentFooterNoFalseNoInput(t *testing.T) {
+	rule := strings.Repeat("─", 56)
+	baseLines := func(agentRow string) string {
+		return strings.Join([]string{
+			"● Ran (git -C /home/dev/projects/app/...)",
+			"● Spawned 1 subagent",
+			"○ Scheduling 1 timer (ctrl+o to expand)",
+			"",
+			"  正在等待子智能体完成 corpId: null",
+			"  归一化修复与回归单测。",
+			"",
+			rule,
+			"> ",
+			rule,
+			"  ● [20:38:04] 4m timer running",
+			agentRow,
+			"",
+			"? for shortcuts          auto · Gemini Carbon · high",
+		}, "\n") + "\n"
+	}
+
+	cases := []struct {
+		name string
+		row  string
+	}{
+		{"ascii_ellipsis_after_paren", "  ● Agent(self: DingTalk Null CorpId Normalizer) ..."},
+		{"unicode_ellipsis_after_paren", "  ● Agent(self: DingTalk Null CorpId Normalizer) …"},
+		{"ascii_ellipsis_mid_paren", "  ● Agent(self: DingTalk Null ..."},
+		{"unicode_ellipsis_mid_paren", "  ● Agent(self: DingTalk Null …"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scr := baseLines(tc.row)
+			if !agyActiveItemRowRe.MatchString(tc.row) {
+				t.Fatalf("agyActiveItemRowRe failed to match %q", tc.row)
+			}
+			if _, ok := agyBoxDigestWithCols([]byte(scr), 56); !ok {
+				t.Fatalf("agyBoxDigestWithCols returned ok=false for %s", tc.name)
+			}
+			if b := inspectScreenBlocker("agy", scr, false); b.Code != "" {
+				t.Fatalf("inspectScreenBlocker returned %+v, want empty blocker", b)
+			}
+			idle, intr := agyScreenIdleBoxState(scr, 56)
+			if !idle || intr {
+				t.Fatalf("agyScreenIdleBoxState = (%v, %v), want (true, false)", idle, intr)
+			}
+		})
+	}
+
+	// Negative guard: col-0 assistant markdown starting with "● Agent(foo) ..."
+	// MUST NOT match agyActiveItemRowRe and MUST NOT be accepted as an active footer.
+	col0Line := "● Agent(foo) explained below"
+	if agyActiveItemRowRe.MatchString(col0Line) {
+		t.Fatalf("col-0 assistant line %q must NOT match agyActiveItemRowRe", col0Line)
+	}
+	nonBoxed := strings.Join([]string{
+		rule,
+		"> ",
+		rule,
+		col0Line,
+		"? for shortcuts          auto · Gemini Carbon · high",
+	}, "\n") + "\n"
+	if _, ok := agyBoxDigestWithCols([]byte(nonBoxed), 56); ok {
+		t.Fatalf("col-0 assistant output below divider must NOT be accepted as an active box footer")
+	}
+	if b := inspectScreenBlocker("agy", nonBoxed, false); b.Code != "no_input" {
+		t.Fatalf("expected no_input when col-0 assistant output sits below box divider, got %+v", b)
+	}
 }

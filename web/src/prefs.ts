@@ -33,6 +33,8 @@ export interface Prefs {
   pinnedAgents: string[] // agents pinned at the top of the agents page, by their keys (terminal/sessionName.ts agentKey), in the order pinned
   sidebarGroup: 'status' | 'project' | 'session' // how the agents list groups rows
   sidebarSort: 'recent' | 'smart' | 'name' // how rows and dynamic groups are sorted
+  sidebarView: 'inbox' | 'tree' // workbench sidebar presentation mode
+  defaultHome: 'agents' | 'hosts' // default landing page on /
   pinFixedOrder: boolean // keep pinned rows in manual order instead of re-sorting them by activity
   sidebarNestChildren: boolean // nest herdr child agents under their parent row
   // A sound on this device when an agent finishes ("done"), or also when it comes to need the person ("all"); its tone;
@@ -90,7 +92,7 @@ function serializeForStorage(s: Prefs): Record<string, unknown> {
   return out
 }
 
-const defaults: Prefs = { theme: 'system', termTheme: 'corral-dark', termThemeDark: 'corral-dark', termThemeLight: 'corral-light', fontSize: phone ? 13 : 14, keybar: true, optionIsMeta: true, webgl: false, remoteClipboard: 'ask', tapKeyboard: false, composerEnter: 'send', subagentPermHold: 30, customKeys: [], keyLayout: null, pinnedAgents: [], sidebarGroup: 'status', sidebarSort: 'recent', pinFixedOrder: false, sidebarNestChildren: true, chime: 'all', chimeTone: 'bell', chimeBells: true, notifyNeeds: true, notifyFailed: true, notifyDone: true, notifyDoneSound: false, notifySubagents: 'needs', notifySubagentDelay: 30, notifyBells: true, notifyTitleOnly: false, keysFirst: 'terminal', confirmLeave: true, corraldHints: true, installHints: 'ask', onboardingDismissed: false }
+const defaults: Prefs = { theme: 'system', termTheme: 'corral-dark', termThemeDark: 'corral-dark', termThemeLight: 'corral-light', fontSize: phone ? 13 : 14, keybar: true, optionIsMeta: true, webgl: false, remoteClipboard: 'ask', tapKeyboard: false, composerEnter: 'send', subagentPermHold: 30, customKeys: [], keyLayout: null, pinnedAgents: [], sidebarGroup: 'status', sidebarSort: 'recent', sidebarView: 'tree', defaultHome: 'agents', pinFixedOrder: false, sidebarNestChildren: true, chime: 'all', chimeTone: 'bell', chimeBells: true, notifyNeeds: true, notifyFailed: true, notifyDone: true, notifyDoneSound: false, notifySubagents: 'needs', notifySubagentDelay: 30, notifyBells: true, notifyTitleOnly: false, keysFirst: 'terminal', confirmLeave: true, corraldHints: true, installHints: 'ask', onboardingDismissed: false }
 
 // The local copy is kept per account (several people may share a device);
 // until the account is known the last one used here paints the first frame.
@@ -292,7 +294,7 @@ function save() {
   const gen = generation
   queue = queue.then(async () => {
     if (gen !== generation || pending.size === 0 || owner === null) return
-    const sentAt = authGen()
+    const sentAt = (authGen.req ?? authGen)()
     const sent = new Map(pending)
     const ctl = new AbortController()
     const timer = window.setTimeout(() => ctl.abort(), 10000)
@@ -469,6 +471,8 @@ function sanitize(raw: unknown, opts?: { fromServer?: boolean }): Partial<Prefs>
   if (o.notifySubagentDelay === 0 || o.notifySubagentDelay === 30 || o.notifySubagentDelay === 60 || o.notifySubagentDelay === 120) out.notifySubagentDelay = o.notifySubagentDelay
   if (o.sidebarGroup === 'status' || o.sidebarGroup === 'project' || o.sidebarGroup === 'session') out.sidebarGroup = o.sidebarGroup
   if (o.sidebarSort === 'recent' || o.sidebarSort === 'smart' || o.sidebarSort === 'name') out.sidebarSort = o.sidebarSort
+  if (o.sidebarView === 'inbox' || o.sidebarView === 'tree') out.sidebarView = o.sidebarView
+  if (o.defaultHome === 'agents' || o.defaultHome === 'hosts') out.defaultHome = o.defaultHome
   for (const k of ['optionIsMeta', 'webgl', 'tapKeyboard', 'chimeBells', 'notifyNeeds', 'notifyFailed', 'notifyDone', 'notifyDoneSound', 'notifyBells', 'notifyTitleOnly', 'pinFixedOrder', 'sidebarNestChildren', 'confirmLeave', 'corraldHints', 'onboardingDismissed'] as const) if (typeof o[k] === 'boolean') out[k] = o[k] as boolean
   if (Array.isArray(o.customKeys) && o.customKeys.length <= maxCustomKeys) {
     const text = (v: unknown, max: number) => typeof v === 'string' && v.trim() !== '' && [...v].length <= max && !controlChars.test(v)

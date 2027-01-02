@@ -17,6 +17,7 @@ interface Drag {
 
 export interface TabDragExtOpts {
   allowSingle?: boolean
+  clampRange?: (fromIndex: number, count: number) => [minIndex: number, maxIndex: number]
   onExternalMove?: (info: { id: string; clientX: number; clientY: number; outsideBar: boolean }) => boolean
   onExternalEnd?: (info: { id: string; commit: boolean }) => boolean
 }
@@ -67,15 +68,20 @@ export function useTabSlide(nav: React.RefObject<HTMLElement | null>, order: str
 // which scrollIntoView would go by.
 export function showFront(nav: HTMLElement | null) {
   const x = nav?.querySelector<HTMLElement>('[aria-current="page"]')?.closest<HTMLElement>('.term-tab')
-  if (!nav || !x) return
+  if (!nav || !x || x.classList.contains('is-sticky-pinned')) return
   const r = x.getBoundingClientRect()
   const box = nav.getBoundingClientRect()
   const t = getComputedStyle(x).transform
   const left = r.left - (t && t !== 'none' ? new DOMMatrixReadOnly(t).m41 : 0) - box.left + nav.scrollLeft
+  const stickyEls = nav.querySelectorAll<HTMLElement>('.term-tab.is-sticky-pinned')
+  const stickyRight =
+    stickyEls.length > 0 ? Math.max(0, stickyEls[stickyEls.length - 1].getBoundingClientRect().right - box.left) : 0
   // Keep room for the active tab's outward bottom fillets (and the 28px edge fade when overflowing).
   const overflowing = nav.scrollWidth > nav.clientWidth + 1
-  const pad = overflowing ? Math.min(28, Math.max(10, Math.floor((nav.clientWidth - r.width) / 2))) : 10
-  if (left - pad < nav.scrollLeft) nav.scrollLeft = Math.max(0, left - pad)
+  const availW = Math.max(0, nav.clientWidth - stickyRight)
+  const pad = overflowing ? Math.min(28, Math.max(10, Math.floor((availW - r.width) / 2))) : 10
+  const leftPad = stickyRight > 0 ? 4 : pad
+  if (left - leftPad < nav.scrollLeft + stickyRight) nav.scrollLeft = Math.max(0, left - stickyRight - leftPad)
   else if (left + r.width + pad > nav.scrollLeft + nav.clientWidth) nav.scrollLeft = left + r.width + pad - nav.clientWidth
 }
 
@@ -142,16 +148,21 @@ export function useTabDrag(
       return
     }
     const me = d.tabs[d.from]
-    const first = d.tabs[0]
-    const last = d.tabs[d.tabs.length - 1]
+    const rawRange = optsRef.current?.clampRange ? optsRef.current.clampRange(d.from, d.tabs.length) : [0, d.tabs.length - 1]
+    const minIdx = Math.max(0, Math.min(d.from, rawRange[0]))
+    const maxIdx = Math.min(d.tabs.length - 1, Math.max(d.from, rawRange[1]))
+    const first = d.tabs[minIdx]
+    const last = d.tabs[maxIdx]
     // Drawn within the row; placed by where the pointer is: past another
     // tab's middle, it goes beyond that one (whatever the widths: a wide tab
     // held at the start goes before a narrow first one). Within its own place
     // it is past none it was not past before.
     const px = d.x - box.left + el.scrollLeft
     const dx = Math.min(Math.max(px - d.at, first.left - me.left), last.left + last.width - me.left - me.width)
-    let to = 0
-    d.tabs.forEach((r, j) => j !== d.from && r.left + r.width / 2 < px && to++)
+    let to = minIdx
+    for (let j = minIdx; j <= maxIdx; j++) {
+      if (j !== d.from && d.tabs[j].left + d.tabs[j].width / 2 < px) to++
+    }
     d.to = to
     setDrag({ id: d.id, from: d.from, to, dx, w: me.width + (d.gap ?? 0), outside: false })
   }

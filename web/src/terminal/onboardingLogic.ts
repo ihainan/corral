@@ -489,3 +489,83 @@ export function resolveAgentsEmptyPlan(opts: {
   }
   return { step: 'to_hosts', messageKey: 'agents.chatNone' }
 }
+
+export type ColdStartHostLike = OnboardingHostLike & {
+  access_state?: Host['access_state']
+  credential_id?: Host['credential_id']
+  credential_unreadable?: Host['credential_unreadable']
+  host_key_trusted?: Host['host_key_trusted']
+}
+
+export type WorkbenchColdStartState =
+  | { kind: 'loading' }
+  | { kind: 'no_hosts' }
+  | { kind: 'needs_host_repair'; hosts: ColdStartHostLike[] }
+  | { kind: 'ready_for_draft'; hostId: number; hostName: string; mux: 'herdr' | 'tmux' }
+  | { kind: 'needs_mux_install'; hostId: number; hostName: string; canInstallHerdr: boolean }
+  | { kind: 'ready_other' }
+
+function isHostCredentialReady(h: ColdStartHostLike): boolean {
+  if (h.access_state) return h.access_state === 'ready'
+  if (h.auth === 'ask') return false
+  if (h.credential_unreadable) return false
+  if (h.host_key_trusted === false) return false
+  return true
+}
+
+// Classifies the Agents Workbench empty state for seamless zero-hook cold start:
+// - 0 hosts -> inline SSH connection card ('no_hosts')
+// - hosts exist, none ready -> inline repair card ('needs_host_repair')
+// - ready host with herdr OR usable tmux (>= 3.0) -> 'ready_for_draft' (NEVER nags herdr install!)
+// - ready host with neither herdr nor usable tmux (and agent CLI installed) -> 'needs_mux_install'
+export function classifyWorkbenchColdStart(opts: {
+  hosts: readonly ColdStartHostLike[] | null
+  gatewayHerdrAvailable?: boolean
+}): WorkbenchColdStartState {
+  const { hosts, gatewayHerdrAvailable = true } = opts
+  if (hosts === null) return { kind: 'loading' }
+  if (hosts.length === 0) return { kind: 'no_hosts' }
+  const readyHosts = hosts.filter(isHostCredentialReady)
+  if (readyHosts.length === 0) {
+    return { kind: 'needs_host_repair', hosts: [...hosts] }
+  }
+  const herdrHost = readyHosts.find((h) => isHostHerdrUsable(h))
+  if (herdrHost) {
+    return { kind: 'ready_for_draft', hostId: herdrHost.id, hostName: herdrHost.name, mux: 'herdr' }
+  }
+  const tmuxHost = readyHosts.find((h) => isHostTmuxUsable(h))
+  if (tmuxHost) {
+    return { kind: 'ready_for_draft', hostId: tmuxHost.id, hostName: tmuxHost.name, mux: 'tmux' }
+  }
+  for (const h of readyHosts) {
+    const ans = evaluateHostAgentAnswer(h, { gatewayHerdrAvailable })
+    if (ans.kind === 'needs_mux') {
+      return { kind: 'needs_mux_install', hostId: h.id, hostName: h.name, canInstallHerdr: ans.canInstallHerdr }
+    }
+  }
+  return { kind: 'ready_other' }
+}
+
+export type ColdStartErrorField = 'address' | 'port' | 'username' | 'password' | 'credential_id' | ''
+
+// Maps a backend HostCheck or ApiError `field` name to the matching visible
+// field key on ColdStartHostCard so validation/network errors render directly
+// under the offending input instead of falling down underneath the SSH key selector.
+export function coldStartErrorField(
+  field: string | undefined,
+  auth: 'password' | 'key',
+): ColdStartErrorField {
+  switch (field) {
+    case 'address':
+    case 'port':
+    case 'username':
+      return field
+    case 'password':
+    case 'install_password':
+      return auth === 'password' ? 'password' : ''
+    case 'credential_id':
+      return auth === 'key' ? 'credential_id' : ''
+    default:
+      return ''
+  }
+}

@@ -592,7 +592,11 @@ const devinCardUrl = toDataUrl(
   true,
 )
 
+const agyAcpPermStubUrl = `data:text/javascript;base64,${Buffer.from(
+  'export const AgyAcpPermissionCard = () => null;\nexport const isAgyAcpPermissionRequest = () => false;\n',
+).toString('base64')}`
 const structuredCardSrc = rewriteCardImports(readFileSync(join(srcDir, 'terminal', 'structuredPermCard.tsx'), 'utf8'))
+  .replace(/from '\.\/(?:agyAcpPermCard|agyAcpPermLogic)'/g, `from '${agyAcpPermStubUrl}'`)
   .replace(/from '\.\/codexPermCard'/g, `from '${codexCardUrl}'`)
   .replace(/from '\.\/devinPermCard'/g, `from '${devinCardUrl}'`)
   .replace(/from '\.\/devinPermLogic'/g, `from '${devinPermLogicUrl}'`)

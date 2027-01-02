@@ -6,7 +6,7 @@ import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useR
 import { createPortal } from 'react-dom'
 import { Check, ChevronDown, Search } from 'lucide-react'
 import { t } from '../i18n'
-import { CLOSE_MENUS, Dialog, leaveField, swallowNextClick, useLayer, useMedia } from './ui'
+import { CLOSE_MENUS, Dialog, isCoarse, keysInUse, leaveField, swallowNextClick, useLayer, useMedia } from './ui'
 import { shouldCloseOnScroll } from './popoverScroll'
 import {
   computePopoverPosition,
@@ -104,9 +104,8 @@ export function ListboxSelect<T extends string = string>({
   const sheetDialogId = `lb-${uid}-sheet`
   const optId = (idx: number) => `lb-${uid}-opt-${idx}`
 
-  const coarse = useMedia('(pointer: coarse)')
   const narrow = useMedia('(max-width: 520px)')
-  const useSheetMode = coarse || narrow
+  const useSheetMode = narrow
 
   const triggerRef = useRef<HTMLButtonElement>(null)
   const sheetListRef = useRef<HTMLDivElement>(null)
@@ -168,6 +167,7 @@ export function ListboxSelect<T extends string = string>({
   }, [open, activeValue, resolvedActiveValue])
 
   const restoreTriggerOrFallback = useCallback(() => {
+    const prevActive = typeof document !== 'undefined' ? document.activeElement : null
     const tryFocus = () => {
       const trig = triggerRef.current
       if (trig && trig.isConnected) {
@@ -182,15 +182,20 @@ export function ListboxSelect<T extends string = string>({
     // unmounted the trigger in the same update.
     queueMicrotask(() => {
       const active = typeof document !== 'undefined' ? document.activeElement : null
+      const shouldRefocus =
+        !active ||
+        active === document.body ||
+        active === document.documentElement ||
+        !active.isConnected ||
+        active === prevActive
+      if (!shouldRefocus) return
       const trig = triggerRef.current
       if (trig && trig.isConnected) {
         if (active !== trig) trig.focus()
         return
       }
-      if (!active || active === document.body || active === document.documentElement || !active.isConnected) {
-        const fb = fallbackFocusRef.current?.()
-        if (fb && fb.isConnected) fb.focus()
-      }
+      const fb = fallbackFocusRef.current?.()
+      if (fb && fb.isConnected) fb.focus()
     })
   }, [])
 
@@ -247,13 +252,14 @@ export function ListboxSelect<T extends string = string>({
     [close, commitValue],
   )
 
-  // Focus sheet listbox (or desktop search box when searchable) on open and scroll active option into view.
+  // Focus sheet listbox (or desktop/keyboard search box when searchable) on open and scroll active option into view.
   useEffect(() => {
     if (!open) return
     if (sheet) {
       sheetListRef.current?.focus({ preventScroll: true })
-    } else if (searchable) {
-      requestAnimationFrame(() => searchInputRef.current?.focus({ preventScroll: true }))
+    } else if (searchable && (keysInUse() || !isCoarse())) {
+      const frame = requestAnimationFrame(() => searchInputRef.current?.focus({ preventScroll: true }))
+      return () => cancelAnimationFrame(frame)
     }
   }, [open, sheet, searchable])
 

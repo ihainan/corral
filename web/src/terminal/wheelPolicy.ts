@@ -10,7 +10,7 @@
 // We never allow wheel or touch scroll events in tmux/herdr sessions to fall
 // through to xterm's alternate-buffer arrow-key translation.
 
-export type SessionPersistence = 'none' | 'tmux' | 'herdr' | undefined
+export type SessionPersistence = 'none' | 'tmux' | 'herdr' | 'acp' | undefined
 export type BufferType = 'normal' | 'alternate'
 export type MouseTrackingMode = 'none' | 'x10' | 'vt200' | 'drag' | 'any'
 

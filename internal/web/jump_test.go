@@ -112,11 +112,15 @@ func TestJumpHostRules(t *testing.T) {
 	if r.Status != 422 || field(r) != "jump_host_id" {
 		t.Fatalf("through itself: %d %s", r.Status, r.Body)
 	}
-	// A host that asks for its password cannot be a jump host.
-	r = e.admin.do("POST", "/api/hosts", map[string]any{"name": "asker", "address": "127.0.0.1", "port": e.jsrv.Addr.Port,
-		"username": "alice", "auth": "ask", "persistence": "none"})
-	mustStatus(t, r, 201, "asking host")
-	r = e.host("via-asker", r.json()["id"])
+	// A legacy host that asks for its password cannot be a jump host.
+	askHost, err := e.h.store.CreateHost(t.Context(), &store.Host{
+		OwnerID: e.h.userID(e.admin), Name: "asker", Address: "127.0.0.1", Port: e.jsrv.Addr.Port,
+		Username: "alice", Auth: store.AuthAsk, Persistence: store.PersistNone,
+	})
+	if err != nil {
+		t.Fatalf("seed legacy asking host: %v", err)
+	}
+	r = e.host("via-asker", askHost.ID)
 	if r.Status != 422 || field(r) != "jump_host_id" {
 		t.Fatalf("through an asking host: %d %s", r.Status, r.Body)
 	}

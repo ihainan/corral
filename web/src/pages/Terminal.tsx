@@ -13,7 +13,7 @@ import { api, ApiError, authGen, choiceOf, errorText, isActiveSessionState, uplo
 import { isActiveTerminalStatus, registerReloadBlocker } from '../leaveGuard'
 import { joinClause, relTime, t } from '../i18n'
 import { navigate, onNavigate } from '../router'
-import { getPrefs, prefsConfirmed, setChromeColor, setPrefs, termScheme, usePrefs } from '../prefs'
+import { getPrefs, isDark, prefsConfirmed, setChromeColor, setPrefs, termScheme, usePrefs } from '../prefs'
 import { local } from '../storage'
 import { CLOSE_MENUS, Confirm, Menu, MenuLayer, copyText as copyToClipboard, keysInUse, useFocusTrap, useToast, type MenuItem } from '../components/ui'
 import { useConnect } from '../connect'
@@ -42,6 +42,7 @@ import { PictureDialog } from '../terminal/picture'
 import { useCompletion } from '../terminal/Completion'
 import { SchemeDialog } from '../terminal/SchemePicker'
 import { ShortcutPanel, lastPanelPage } from '../terminal/ShortcutPanel'
+import { createHoverMouseCoalescer, isNoButtonHoverMouseReport } from '../terminal/termViewKeep'
 import { createTmuxPrefixRefresher, type TmuxPrefixRefresher, type TmuxPrefixResponse } from '../terminal/tmuxPrefixRefresh'
 import { panelPages, type Shortcut } from '../terminal/shortcuts'
 import { isHerdrClaudeFocused, terminalCtrlEnterBytes } from '../terminal/sendNowKeys'
@@ -673,6 +674,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     if (codeHost) refreshCode([codeHost])
   }, [codeHost, refreshCode])
   const [schemesOpen, setSchemesOpen] = useState(false)
+  const uiDark = isDark()
   const scheme = termScheme()
   // Links to localhost in the terminal open through port forwarding.
   const linkTarget = useRef<(uri: string, e?: MouseEvent) => void>(() => {})
@@ -1769,6 +1771,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       }
       for (const t of ['keydown', 'keyup', 'beforeinput', 'input', 'compositionstart', 'compositionupdate', 'compositionend']) ta.addEventListener(t, describe, true)
     }
+    const hoverCoalescer = createHoverMouseCoalescer((hoverData) => out(hoverData))
     const dataSub = term.onData((data) => {
       // Input methods that space Latin text from Chinese (WeType, Sogou, on
       // macOS too) still take the last committed Chinese as what precedes,
@@ -1779,6 +1782,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       imeLog?.('→ sent ' + JSON.stringify(data))
       const typed = typedChar !== null && data === typedChar && !composing
       const fromUser = onUserInput ? userData : !isTerminalReply(data)
+      const isHover = isNoButtonHoverMouseReport(data)
       if (fromUser && !isMouseReport(data) && !isWheelReport(data)) lastKey.current = Date.now()
       typedChar = null
       userData = false
@@ -1786,13 +1790,19 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       // stale; while another viewer's size is shown, that viewer answers.
       if (!fromUser && (replaying || following)) return
       // Typing, pasting or clicking here takes the terminal over; scrolling
-      // with the wheel only scrolls, at the size being shown. A click on a
-      // scaled-down grid lands elsewhere than it looks, so it only takes over.
-      if (fromUser && !isWheelReport(data)) {
+      // with the wheel or moving the mouse without a button held does not. A
+      // click on a scaled-down grid lands elsewhere than it looks, so it only
+      // takes over.
+      if (fromUser && !isWheelReport(data) && !isHover) {
         const scaledClick = following && scale < 1 && isMouseReport(data)
         takeOverRef.current()
         if (scaledClick) return
       }
+      if (fromUser && isHover && !latched()) {
+        hoverCoalescer.pushHover(data)
+        return
+      }
+      hoverCoalescer.flushBeforeNonHover()
       if (typed && latched()) {
         out(applyMods(data, activeMods()))
         releaseOnce()
@@ -1802,6 +1812,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     })
     // Mouse reports in the default encoding come here; they are the user's.
     const binSub = term.onBinary((data) => {
+      hoverCoalescer.flushBeforeNonHover()
       if (!isWheelReport(data)) {
         const scaledClick = following && scale < 1
         takeOverRef.current()
@@ -2040,6 +2051,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       bellSub.dispose()
       for (const s of noticeSubs) s.dispose()
       kbSubs.forEach((d) => d.dispose())
+      hoverCoalescer.dispose()
       userSub?.dispose()
       binSub.dispose()
       resizeSub.dispose()
@@ -2069,12 +2081,12 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     const scheme = termScheme()
     term.options.theme = scheme.theme
     syncSchemeRef.current()
-    // Menus and dialogs opened over the terminal follow its colours — this
-    // tab's only while it is the one in front: one in the back, its prefs
-    // changed from the agents page, made that page's dialogs dark (11-14).
+    // Menus and dialogs opened over the terminal follow the terminal canvas theme
+    // while outer chrome (rail, tab bar, status bar) follows the app UI theme.
     if (activeRef.current) {
       const desktopBar = !isTouch && window.matchMedia('(pointer: fine)').matches
-      setChromeColor(desktopBar ? (scheme.dark ? '#15181d' : '#f6f7f9') : (scheme.theme.background ?? null))
+      const darkUi = isDark()
+      setChromeColor(desktopBar ? (darkUi ? '#15181d' : '#f6f7f9') : (darkUi ? '#0f1115' : '#ffffff'))
       document.documentElement.classList.toggle('term-dark', scheme.dark)
     }
     // Through the follow check: while another viewer's size is shown the grid
@@ -2100,10 +2112,10 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       setShortcutsOpen(false) // (its listeners are on the window)
       return
     }
-    const scheme = termScheme()
     const desktopBar = !isTouch && window.matchMedia('(pointer: fine)').matches
-    setChromeColor(desktopBar ? (scheme.dark ? '#15181d' : '#f6f7f9') : (scheme.theme.background ?? null))
-    document.documentElement.classList.toggle('term-dark', scheme.dark)
+    const darkUi = isDark()
+    setChromeColor(desktopBar ? (darkUi ? '#15181d' : '#f6f7f9') : (darkUi ? '#0f1115' : '#ffffff'))
+    document.documentElement.classList.toggle('term-dark', termScheme().dark)
     safeFitRef.current()
     // (Not under a dialog of this tab's, drawn again and focused just before.)
     if (!isTouch && !document.querySelector('[aria-modal="true"]')) termRef.current?.focus()
@@ -2936,7 +2948,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   // meanwhile, review cfcc12c — does not go on once its host is read.)
   const reconnectGen = useRef(0)
   const reconnect = async () => {
-    if (!hostIdForReconnect) return navigate('/')
+    if (!hostIdForReconnect) return navigate('/hosts')
     const n = ++reconnectGen.current
     setConnecting(true)
     try {
@@ -3237,7 +3249,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           setNewOpen(true)
         },
       },
-      { label: t('term.backToHosts'), icon: <Server size={16} />, onSelect: () => navigate('/') },
+      { label: t('term.backToHosts'), icon: <Server size={16} />, onSelect: () => navigate('/hosts') },
     ]
   }
   const [newOpen, setNewOpen] = useState(false)
@@ -3729,10 +3741,9 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
 
   return (
     <div
-      className={'term-root ' + (scheme.dark ? 'dark' : 'light') + (active ? '' : ' inactive') + (wbOn ? ' wb-on' : '')}
+      className={'term-root ' + (uiDark ? 'dark' : 'light') + (active ? '' : ' inactive') + (wbOn ? ' wb-on' : '')}
       inert={!active}
       aria-hidden={active ? undefined : true}
-      style={chromeVars(scheme) as React.CSSProperties}
       ref={rootRef}
       onDragOver={(e) => {
         if (!watch && e.dataTransfer.types.includes('Files')) {
@@ -3949,20 +3960,28 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         />
       </header>
 
+      {info?.ephemeral && (
+        <div className="term-ephemeral-bar" role="status">
+          <span className="term-ephemeral-text">{t('host.adhocBanner')}</span>
+        </div>
+      )}
+
       {plainBanner.show && plainBanner.item && info && (
         <div className={'term-plain-hint' + (plainInstallOpen && plainBanner.item.action === 'install_mux' ? ' is-open' : '')} role="region" aria-label={t('term.plainHint.region')}>
           <div className="term-plain-hint-row">
-            <p className="term-plain-hint-text">{t(plainBanner.item.descKey)}</p>
+            <p className="term-plain-hint-text" title={t(plainBanner.item.descKey)}>{t(plainBanner.item.descKey)}</p>
             <div className="term-plain-hint-acts">
               {plainBanner.item.action === 'install_mux' && (
                 <>
-                  <button
-                    type="button"
-                    className="term-plain-hint-toggle"
-                    onClick={() => setHerdrInstallOpen(true)}
-                  >
-                    <span>{t('herdrInstall.btn')}</span>
-                  </button>
+                  {!plainInstallOpen && (
+                    <button
+                      type="button"
+                      className="term-plain-hint-toggle"
+                      onClick={() => setHerdrInstallOpen(true)}
+                    >
+                      <span>{t('herdrInstall.btn')}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="term-plain-hint-toggle"
@@ -4202,7 +4221,10 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           <pre>{imeLines.join('\n')}</pre>
         </div>
       )}
-      <div className={'term-body' + (paused ? ' is-paused' : '') + (ended ? ' is-ended' : '')}>
+      <div
+        className={'term-body' + ' term-stage term-vars ' + (scheme.dark ? 'dark' : 'light') + (paused ? ' is-paused' : '') + (ended ? ' is-ended' : '')}
+        style={{ background: scheme.theme.background, ...chromeVars(scheme) } as React.CSSProperties}
+      >
         {paused && <div className="term-paused is-overlay" role="status">{watch ? t('watch.paused') : t('term.paused')}</div>}
         <div className="term-host-el" ref={hostEl} onContextMenu={handleTermContextMenu} />
         {copyHint && (
@@ -4255,7 +4277,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
             {autoIn !== null || autoWaiting ? (
               <button className="btn btn-ghost" onClick={stopAuto}>{t('common.cancel')}</button>
             ) : (
-              <button className="btn btn-ghost" onClick={() => navigate('/')}>{t('common.back')}</button>
+              <button className="btn btn-ghost" onClick={() => navigate('/hosts')}>{t('common.back')}</button>
             )}
             {hostIdForReconnect > 0 && (
               <button className="btn btn-primary" onClick={() => { stopAuto(); void reconnect() }}>

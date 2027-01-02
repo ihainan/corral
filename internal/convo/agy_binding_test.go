@@ -1545,3 +1545,187 @@ func TestAgyWrappedReasonAndScrolledMidCommandApprovalBinding(t *testing.T) {
 		}
 	})
 }
+
+func TestAgyDoubleBorderHerdrApprovalAndQuestionCards(t *testing.T) {
+	t.Run("stripBoxBorders_nested_and_asymmetric_preserves_ascii_pipe", func(t *testing.T) {
+		cases := []struct {
+			in   string
+			want string
+		}{
+			{"│ │ Requesting permission for: │ │", " Requesting permission for: "},
+			{"││ Run this command? ││", " Run this command? "},
+			{"│  │ > 1. Yes, run command │  │", " > 1. Yes, run command "},
+			{"│ │ cat foo.txt | grep bar | wc -l │ │", " cat foo.txt | grep bar | wc -l "},
+			{"│ │ Requesting permission for: │", " Requesting permission for: "},
+			{"│ │ Requesting permission for:", " Requesting permission for:"},
+			{"┃ ┃ ║ Allow sandbox bypass? ║ ┃ ┃", " Allow sandbox bypass? "},
+			{"cat a | grep b", "cat a | grep b"},
+		}
+		for _, tc := range cases {
+			if got := stripBoxBorders(tc.in); got != tc.want {
+				t.Errorf("stripBoxBorders(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("double_bordered_run_command_with_shell_pipeline", func(t *testing.T) {
+		pipeCmd := "cat /var/log/app.log | grep -E 'ERROR|WARN' | head -n 20"
+		transcript := []byte(`{"step_index":21,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"cat /var/log/app.log | grep -E 'ERROR|WARN' | head -n 20"}}]}` + "\n")
+		scope := AgyCallScope("sid-double-pipe", "")
+
+		screens := map[string]string{
+			"spaced_double_border": strings.Join([]string{
+				"╭──────────────────────────────────────────────────────────────────────────╮",
+				"│ ╭──────────────────────────────────────────────────────────────────────╮ │",
+				"│ │  Requesting permission for:                                          │ │",
+				"│ │     cat /var/log/app.log | grep -E 'ERROR|WARN' | head -n 20         │ │",
+				"│ │                                                                      │ │",
+				"│ │  Run this command?                                                   │ │",
+				"│ │  > 1. Yes, run command                                               │ │",
+				"│ │    2. No, cancel                                                     │ │",
+				"│ │                                                                      │ │",
+				"│ │    ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command             │ │",
+				"│ ╰──────────────────────────────────────────────────────────────────────╯ │",
+				"│ esc to cancel                       Gemini Carbon · high · ⚑ 1 needs you │",
+				"╰──────────────────────────────────────────────────────────────────────────╯",
+			}, "\n"),
+			"tight_double_border": strings.Join([]string{
+				"││Requesting permission for:││",
+				"││  cat /var/log/app.log | grep -E 'ERROR|WARN' | head -n 20││",
+				"││││",
+				"││Run this command?││",
+				"││> 1. Yes, run command││",
+				"││  2. No, cancel││",
+				"││││",
+				"││  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command││",
+				"esc to cancel                                   Gemini Carbon · high",
+			}, "\n"),
+			"asymmetric_clipped_right_border": strings.Join([]string{
+				"│ ╭──────────────────────────────────────────────────────────────╮",
+				"│ │ Requesting permission for:                                   │",
+				"│ │   cat /var/log/app.log | grep -E 'ERROR|WARN' | head -n 20   │",
+				"│ │                                                              │",
+				"│ │ Run this command?                                            │",
+				"│ │ > 1. Yes, run command                                        │",
+				"│ │   2. No, cancel                                              │",
+				"│ │                                                              │",
+				"│ │   ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command      │",
+				"│ ╰──────────────────────────────────────────────────────────────╯",
+			}, "\n"),
+			"padded_inner_box": strings.Join([]string{
+				"│ ╭──────────────────────────────────────────────────────────────────────╮ │",
+				"│   │   Requesting permission for:                                       │   │",
+				"│   │      cat /var/log/app.log | grep -E 'ERROR|WARN' | head -n 20      │   │",
+				"│   │                                                                    │   │",
+				"│   │   Run this command?                                                │   │",
+				"│   │   > 1. Yes, run command                                            │   │",
+				"│   │     2. No, cancel                                                  │   │",
+				"│   │                                                                    │   │",
+				"│   │     ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command          │   │",
+				"│ ╰──────────────────────────────────────────────────────────────────────╯ │",
+			}, "\n"),
+		}
+
+		for name, scr := range screens {
+			t.Run(name, func(t *testing.T) {
+				rd := CheckDialogReady("agy", scr)
+				if !rd.Ready || rd.Menu == nil {
+					t.Fatalf("CheckDialogReady(agy) = %+v, want Ready=true", rd)
+				}
+				if len(rd.Menu.Options) != 2 {
+					t.Fatalf("options = %+v, want 2 options", rd.Menu.Options)
+				}
+				if rd.Menu.Options[0].Label != "Yes, run command" || rd.Menu.Options[1].Label != "No, cancel" {
+					t.Fatalf("option labels have leftover box chars: %q / %q", rd.Menu.Options[0].Label, rd.Menu.Options[1].Label)
+				}
+				if !strings.Contains(rd.Menu.Subject, pipeCmd) {
+					t.Fatalf("Subject missing intact shell pipeline %q:\n%s", pipeCmd, rd.Menu.Subject)
+				}
+				meta := ParseAgyDialogMeta(scr)
+				if !meta.IsPermission || meta.PermCategory != "command" {
+					t.Fatalf("ParseAgyDialogMeta = %+v, want IsPermission=true PermCategory=command", meta)
+				}
+				m, _ := ResolveAgyCallV2Scoped(transcript, scope, scr)
+				if m.Status != InstanceOK || m.ToolName != "Bash" || m.Command != pipeCmd {
+					t.Fatalf("ResolveAgyCallV2Scoped = %+v, want InstanceOK ToolName=Bash Command=%q", m, pipeCmd)
+				}
+				// Verify readonly pending approval extraction is complete (not incomplete).
+				ro := ExtractAgyPendingApproval(transcript)
+				if !ro.Complete || ro.ToolName != "Bash" || ro.Command != pipeCmd {
+					t.Fatalf("ExtractAgyPendingApproval = %+v, want Complete=true Command=%q", ro, pipeCmd)
+				}
+			})
+		}
+	})
+
+	t.Run("double_bordered_sandbox_bypass_warning", func(t *testing.T) {
+		cmd := "kubectl get pods -n modelhub-test | grep Running"
+		transcript := []byte(`{"step_index":33,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"kubectl get pods -n modelhub-test | grep Running","BypassSandbox":true}}]}` + "\n")
+		scr := strings.Join([]string{
+			"│ ╭──────────────────────────────────────────────────────────────────────╮ │",
+			"│ │  ⚠ Allow sandbox bypass for command execution?                       │ │",
+			"│ │  Confirm the command is safe to run outside the sandbox.             │ │",
+			"│ │  Requesting permission for:                                          │ │",
+			"│ │     kubectl get pods -n modelhub-test | grep Running                 │ │",
+			"│ │                                                                      │ │",
+			"│ │  > 1. Yes, run command outside sandbox                               │ │",
+			"│ │    2. No, cancel                                                     │ │",
+			"│ │                                                                      │ │",
+			"│ │    ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command             │ │",
+			"│ ╰──────────────────────────────────────────────────────────────────────╯ │",
+		}, "\n")
+		rd := CheckDialogReady("agy", scr)
+		if !rd.Ready || rd.Menu == nil || len(rd.Menu.Options) != 2 {
+			t.Fatalf("CheckDialogReady(sandbox bypass) = %+v, want Ready=true 2 options", rd)
+		}
+		meta := ParseAgyDialogMeta(scr)
+		if !meta.IsPermission || meta.PermCategory != "command" {
+			t.Fatalf("ParseAgyDialogMeta = %+v, want IsPermission=true PermCategory=command", meta)
+		}
+		if !strings.Contains(meta.SecurityWarning, "Allow sandbox bypass for command execution?") {
+			t.Fatalf("SecurityWarning = %q, want sandbox bypass warning", meta.SecurityWarning)
+		}
+		m, _ := ResolveAgyCallV2Scoped(transcript, AgyCallScope("sid-bypass", ""), scr)
+		if m.Status != InstanceOK || m.Command != cmd {
+			t.Fatalf("ResolveAgyCallV2Scoped(sandbox bypass) = %+v, want InstanceOK Command=%q", m, cmd)
+		}
+	})
+
+	t.Run("double_bordered_ask_question_1_of_2", func(t *testing.T) {
+		askLog := []byte(`{"step_index":44,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question","args":{"questions":[{"question":"Which deployment target should we use?","options":["Staging","Production"],"is_multi_select":false},{"question":"Enable canary rollout?","options":["Yes","No"],"is_multi_select":true}]}}]}` + "\n")
+		scr := strings.Join([]string{
+			"│ ╭──────────────────────────────────────────────────────────────────────╮ │",
+			"│ │  ── Question 1/2 ──                                                  │ │",
+			"│ │  Which deployment target should we use?                              │ │",
+			"│ │                                                                      │ │",
+			"│ │  > 1. Staging                                                        │ │",
+			"│ │    2. Production                                                     │ │",
+			"│ │    3. Write-in...                                                    │ │",
+			"│ │                                                                      │ │",
+			"│ │    ↑/↓ Navigate · enter Select · esc Skip                            │ │",
+			"│ ╰──────────────────────────────────────────────────────────────────────╯ │",
+		}, "\n")
+		rd := CheckDialogReady("agy", scr)
+		if !rd.Ready || rd.Menu == nil || len(rd.Menu.Options) != 3 {
+			t.Fatalf("CheckDialogReady(ask 1/2) = %+v, want Ready=true 3 options", rd)
+		}
+		if rd.Menu.Options[0].Label != "Staging" || rd.Menu.Options[2].Label != "Write-in..." {
+			t.Fatalf("options = %+v, want clean Staging / Write-in...", rd.Menu.Options)
+		}
+		meta := ParseAgyDialogMeta(scr)
+		if !meta.IsAskQuestion || meta.QuestionCur != 1 || meta.QuestionTotal != 2 {
+			t.Fatalf("ParseAgyDialogMeta(ask 1/2) = %+v, want IsAskQuestion=true 1/2", meta)
+		}
+		if !isAgyIntermediateQuestionStep(rd) {
+			t.Fatalf("Question 1/2 should be recognized as intermediate question step")
+		}
+		m, _ := ResolveAgyCallV2Scoped(askLog, AgyCallScope("sid-ask-double", ""), scr)
+		if m.Status != InstanceOK || m.ToolName != "AskUserQuestion" || len(m.Asks) != 2 {
+			t.Fatalf("ResolveAgyCallV2Scoped(ask 1/2) = %+v, want InstanceOK AskUserQuestion with 2 asks", m)
+		}
+		ro := ExtractAgyPendingApproval(askLog)
+		if !ro.Complete || ro.ToolName != "AskUserQuestion" || len(ro.Asks) != 2 {
+			t.Fatalf("ExtractAgyPendingApproval(ask 1/2) = %+v, want Complete=true 2 asks", ro)
+		}
+	})
+}

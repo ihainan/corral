@@ -274,7 +274,7 @@ const HEX64 = 'a'.repeat(64)
 // ============================================================================
 {
   i18n.setLang('zh-CN')
-  assert.match(sendView.viewRefusal('proactive_feedback') ?? '', /跳过评价/)
+  assert.match(sendView.viewRefusal('proactive_feedback') ?? '', /选择评价或跳过/)
   assert.match(sendView.viewRefusal('subagent_detail') ?? '', /返回主对话（Esc）/)
   assert.match(sendView.viewRefusal('transcript_view') ?? '', /退出记录浏览（Esc）/)
   assert.equal(sendView.needsTerminalActionOnSendError('proactive_feedback'), false)
@@ -285,7 +285,7 @@ const HEX64 = 'a'.repeat(64)
   assert.equal(busyCode.isNothingPressedCode('transcript_view'), true)
 
   i18n.setLang('en')
-  assert.match(sendView.viewRefusal('proactive_feedback') ?? '', /Skip prompt/)
+  assert.match(sendView.viewRefusal('proactive_feedback') ?? '', /Choose a rating or skip/)
   assert.match(sendView.viewRefusal('subagent_detail') ?? '', /Return to main chat \(Esc\)/)
   assert.match(sendView.viewRefusal('transcript_view') ?? '', /Exit transcript view \(Esc\)/)
 }
@@ -296,8 +296,11 @@ const HEX64 = 'a'.repeat(64)
 function makeHookRunner() {
   const states = []
   const refs = []
+  const effects = []
+  const pendingEffects = []
   let sIdx = 0
   let rIdx = 0
+  let eIdx = 0
   const hooks = {
     useState(init) {
       const i = sIdx++
@@ -312,18 +315,33 @@ function makeHookRunner() {
       if (!(i in refs)) refs[i] = { current: init }
       return refs[i]
     },
-    useEffect() {},
+    useEffect(fn, deps) {
+      const i = eIdx++
+      const prev = effects[i]
+      const changed =
+        !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]))
+      if (changed) pendingEffects.push({ i, fn, deps })
+    },
   }
   return {
     render(fn) {
       sIdx = 0
       rIdx = 0
+      eIdx = 0
+      pendingEffects.length = 0
       globalThis.__TEST_HOOKS__ = hooks
+      let tree
       try {
-        return fn()
+        tree = fn()
       } finally {
         globalThis.__TEST_HOOKS__ = null
       }
+      for (const eff of pendingEffects.splice(0)) {
+        effects[eff.i]?.cleanup?.()
+        const cleanup = eff.fn()
+        effects[eff.i] = { deps: eff.deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined }
+      }
+      return tree
     },
   }
 }
@@ -393,46 +411,55 @@ function findEls(node, pred, out = []) {
   assert.deepEqual(calls, ['trust', 'exit'])
 }
 
-// 4b. AgyProactiveFeedbackCard: ONLY Skip + Open terminal (ZERO 1/2/3 rating buttons!), double-click lock, 409 refresh
+// 4b. AgyProactiveFeedbackCard (Option B): 4 native choices [1] Good / [2] Fine / [3] Bad / [0] Skip,
+//     NO Open terminal button in idle state (only shown as recovery fallback on error), double-click lock, 409 refresh
 {
   i18n.setLang('zh-CN')
   const htmlZh = renderToStaticMarkup(
     React.createElement(agyCards.AgyProactiveFeedbackCard, {
       surveyDigest: HEX16,
-      onDismiss: async () => {},
+      onSubmitChoice: async () => {},
       onOpenTerminal: () => {},
       aboveComposer: true,
     }),
   )
-  assert.match(htmlZh, /Antigravity CLI 正在询问使用体验评价/)
-  assert.match(htmlZh, /跳过评价/)
-  assert.match(htmlZh, /打开终端/)
-  assert.doesNotMatch(htmlZh, /\[1\]|\[2\]|\[3\]|\bGood\b|\bFine\b|\bBad\b/, 'MUST NEVER expose 1/2/3 rating controls')
+  assert.match(htmlZh, /Antigravity CLI 使用体验如何？/)
+  assert.match(htmlZh, /data-survey-action="good"[^>]*data-survey-choice="1"/)
+  assert.match(htmlZh, /data-survey-action="fine"[^>]*data-survey-choice="2"/)
+  assert.match(htmlZh, /data-survey-action="bad"[^>]*data-survey-choice="3"/)
+  assert.match(htmlZh, /data-survey-action="skip"[^>]*data-survey-choice="0"/)
+  assert.match(htmlZh, /好/)
+  assert.match(htmlZh, /一般/)
+  assert.match(htmlZh, /差/)
+  assert.match(htmlZh, /跳过/)
+  assert.doesNotMatch(htmlZh, /data-survey-action="terminal"/, 'idle survey card must NOT show Open terminal button')
 
   i18n.setLang('en')
   const htmlEn = renderToStaticMarkup(
     React.createElement(agyCards.AgyProactiveFeedbackCard, {
       surveyDigest: HEX16,
-      onDismiss: async () => {},
+      onSubmitChoice: async () => {},
       onOpenTerminal: () => {},
       aboveComposer: true,
     }),
   )
-  assert.match(htmlEn, /Antigravity CLI is asking for experience feedback/)
-  assert.match(htmlEn, /Skip prompt/)
-  assert.match(htmlEn, /Open terminal/)
-  assert.doesNotMatch(htmlEn, /\[1\]|\[2\]|\[3\]|\bGood\b|\bFine\b|\bBad\b/, 'MUST NEVER expose 1/2/3 rating controls')
+  assert.match(htmlEn, /How’s the Antigravity CLI experience so far\?/)
+  assert.match(htmlEn, /Good/)
+  assert.match(htmlEn, /Fine/)
+  assert.match(htmlEn, /Bad/)
+  assert.match(htmlEn, /Skip/)
+  assert.doesNotMatch(htmlEn, /data-survey-action="terminal"/, 'idle EN survey card must NOT show Open terminal button')
 
   const runner = makeHookRunner()
-  let dismissCalls = 0
+  const submittedChoices = []
   let refreshCount = 0
-  let resolveDismiss
+  let resolveSubmit
   const props = {
     surveyDigest: HEX16,
-    onDismiss: () => {
-      dismissCalls++
+    onSubmitChoice: (choice) => {
+      submittedChoices.push(choice)
       return new Promise((r, rej) => {
-        resolveDismiss = { r, rej }
+        resolveSubmit = { r, rej }
       })
     },
     onOpenTerminal: () => {},
@@ -442,16 +469,73 @@ function findEls(node, pred, out = []) {
   }
   const tree0 = runner.render(() => agyCards.AgyProactiveFeedbackCard(props))
   const btns = findEls(tree0, (el) => el.type === 'button')
-  assert.equal(btns.length, 2, 'survey card must only render Skip prompt + Open terminal buttons')
+  assert.equal(btns.length, 4, 'idle survey card must render exactly 4 choice buttons (good/fine/bad/skip)')
+  assert.deepEqual(
+    btns.map((b) => [b.props['data-survey-action'], b.props['data-survey-choice']]),
+    [
+      ['good', '1'],
+      ['fine', '2'],
+      ['bad', '3'],
+      ['skip', '0'],
+    ],
+    'survey card must render choices in canonical [1] Good / [2] Fine / [3] Bad / [0] Skip order',
+  )
+  assert.equal(
+    btns.some((b) => b.props['data-survey-action'] === 'terminal'),
+    false,
+    'idle survey card must not render terminal button before an error occurs',
+  )
+
+  // Click '1' (good), verify double-click lock blocks concurrent clicks, then reject with 409 screen_changed
+  const goodBtn = btns.find((b) => b.props['data-survey-action'] === 'good')
   const skipBtn = btns.find((b) => b.props['data-survey-action'] === 'skip')
-  assert.ok(skipBtn)
-  const p = skipBtn.props.onClick()
+  assert.ok(goodBtn && skipBtn)
+  const p = goodBtn.props.onClick()
   skipBtn.props.onClick()
-  assert.equal(dismissCalls, 1, 'double-click during dismiss must be ignored')
-  resolveDismiss.rej(new TestApiError(409, 'screen_changed', 'changed'))
+  assert.deepEqual(submittedChoices, ['1'], 'double-click / concurrent choice during in-flight submit must be ignored')
+  resolveSubmit.rej(new TestApiError(409, 'screen_changed', 'changed'))
   await p
   await new Promise((r) => setTimeout(r, 0))
-  assert.equal(refreshCount, 1, '409 screen_changed on survey dismiss must auto-refresh')
+  assert.equal(refreshCount, 1, '409 screen_changed on survey submit must auto-refresh')
+
+  // After error, terminal recovery button MUST appear alongside the 4 choices
+  const treeErr = runner.render(() => agyCards.AgyProactiveFeedbackCard(props))
+  const errAlert = findEls(treeErr, (el) => el.props?.role === 'alert')[0]
+  assert.ok(errAlert, '409 screen_changed on survey submit must render role="alert" error')
+  const errBtns = findEls(treeErr, (el) => el.type === 'button')
+  assert.equal(errBtns.length, 5, 'survey card with error must reveal Open terminal recovery button')
+  assert.ok(
+    errBtns.some((b) => b.props['data-survey-action'] === 'terminal'),
+    'error state must expose data-survey-action="terminal"',
+  )
+
+  // Updating surveyDigest via background refresh MUST NOT wipe the visible error or hide the terminal recovery button
+  const refreshedProps = { ...props, surveyDigest: 'fedcba9876543210' }
+  runner.render(() => agyCards.AgyProactiveFeedbackCard(refreshedProps))
+  const treeAfterRefresh = runner.render(() => agyCards.AgyProactiveFeedbackCard(refreshedProps))
+  const alertAfterRefresh = findEls(treeAfterRefresh, (el) => el.props?.role === 'alert')[0]
+  assert.ok(alertAfterRefresh, 'updating surveyDigest after 409 failure must preserve visible role="alert" error')
+  const btnsAfterRefresh = findEls(treeAfterRefresh, (el) => el.type === 'button')
+  assert.equal(btnsAfterRefresh.length, 5, 'updating surveyDigest after 409 failure must keep Open terminal recovery button visible')
+  assert.ok(
+    btnsAfterRefresh.some((b) => b.props['data-survey-action'] === 'terminal'),
+    'updating surveyDigest after 409 failure must preserve data-survey-action="terminal"',
+  )
+
+  // Submitting '2', '3', '0' forwards exact choices cleanly
+  for (const [action, expectedChoice] of [
+    ['fine', '2'],
+    ['bad', '3'],
+    ['skip', '0'],
+  ]) {
+    const tNow = runner.render(() => agyCards.AgyProactiveFeedbackCard(props))
+    const targetBtn = findEls(tNow, (el) => el.type === 'button').find((b) => b.props['data-survey-action'] === action)
+    assert.ok(targetBtn, `missing button for ${action}`)
+    const req = targetBtn.props.onClick()
+    resolveSubmit.r()
+    await req
+    assert.equal(submittedChoices[submittedChoices.length - 1], expectedChoice)
+  }
 }
 
 // 4c. Source contract wiring checks in ReplyDialog.tsx, PanelWindow.tsx, and AgentsChat.tsx
@@ -461,12 +545,15 @@ function findEls(node, pred, out = []) {
   const chatSrc = readSrc('../src/pages/AgentsChat.tsx')
   assert.match(replySrc, /\/agy-trust/, 'ReplyDialog must wire /conversation/agy-trust')
   assert.match(replySrc, /\/agy-dismiss-survey/, 'ReplyDialog must wire /conversation/agy-dismiss-survey')
+  assert.match(replySrc, /onSubmitChoice=\{async \(choice\) => \{[\s\S]*?survey_digest:\s*screen\.survey_digest!,\s*\.\.\.\(choice && choice !== '0' \? \{ choice \} : \{\}\),/, 'ReplyDialog must forward non-skip choice and omit choice on skip (0) for backward compatibility')
   assert.match(replySrc, /screen\.prompt_kind === 'agy_workspace_trust'/, 'ReplyDialog must check prompt_kind === agy_workspace_trust')
   assert.match(replySrc, /screen\.proactive_feedback === true/, 'ReplyDialog must check proactive_feedback === true')
   assert.match(replySrc, /readonlyReason === 'subagent_detail' \|\| readonlyReason === 'transcript_view'/, 'ReplyDialog modal must split subagent_detail and transcript_view')
   assert.match(replySrc, /inlineReadonlyReason === 'subagent_detail' \|\| inlineReadonlyReason === 'transcript_view'/, 'InlineReply must split subagent_detail and transcript_view')
   assert.match(chatSrc, /\/conversation\/agy-trust/, 'AgentsChat must wire /conversation/agy-trust')
   assert.match(chatSrc, /\/conversation\/agy-dismiss-survey/, 'AgentsChat must wire /conversation/agy-dismiss-survey')
+  assert.match(chatSrc, /survey_digest:\s*curBlocker\.surveyDigest,\s*\.\.\.\(choice && choice !== '0' \? \{ choice \} : \{\}\)/, 'AgentsChat dismissAgySurvey must forward non-skip choice and omit choice on skip (0) for backward compatibility')
+  assert.match(chatSrc, /onSubmitChoice=\{onDismissAgySurvey\}/, 'AgentsChat must pass onSubmitChoice to AgyProactiveFeedbackCard')
   assert.match(chatSrc, /screen_digest:\s*screenDigest/, 'AgentsChat closeDialog must forward screen_digest')
   assert.match(chatSrc, /closeMenuButtonLabelKey\(activeBlocker\?\.reason\)/, 'AgentsChat must use semantic Esc button label for subagent_detail / transcript_view')
   // P0-3: belt-and-suspenders PTY guard for inline agy panels vs full Terminal Mode
@@ -507,6 +594,7 @@ function findEls(node, pred, out = []) {
     .replace(/^import \{ isCoarse \} from '\.\.\/components\/ui'\r?\n/m, 'const isCoarse = () => false;\n')
     .replace(/^import \{ AppLink \} from '\.\.\/components\/AppLink'\r?\n/m, 'const AppLink = (p) => React.createElement("a", p);\n')
     .replace(/^import \{[^}]+\} from '\.\/ansi'\r?\n/m, 'const ansiLines = (txt) => (txt || "").split("\\n").map((line) => [{ text: line }]);\nconst trimAnsiLines = (ls) => ls;\nconst uniformAnsiBg = () => undefined;\n')
+    .replace(/^import \{[^}]+\} from '\.\/agyQuotaDialog'\r?\n/m, 'const readAgyQuotaLimitDialog = () => null;\n')
     .replace(/^import \{[^}]+\} from '\.\/noticeDialog'\r?\n/m, 'const readNoticeDialog = () => null;\n')
     .replace(/^import type \{[^}]+\} from '\.\/PaneTerminal'\r?\n/m, '')
     .replace(/^import \{[^}]+\} from '\.\/panelSteady'\r?\n/m, 'const rememberPanelScreen = () => {};\nconst sendPanelKeySteadily = async ({ send, digest }) => send({ digest });\n')
@@ -675,7 +763,7 @@ function findEls(node, pred, out = []) {
   const ht = targetMod.herdrTarget('sess-1', { pane_id: 'w1:p2', agent: 'agy', session: 'conv-1' })
   await ht.screen()
   await ht.agyTrust({ workspace_path: '/home/user/projects/demo', trust_digest: HEX16, action: 'trust' })
-  await ht.agyDismissSurvey({ survey_digest: HEX16, pid: undefined, start: undefined })
+  await ht.agyDismissSurvey({ survey_digest: HEX16, choice: '1', pid: undefined, start: undefined })
   await ht.agyCloseDialog({ screen_digest: HEX16 })
 
   assert.equal(apiCalls.length, 4)
@@ -701,6 +789,7 @@ function findEls(node, pred, out = []) {
       pane: 'w1:p2',
       session: 'conv-1',
       survey_digest: HEX16,
+      choice: '1',
       pid: 4242,
       start: 987654321,
     },
@@ -861,6 +950,7 @@ function findEls(node, pred, out = []) {
       ShieldAlert: () => null,
       AgyProactiveFeedbackCard: agyCards.AgyProactiveFeedbackCard,
       AgyWorkspaceTrustCard: agyCards.AgyWorkspaceTrustCard,
+      StartupUpdateSkipCard: agyCards.StartupUpdateSkipCard,
       ReadonlyApprovalCard: () => React.createElement('div', { 'data-readonly-generic': '1' }),
       shouldShowReadonlyApproval: () => true,
       extractAgySecurityWarning: () => '',
@@ -1156,7 +1246,7 @@ async function runMultiViewportBrowserAudit() {
   const surveyCardZh = renderToStaticMarkup(
     React.createElement(agyCards.AgyProactiveFeedbackCard, {
       surveyDigest: HEX16,
-      onDismiss: async () => {},
+      onSubmitChoice: async () => {},
       onOpenTerminal: () => {},
       aboveComposer: true,
     }),
@@ -1196,7 +1286,7 @@ async function runMultiViewportBrowserAudit() {
   const surveyCardEn = renderToStaticMarkup(
     React.createElement(agyCards.AgyProactiveFeedbackCard, {
       surveyDigest: HEX16,
-      onDismiss: async () => {},
+      onSubmitChoice: async () => {},
       onOpenTerminal: () => {},
       aboveComposer: true,
     }),

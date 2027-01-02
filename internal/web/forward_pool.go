@@ -614,14 +614,17 @@ func (s *Server) Close() {
 		s.WaitReconnects(wctx)
 		wcancel()
 		s.tmuxWatch.shutdown()
+		if s.observer != nil {
+			s.observer.Close()
+		}
 		s.herdrCmds.close()
 		s.agentWorktrees.shutdown()
 		s.agentBodySearch.cancelAll()
 		if s.events != nil {
 			s.events.Close()
 		}
-		if s.corrald != nil {
-			s.corrald.Close()
+		if mgr := s.CorraldManager(); mgr != nil {
+			mgr.Close()
 		}
 		if s.perfDaily != nil {
 			s.perfDaily.Close()
@@ -633,6 +636,7 @@ func (s *Server) Close() {
 		s.files.shutdown()
 		s.code.shutdown()
 		s.herdrInstall.shutdown()
+		s.agySwitches.shutdown()
 		s.fwd.shutdown()
 		s.picks.shutdown()
 		s.replyRefusals.shutdown()

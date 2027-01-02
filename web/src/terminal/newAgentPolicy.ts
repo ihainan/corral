@@ -296,7 +296,8 @@ export function collectRunningAgentSessions<S extends MuxSessionLike>(
   const out = new Map<string, { s: S; pane: string }>()
   for (const s of sessions) {
     if (hostId && hostId > 0 && s.host_id !== hostId) continue
-    if (!isReadyMuxMeta(s)) continue
+    const isLiveAcp = s.persistence === 'acp' && s.meta?.t === 'herdr' && !s.meta.lost
+    if (!isReadyMuxMeta(s) && !isLiveAcp) continue
     for (const w of s.meta?.workspaces ?? []) {
       for (const a of w.agents ?? []) {
         if (a.session && !isUnknownSessionId(a.session) && !out.has(a.session)) {
@@ -1227,11 +1228,67 @@ export function isValidStartupModel(model: string): boolean {
 }
 
 export interface NewAgentStartMeta {
-  kind: StartableAgentKind
+  kind?: StartableAgentKind
   label?: string
   dir?: string
+  initialPromptSent?: boolean
+  autoSendFirst?: boolean
   originFocusedKey?: string | null
   originOnPhoneList?: boolean
+}
+
+export interface NewAgentBrowseTarget {
+  sessionId?: string
+  hostId?: number
+  preferHostApi: boolean
+}
+
+// Align directory & worktree browsing 1-to-1 with the actual launch target (P1-1):
+// - Launching into an explicitly selected existing session -> use that exact session's API.
+// - Creating a new session on a selected host -> use host-scoped /api/hosts/{hostId}/* API
+//   (which verifies host config / ConnVersion on the backend), never blindly borrowing an
+//   unrelated running session that may still point to a pre-edit IP.
+// - Interactive-ask-only hosts without a chosen session fall back to helperSessionId if present.
+export function resolveNewAgentBrowseTarget(opts: {
+  chosenSessionId?: string | null
+  chosenSessionHostId?: number | null
+  activeHostId?: number | null
+  hostAuth?: string | null
+  helperSessionId?: string | null
+  helperSessionHostId?: number | null
+}): NewAgentBrowseTarget {
+  const chosenId = (opts.chosenSessionId ?? '').trim()
+  if (chosenId) {
+    const hid =
+      typeof opts.chosenSessionHostId === 'number' && opts.chosenSessionHostId > 0
+        ? opts.chosenSessionHostId
+        : typeof opts.activeHostId === 'number' && opts.activeHostId > 0
+          ? opts.activeHostId
+          : undefined
+    return {
+      sessionId: chosenId,
+      hostId: hid,
+      preferHostApi: false,
+    }
+  }
+  const activeHostId = typeof opts.activeHostId === 'number' && opts.activeHostId > 0 ? opts.activeHostId : undefined
+  if (activeHostId && opts.hostAuth !== 'ask') {
+    return {
+      sessionId: undefined,
+      hostId: activeHostId,
+      preferHostApi: true,
+    }
+  }
+  const helperId = (opts.helperSessionId ?? '').trim() || undefined
+  const helperHostId =
+    typeof opts.helperSessionHostId === 'number' && opts.helperSessionHostId > 0
+      ? opts.helperSessionHostId
+      : activeHostId
+  return {
+    sessionId: helperId,
+    hostId: helperHostId,
+    preferHostApi: false,
+  }
 }
 
 export interface ProvisionalSessionRef {
@@ -1269,6 +1326,7 @@ export interface ArrivingAgentState<S extends ProvisionalSessionRef = Provisiona
   until: number
   late?: boolean
   openInSplit?: boolean
+  hasInitialPrompt?: boolean
   parentKey?: string
   kind?: StartableAgentKind
   label?: string
@@ -1543,6 +1601,7 @@ export interface NewAgentCheckResult {
   in_session?: boolean
   terminal?: boolean
   prompt_sent?: boolean
+  prompt_unknown?: boolean
   prompt?: string
   rewound?: boolean
   rewound_cleared?: boolean
@@ -1558,17 +1617,21 @@ export interface NewAgentCheckResult {
 // For Devin when prompt_sent === false, strictly prefers the server-returned
 // original prompt and never substitutes the current dialog's input on a
 // reconciled check (so cross-tab or post-refresh checks never mix prompts).
+// When promptUnknown === true, delivery state is uncertain — never re-populate
+// a sendable composer draft so the user cannot accidentally duplicate-send.
 export function resolveNewAgentDraft(opts: {
   kind: StartableAgentKind
   resume: string
   fork: boolean
   dialogFirst: string
   promptSent?: boolean
+  promptUnknown?: boolean
   returnedPrompt?: string
   fromCheck?: boolean
   fromDupCheck?: boolean
 }): string {
   if (opts.kind === 'devin') {
+    if (opts.promptUnknown) return ''
     if (opts.promptSent !== false) return ''
     if (typeof opts.returnedPrompt === 'string') return opts.returnedPrompt.trim()
     return opts.fromCheck ? '' : opts.dialogFirst.trim()
@@ -1735,12 +1798,103 @@ export interface LaunchPreflightLike {
   backend_error?: string
   preflight_failed?: boolean
   checked_at?: number
+  agy_acp_available?: boolean
+  agy_acp_reason?: string
 }
 
 export interface AgentLaunchInfoResponse {
   models?: Record<string, LaunchModelInfo>
   preflight?: LaunchPreflightLike
   inferred_from_config?: boolean
+  agy_acp_available?: boolean
+  agy_acp_reason?: string
+}
+
+export type AgyTransportMode = 'terminal' | 'acp'
+
+export function resolveAgyAcpAvailability(opts: {
+  launchInfo?: AgentLaunchInfoResponse | null
+  host?: { agy_acp_available?: boolean; agy_acp_reason?: string } | null
+}): { available: boolean; reason: string } {
+  const li = opts.launchInfo
+  if (typeof li?.agy_acp_available === 'boolean') {
+    return { available: li.agy_acp_available, reason: li.agy_acp_reason ?? '' }
+  }
+  const liReason = (li?.agy_acp_reason ?? '').trim()
+  if (liReason) {
+    return { available: false, reason: liReason }
+  }
+  if (typeof li?.preflight?.agy_acp_available === 'boolean') {
+    return { available: li.preflight.agy_acp_available, reason: li.preflight.agy_acp_reason ?? '' }
+  }
+  const preReason = (li?.preflight?.agy_acp_reason ?? '').trim()
+  if (preReason) {
+    return { available: false, reason: preReason }
+  }
+  if (typeof opts.host?.agy_acp_available === 'boolean') {
+    return { available: opts.host.agy_acp_available, reason: opts.host.agy_acp_reason ?? '' }
+  }
+  const hostReason = (opts.host?.agy_acp_reason ?? '').trim()
+  if (hostReason) {
+    return { available: false, reason: hostReason }
+  }
+  return { available: true, reason: '' }
+}
+
+export type AgyCorraldSetupActionKind = 'enable' | 'update' | 'consent'
+
+export function agyCorraldSetupActionForReason(reason: string | undefined): AgyCorraldSetupActionKind | null {
+  switch ((reason ?? '').trim()) {
+    case 'corrald_not_running':
+      return 'enable'
+    case 'corrald_outdated':
+      return 'update'
+    case 'corrald_needs_consent':
+      return 'consent'
+    default:
+      return null
+  }
+}
+
+export function agyCorraldSetupCtaI18nKey(action: AgyCorraldSetupActionKind): string {
+  switch (action) {
+    case 'enable':
+      return 'newAgent.agyAcpCta.enableCorrald'
+    case 'update':
+      return 'newAgent.agyAcpCta.updateCorrald'
+    case 'consent':
+      return 'newAgent.agyAcpCta.consentCorrald'
+  }
+}
+
+export function isHostAcpEntryEligible(host: {
+  agy_acp_available?: boolean
+  agy_acp_reason?: string
+  capabilities?: { agents?: Record<string, string | undefined> } | null
+}): boolean {
+  if (resolveAgyAcpAvailability({ host }).available) return true
+  const agyCap = host.capabilities?.agents?.agy
+  if (agyCap === 'missing' || agyCap === 'broken') return false
+  return agyCorraldSetupActionForReason(host.agy_acp_reason) !== null
+}
+
+export function agyAcpReasonI18nKey(reason: string | undefined): string {
+  switch ((reason ?? '').trim()) {
+    case 'corrald_not_running':
+      return 'newAgent.agyAcpReason.corraldNotRunning'
+    case 'corrald_outdated':
+      return 'newAgent.agyAcpReason.corraldOutdated'
+    case 'corrald_needs_consent':
+      return 'newAgent.agyAcpReason.corraldNeedsConsent'
+    case 'corrald_admin_disabled':
+      return 'corrald.adminDisabled'
+    case 'agy_not_installed':
+      return 'newAgent.agyAcpReason.agyNotInstalled'
+    case 'agy_acp_unsupported':
+      return 'newAgent.agyAcpReason.agyAcpUnsupported'
+    default:
+      return 'newAgent.agyAcpReason.unavailable'
+  }
 }
 
 // Normalizes a raw /agent-launch-info response in one place: any empty, null,
@@ -2440,4 +2594,344 @@ export function isInteractiveEnterTarget(
   if (!el || typeof el.closest !== 'function') return false
   return Boolean(el.closest(INTERACTIVE_ENTER_SELECTOR))
 }
+
+// --- Pure-shell discovered herdr/tmux sessions in NewAgent session selector ---
+
+export const DISCOVERED_SHELL_PREFIX = '__corral_discovered_shell__:'
+
+export interface DiscoveredShellLike {
+  host_id: number
+  host_name: string
+  mux_kind: 'herdr' | 'tmux'
+  session_name: string
+  session_id?: string
+  socket_path?: string
+  attached_session_id?: string
+}
+
+export interface DiscoveredShellExistingSessionLike {
+  id: string
+  host_id: number
+  persistence?: 'none' | 'tmux' | 'herdr' | 'acp'
+  mux_session?: string
+  tmux_session_id?: string
+  tmux_socket?: string
+  meta?: { t: 'tmux'; session_id?: string; socket_path?: string } | { t: 'herdr' } | unknown
+}
+
+export type DiscoveredShellOpenChoice =
+  | { kind: 'herdr'; name: string }
+  | { kind: 'tmux'; name: string; session_id?: string; tmux_socket?: string }
+
+const DEFAULT_TMUX_SOCKET_RE = /^\/(?:private\/)?tmp\/tmux-[0-9]+\/default$/
+
+// Normalizes tmux socket paths for equivalence comparisons matching backend
+// `isDefaultTmuxSocketPath`: empty string and standard default tmux socket
+// paths (/tmp/tmux-<uid>/default or /private/tmp/tmux-<uid>/default) normalize
+// to "", while custom socket paths remain strictly isolated.
+export function normalizeComparableTmuxSocket(sock?: string | null): string {
+  const s = (sock ?? '').trim()
+  if (!s || DEFAULT_TMUX_SOCKET_RE.test(s)) return ''
+  return s
+}
+
+function normalizeHerdrSessionName(name?: string): string {
+  const s = (name ?? '').trim()
+  return s === '' || s === 'default' ? '' : s
+}
+
+export function isDiscoveredShellChoice(v: string): boolean {
+  return v.startsWith(DISCOVERED_SHELL_PREFIX)
+}
+
+export function discoveredShellOptionValue(sh: DiscoveredShellLike): string {
+  const sock = sh.mux_kind === 'tmux' ? normalizeComparableTmuxSocket(sh.socket_path) : (sh.socket_path ?? '')
+  const identity =
+    sh.mux_kind === 'tmux'
+      ? sh.session_id || sh.session_name
+      : normalizeHerdrSessionName(sh.session_name)
+  return `${DISCOVERED_SHELL_PREFIX}${sh.host_id}|${sh.mux_kind}|${sock}|${identity}`
+}
+
+export function buildDiscoveredShellOpenChoice(sh: DiscoveredShellLike): DiscoveredShellOpenChoice {
+  if (sh.mux_kind === 'herdr') {
+    return { kind: 'herdr', name: normalizeHerdrSessionName(sh.session_name) }
+  }
+  return {
+    kind: 'tmux',
+    name: sh.session_name,
+    ...(sh.session_id ? { session_id: sh.session_id } : {}),
+    ...(sh.socket_path ? { tmux_socket: sh.socket_path } : {}),
+  }
+}
+
+function existingSessionMatchesDiscoveredShell(
+  s: DiscoveredShellExistingSessionLike,
+  sh: DiscoveredShellLike,
+): boolean {
+  if (s.host_id !== sh.host_id || s.persistence !== sh.mux_kind) return false
+  if (sh.mux_kind === 'herdr') {
+    return normalizeHerdrSessionName(s.mux_session) === normalizeHerdrSessionName(sh.session_name)
+  }
+  const metaTmux =
+    s.meta && typeof s.meta === 'object' && 't' in s.meta && (s.meta as { t?: unknown }).t === 'tmux'
+      ? (s.meta as { session_id?: string; socket_path?: string })
+      : undefined
+  const sSock = normalizeComparableTmuxSocket(metaTmux?.socket_path || s.tmux_socket)
+  const shSock = normalizeComparableTmuxSocket(sh.socket_path)
+  if (sSock !== shSock) return false
+  const sTmuxId = (s.tmux_session_id || metaTmux?.session_id || '').trim()
+  const shTmuxId = (sh.session_id || '').trim()
+  if (shTmuxId && sTmuxId) return shTmuxId === sTmuxId
+  return !!sh.session_name && (s.mux_session ?? '') === sh.session_name
+}
+
+export function findExistingSessionForDiscoveredShell<S extends DiscoveredShellExistingSessionLike>(
+  sessions: readonly S[],
+  shell: DiscoveredShellLike | null | undefined,
+): S | undefined {
+  if (!shell) return undefined
+  return sessions.find((s) => existingSessionMatchesDiscoveredShell(s, shell))
+}
+
+export function filterAttachableDiscoveredShells<T extends DiscoveredShellLike>(
+  shells: readonly T[],
+  existingSessions: readonly DiscoveredShellExistingSessionLike[],
+  opts?: { hostLock?: number; eligibleHostIds?: ReadonlySet<number> },
+): T[] {
+  const seen = new Set<string>()
+  const out: T[] = []
+  for (const sh of shells) {
+    if (!sh || sh.host_id <= 0) continue
+    if (sh.mux_kind !== 'herdr' && sh.mux_kind !== 'tmux') continue
+    if (sh.attached_session_id) continue
+    if (opts?.hostLock && sh.host_id !== opts.hostLock) continue
+    if (opts?.eligibleHostIds && opts.eligibleHostIds.size > 0 && !opts.eligibleHostIds.has(sh.host_id)) continue
+    if (existingSessions.some((s) => existingSessionMatchesDiscoveredShell(s, sh))) continue
+    const val = discoveredShellOptionValue(sh)
+    if (seen.has(val)) continue
+    seen.add(val)
+    out.push(sh)
+  }
+  return out
+}
+
+export function findMatchingDiscoveredShellForName<T extends DiscoveredShellLike>(
+  shells: readonly T[],
+  opts: { hostId: number; createKind: 'herdr_new' | 'tmux_new'; name: string; listedSocket?: string },
+): T | undefined {
+  const trimmed = opts.name.trim()
+  if (!trimmed || opts.hostId <= 0) return undefined
+  const wantKind: 'herdr' | 'tmux' = opts.createKind === 'tmux_new' ? 'tmux' : 'herdr'
+  const wantSock = wantKind === 'tmux' ? normalizeComparableTmuxSocket(opts.listedSocket) : ''
+  return shells.find((sh) => {
+    if (sh.host_id !== opts.hostId || sh.mux_kind !== wantKind) return false
+    if (wantKind === 'herdr') {
+      return normalizeHerdrSessionName(sh.session_name) === normalizeHerdrSessionName(trimmed)
+    }
+    if (normalizeComparableTmuxSocket(sh.socket_path) !== wantSock) return false
+    return sh.session_name === trimmed
+  })
+}
+
+// --- Change 08: Cross-host same-name repo path recommendation & startup stages ---
+
+export function extractRepoBasename(dir: string | null | undefined): string {
+  const raw = (dir ?? '').trim().replace(/\/+$/, '')
+  if (!raw || raw === '~' || raw === '/' || raw === '.') return ''
+  const idx = raw.lastIndexOf('/')
+  const seg = idx >= 0 ? raw.slice(idx + 1) : raw
+  if (!seg || seg === '~' || seg === '.' || seg === '..') return ''
+  return seg
+}
+
+// Strips common linked-worktree folder suffixes (e.g. "-wt-fix", ".wt-1",
+// "_worktree_abc") to yield a canonical secondary match key while never
+// conflating unrelated directories.
+export function stripWorktreeRepoSuffix(name: string): string {
+  const trimmed = name.trim()
+  if (!trimmed) return ''
+  const stripped = trimmed.replace(/(?:[-._](?:wt|worktree)(?:[-._][A-Za-z0-9._-]+)?)$/i, '')
+  return stripped || trimmed
+}
+
+function normalizeCrossHostDirKey(dir: string): string {
+  const trimmed = dir.trim()
+  if (trimmed === '/' || trimmed === '~/' || trimmed === '~') return trimmed
+  return trimmed.replace(/\/+$/, '')
+}
+
+// Finds candidate directories on a newly switched host whose repo basename
+// matches `prevDir` (exact basename first, then canonical worktree-stripped
+// basename). Returns `[]` if `targetDefaultDir` already matches `prevDir` so
+// we never nag redundantly and never silently overwrite single-host memory.
+export function findCrossHostMatchingDirs(
+  prevDir: string,
+  targetHostDirs: readonly string[],
+  targetDefaultDir: string,
+  limit = 4,
+): string[] {
+  const prevBase = extractRepoBasename(prevDir)
+  if (!prevBase) return []
+  const prevExact = prevBase.toLowerCase()
+  const prevCanon = stripWorktreeRepoSuffix(prevBase).toLowerCase()
+
+  const defBase = extractRepoBasename(targetDefaultDir)
+  if (defBase) {
+    const defExact = defBase.toLowerCase()
+    const defCanon = stripWorktreeRepoSuffix(defBase).toLowerCase()
+    if (defExact === prevExact || (prevCanon && defCanon === prevCanon)) {
+      return []
+    }
+  }
+
+  const defKey = normalizeCrossHostDirKey(targetDefaultDir)
+  const seen = new Set<string>()
+  const exactMatches: string[] = []
+  const canonRootMatches: string[] = []
+  const canonWtMatches: string[] = []
+
+  for (const cand of targetHostDirs) {
+    const trimmed = cand.trim()
+    if (!trimmed) continue
+    const normKey = normalizeCrossHostDirKey(trimmed)
+    if (!normKey || normKey === defKey || seen.has(normKey)) continue
+    const candBase = extractRepoBasename(trimmed)
+    if (!candBase) continue
+    const candExact = candBase.toLowerCase()
+    const candCanon = stripWorktreeRepoSuffix(candBase).toLowerCase()
+    if (candExact === prevExact) {
+      seen.add(normKey)
+      exactMatches.push(trimmed)
+    } else if (prevCanon && candExact === prevCanon) {
+      seen.add(normKey)
+      canonRootMatches.push(trimmed)
+    } else if (prevCanon && candCanon === prevCanon) {
+      seen.add(normKey)
+      canonWtMatches.push(trimmed)
+    }
+  }
+
+  return [...exactMatches, ...canonRootMatches, ...canonWtMatches].slice(0, Math.max(1, limit))
+}
+
+// Resolves a quiet target-path hint for each host option inside the host/session
+// selector using strictly local cached directories (zero extra SSH calls).
+export function resolveHostOptionDirHint(
+  currentDir: string,
+  hostDirs: readonly string[],
+  hostDefaultDir: string,
+): { path: string; matched: boolean } {
+  const curBase = extractRepoBasename(currentDir)
+  if (curBase) {
+    const curExact = curBase.toLowerCase()
+    const curCanon = stripWorktreeRepoSuffix(curBase).toLowerCase()
+    let canonRootHit = ''
+    let canonWtHit = ''
+    for (const d of hostDirs) {
+      const trimmed = d.trim()
+      if (!trimmed) continue
+      const b = extractRepoBasename(trimmed)
+      if (!b) continue
+      const be = b.toLowerCase()
+      if (be === curExact) return { path: trimmed, matched: true }
+      if (!canonRootHit && curCanon && be === curCanon) {
+        canonRootHit = trimmed
+      } else if (!canonWtHit && curCanon && stripWorktreeRepoSuffix(b).toLowerCase() === curCanon) {
+        canonWtHit = trimmed
+      }
+    }
+    if (canonRootHit) return { path: canonRootHit, matched: true }
+    if (canonWtHit) return { path: canonWtHit, matched: true }
+  }
+  const def = hostDefaultDir.trim()
+  return { path: def || '~/', matched: false }
+}
+
+export type NewAgentLaunchPhase = 'idle' | 'preflight' | 'worktree' | 'launch'
+
+export type NewAgentStageLabelKey =
+  | 'newAgent.stage.checkDir'
+  | 'newAgent.stage.createWorktree'
+  | 'newAgent.stage.startProcess'
+  | 'newAgent.stage.checkingResult'
+
+export interface NewAgentLaunchStageItem {
+  id: 'preflight' | 'worktree' | 'launch'
+  labelKey: NewAgentStageLabelKey
+  state: 'done' | 'active' | 'pending'
+}
+
+// Derives the honest multi-stage progress steps while launching an agent.
+// Stage 2 ("createWorktree") is shown ONLY when `worktree === true`.
+// When `checkingUncertain === true`, the final stage accurately switches to
+// "checkingResult" without falsely claiming delivery.
+export function resolveNewAgentLaunchStages(opts: {
+  busy: boolean
+  waitingPreflight?: boolean
+  checkingUncertain?: boolean
+  worktree: boolean
+  phase: NewAgentLaunchPhase
+}): NewAgentLaunchStageItem[] {
+  if (!opts.busy && !opts.waitingPreflight && !opts.checkingUncertain) {
+    return []
+  }
+  const activePhase: 'preflight' | 'worktree' | 'launch' = opts.checkingUncertain
+    ? 'launch'
+    : opts.waitingPreflight || opts.phase === 'preflight'
+      ? 'preflight'
+      : opts.phase === 'worktree' && opts.worktree
+        ? 'worktree'
+        : 'launch'
+
+  const stages: NewAgentLaunchStageItem[] = [
+    {
+      id: 'preflight',
+      labelKey: 'newAgent.stage.checkDir',
+      state: activePhase === 'preflight' ? 'active' : 'done',
+    },
+  ]
+  if (opts.worktree) {
+    stages.push({
+      id: 'worktree',
+      labelKey: 'newAgent.stage.createWorktree',
+      state:
+        activePhase === 'preflight'
+          ? 'pending'
+          : activePhase === 'worktree'
+            ? 'active'
+            : 'done',
+    })
+  }
+  stages.push({
+    id: 'launch',
+    labelKey: opts.checkingUncertain ? 'newAgent.stage.checkingResult' : 'newAgent.stage.startProcess',
+    state: activePhase === 'launch' ? 'active' : 'pending',
+  })
+  return stages
+}
+
+// Returns true only when the model's vendor mark is visually identical to the
+// harness brand mark (Claude Code + Claude family, Devin + Devin family), so
+// the closed split-chamber trigger avoids showing two identical logos side by side.
+export function isSameGlyphAsHarness(
+  kind: StartableAgentKind | null | undefined,
+  family: string | null | undefined,
+): boolean {
+  if (!kind || !family) return false
+  return (kind === 'claude' && family === 'claude') || (kind === 'devin' && family === 'devin')
+}
+
+// Decides whether the right chamber of the closed Harness + Model split-chamber
+// pill should render a ModelGlyph beside the model name. Only returns true when
+// a known model vendor family is resolved AND it differs from the harness mark.
+export function shouldShowDualModelGlyph(
+  kind: StartableAgentKind | null | undefined,
+  family: string | null | undefined,
+): boolean {
+  if (!kind || !family) return false
+  return !isSameGlyphAsHarness(kind, family)
+}
+
+
 

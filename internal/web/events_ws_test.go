@@ -379,7 +379,7 @@ func TestCorraldPushLatencyAndHotUpdateE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("session not found: %v", err)
 	}
-	sess.Persistence = "herdr"
+	sess.SetPersistence("herdr")
 	h.srv.herdrSocks.set(sessID, agents.herdrSock)
 
 	// Enable real corrald on this host.
@@ -693,7 +693,7 @@ func TestEventsAddedPIDsTriggersRelocateAndReadsNewLog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("session not found: %v", err)
 	}
-	sess.Persistence = "herdr"
+	sess.SetPersistence("herdr")
 	h.srv.herdrSocks.set(sessID, agents.herdrSock)
 
 	ws, _, err := dialEventsWS(t, h, admin, h.cfg.Origin())

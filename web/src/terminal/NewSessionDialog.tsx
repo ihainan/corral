@@ -101,7 +101,7 @@ export function NewTabDialog(p: { busyHost: number | null; onPick: (h: Host) => 
             className="btn btn-ghost"
             onClick={() => {
               p.onClose()
-              navigate('/')
+              navigate('/hosts')
             }}
           >
             {t('tabs.manage')}

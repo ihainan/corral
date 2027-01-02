@@ -178,6 +178,7 @@ export interface PaletteTabLike {
   split?: string
   focus?: 'primary' | 'secondary'
   preview?: boolean
+  pinned?: boolean
 }
 
 export interface PaletteRowRef {
@@ -193,7 +194,8 @@ export interface PaletteRowRef {
 export function resolveFocusedAgentKey(opts: {
   path: string
   search: string
-  wide700: boolean
+  wide760?: boolean
+  wide700?: boolean
   frontTab: PaletteTabLike | null
   rows: readonly PaletteRowRef[]
 }): string | null {
@@ -202,7 +204,8 @@ export function resolveFocusedAgentKey(opts: {
   const sParam = params.get('s')
   const paneParam = params.get('pane')
   const instParam = params.get('inst')?.trim() || ''
-  const { frontTab, wide700, rows } = opts
+  const { frontTab, rows } = opts
+  const isWide = opts.wide760 ?? opts.wide700 ?? false
 
   const tabRow = frontTab ? rows.find((r) => r.key === frontTab.key) : undefined
   const frontKeyInst =
@@ -228,7 +231,7 @@ export function resolveFocusedAgentKey(opts: {
           (!paneParam || paneParam === (frontTab.pane ?? '')) &&
           (!frontIsExited || !hasLiveMatchForUrl)
 
-  if (wide700 && frontTab && urlMatchesFront && frontTab.split && frontTab.focus === 'secondary') {
+  if (isWide && frontTab && urlMatchesFront && frontTab.split && frontTab.focus === 'secondary') {
     if (!rows.length || rows.some((r) => r.key === frontTab.split)) {
       return frontTab.split
     }
@@ -251,7 +254,7 @@ export function resolveFocusedAgentKey(opts: {
       rows.find((r) => r.s.id === sParam && (!paneParam || r.a.pane_id === paneParam))
     if (hit) return hit.key
   }
-  if (!wide700 && !sParam) return null
+  if (!isWide && !sParam) return null
   return frontTab?.key ?? null
 }
 
@@ -285,6 +288,9 @@ export function resolveInitialAgentSession(opts: {
     return { sid: opts.parentSessionId, hostMissing: false }
   }
   if (opts.initialSessionId) {
+    if (opts.initialSessionId.startsWith('__corral_discovered_shell__:')) {
+      return { sid: opts.initialSessionId, hostMissing: false }
+    }
     const exact = opts.herdrs.find(
       (s) => s.id === opts.initialSessionId && (!opts.initialHostId || s.host_id === opts.initialHostId),
     )
@@ -531,12 +537,18 @@ export function sortPaletteCommands<T extends PaletteCommandSortable>(
 export type PaletteAction =
   | { type: 'close-tab'; tabId?: string; targetKey?: string }
   | { type: 'close-other-tabs'; tabId?: string; targetKey?: string }
+  | { type: 'reopen-closed-tab' }
+  | { type: 'recent-tabs' }
+  | { type: 'keep-tab-open'; tabId?: string; targetKey?: string }
   | { type: 'pin-tab'; tabId?: string; targetKey?: string }
   | { type: 'unpin-tab'; tabId?: string; targetKey?: string }
   | { type: 'step-tab'; dir: -1 | 1 }
   | { type: 'toggle-split'; tabId?: string }
   | { type: 'focus-other-split' }
+  | { type: 'move-tab-to-new-window'; tabId?: string; targetKey?: string }
   | { type: 'open-dock'; tab: 'files' | 'changes'; toggle?: boolean; targetKey?: string }
+  | { type: 'toggle-dock'; targetKey?: string }
+  | { type: 'open-draft-tab' }
   | { type: 'toggle-term-view'; targetKey?: string }
   | { type: 'find-in-convo'; targetKey?: string }
   | { type: 'open-model'; targetKey?: string }
@@ -544,6 +556,7 @@ export type PaletteAction =
   | { type: 'fold-all'; targetKey?: string }
   | { type: 'export-markdown'; targetKey?: string }
   | { type: 'interrupt-agent'; targetKey?: string }
+  | { type: 'restart-agent'; targetKey?: string }
   | { type: 'open-keys-help'; targetKey?: string }
   | { type: 'term-files' }
   | { type: 'term-ports' }
@@ -678,3 +691,90 @@ export function splitShortcutCaps(label: string): string[] {
   if (rest) caps.push(rest)
   return caps
 }
+
+// --- Change 09: Global palette multi-select local agent filter chips ---
+
+export type PaletteAgentFilter = 'host' | 'project' | 'needs' | 'open'
+
+export interface PaletteAgentFilterItem {
+  key: string
+  hostId: number
+  cwd?: string
+  worktreeMainDir?: string
+  status?: string
+  lost?: boolean
+  exitAbnormal?: boolean
+  failed?: boolean | string
+  unreadDone?: boolean
+  isCurrent?: boolean
+  isOpen?: boolean
+}
+
+export interface PaletteAgentFilterContext {
+  currentHostId?: number | null
+  currentCwd?: string
+  currentWorktreeMainDir?: string
+  openTabKeys?: ReadonlySet<string>
+}
+
+export function normalizePaletteDir(dir?: string | null): string {
+  const trimmed = (dir ?? '').trim()
+  if (!trimmed) return ''
+  if (trimmed === '/' || trimmed === '~' || trimmed === '~/') return trimmed === '~/' ? '~' : trimmed
+  return trimmed.replace(/\/+$/, '')
+}
+
+function toFilterArray(
+  filters: ReadonlySet<PaletteAgentFilter> | readonly PaletteAgentFilter[],
+): readonly PaletteAgentFilter[] {
+  return Array.isArray(filters) ? filters : [...filters]
+}
+
+export function matchesPaletteAgentFilters(
+  item: PaletteAgentFilterItem,
+  filters: ReadonlySet<PaletteAgentFilter> | readonly PaletteAgentFilter[],
+  ctx: PaletteAgentFilterContext,
+): boolean {
+  const list = toFilterArray(filters)
+  if (list.length === 0) return true
+
+  for (const f of list) {
+    if (f === 'host') {
+      if (ctx.currentHostId == null || ctx.currentHostId <= 0) return false
+      if (item.hostId !== ctx.currentHostId) return false
+    } else if (f === 'project') {
+      const curCwd = normalizePaletteDir(ctx.currentCwd)
+      const curMain = normalizePaletteDir(ctx.currentWorktreeMainDir)
+      const curCluster = curMain || curCwd
+      if (!curCluster) return false
+      const itemCwd = normalizePaletteDir(item.cwd)
+      const itemMain = normalizePaletteDir(item.worktreeMainDir)
+      const itemCluster = itemMain || itemCwd
+      if (!itemCluster) return false
+      if (itemCwd !== curCwd && itemCluster !== curCluster) return false
+    } else if (f === 'needs') {
+      const needsAttention =
+        !item.lost &&
+        (item.status === 'blocked' ||
+          Boolean(item.exitAbnormal) ||
+          Boolean(item.failed) ||
+          Boolean(item.unreadDone))
+      if (!needsAttention) return false
+    } else if (f === 'open') {
+      const opened = Boolean(item.isCurrent || item.isOpen || ctx.openTabKeys?.has(item.key))
+      if (!opened) return false
+    }
+  }
+  return true
+}
+
+export function filterPaletteAgents<T extends PaletteAgentFilterItem>(
+  items: readonly T[],
+  filters: ReadonlySet<PaletteAgentFilter> | readonly PaletteAgentFilter[],
+  ctx: PaletteAgentFilterContext,
+): T[] {
+  const list = toFilterArray(filters)
+  if (list.length === 0) return [...items]
+  return items.filter((item) => matchesPaletteAgentFilters(item, list, ctx))
+}
+

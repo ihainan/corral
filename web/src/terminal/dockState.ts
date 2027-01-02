@@ -1,9 +1,9 @@
-// Pure state persistence helpers for the right-hand session dock panel.
+// Pure state persistence helpers for the right-hand session context dock panel.
 // Kept free of React/DOM imports so Node test scripts can test storage
-// migration directly (e.g. legacy tab: 'terminal' falling back to 'info').
+// persistence and tab normalization directly.
 
-export type DockTab = 'info' | 'changes' | 'files'
-export const DOCK_TABS: readonly DockTab[] = ['info', 'changes', 'files']
+export type DockTab = 'changes' | 'files' | 'terminal' | 'info'
+export const DOCK_TABS: readonly DockTab[] = ['changes', 'files', 'terminal', 'info']
 
 export const DOCK_W = { min: 320, max: 720, at: 420 } as const
 
@@ -17,7 +17,7 @@ export type DockKept = {
 const KEY = 'corral.dock'
 
 export function normalizeDockTab(tab: unknown): DockTab {
-  return typeof tab === 'string' && (DOCK_TABS as readonly string[]).includes(tab) ? (tab as DockTab) : 'info'
+  return typeof tab === 'string' && (DOCK_TABS as readonly string[]).includes(tab) ? (tab as DockTab) : 'changes'
 }
 
 export function parseDockKept(raw: string | null): DockKept {
@@ -30,7 +30,7 @@ export function parseDockKept(raw: string | null): DockKept {
       big: v?.big === true,
     }
   } catch {
-    return { open: false, tab: 'info', width: DOCK_W.at, big: false }
+    return { open: false, tab: 'changes', width: DOCK_W.at, big: false }
   }
 }
 
@@ -39,7 +39,7 @@ export function dockKept(storage?: Pick<Storage, 'getItem'>): DockKept {
     const st = storage ?? (typeof localStorage !== 'undefined' ? localStorage : undefined)
     return parseDockKept(st ? st.getItem(KEY) : null)
   } catch {
-    return { open: false, tab: 'info', width: DOCK_W.at, big: false }
+    return { open: false, tab: 'changes', width: DOCK_W.at, big: false }
   }
 }
 

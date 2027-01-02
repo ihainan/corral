@@ -33,12 +33,13 @@ import (
 )
 
 type herdrAgent struct {
-	PaneID string `json:"pane_id"`
-	Agent  string `json:"agent"`
-	Name   string `json:"name,omitempty"` // herdr agent name (from `herdr agent start <name>`)
-	Status string `json:"status"`
-	Title  string `json:"title"`
-	Cwd    string `json:"cwd"`
+	PaneID       string `json:"pane_id"`
+	Agent        string `json:"agent"`
+	AgyTransport string `json:"agy_transport,omitempty"`
+	Name         string `json:"name,omitempty"` // herdr agent name (from `herdr agent start <name>`)
+	Status       string `json:"status"`
+	Title        string `json:"title"`
+	Cwd          string `json:"cwd"`
 	// Session is the agent's own id of what runs there (Claude Code's
 	// session id), as herdr's integration reports it, when it does.
 	Session string `json:"session,omitempty"`
@@ -89,6 +90,10 @@ type herdrAgent struct {
 	// Mark: which status of herdr's this is (see statusMark); the gateway's
 	// own, not sent.
 	Mark string `json:"-"`
+	// TurnMark is the public canonical turn identifier matching
+	// inbox_deliveries.turn_mark ("TerminalID#StateSeq", "seq:<N>",
+	// "<procID>#<codexTurnMark>", or "exit:<instanceID>").
+	TurnMark string `json:"turn_mark,omitempty"`
 	// For a Codex: BareTitle, its title names only where it runs (or
 	// nothing); ThreadTitle, its thread's name — out of its title, or, the
 	// title bare, as Codex's database has it (see codexTitler). "" where
@@ -113,6 +118,12 @@ type herdrAgent struct {
 	// ("approve", "question", "plan", "confirm", "relogin", "waiting") matching
 	// the shared askTextData.json table; "" when not yet read.
 	WaitKind string `json:"wait_kind,omitempty"`
+	// WaitSummary: sanitized single-paragraph plain-text preview (<= 220 runes)
+	// of what a blocked agent is asking or waiting to approve.
+	WaitSummary string `json:"wait_summary,omitempty"`
+	// LastSummary: sanitized single-paragraph plain-text preview (<= 220 runes)
+	// of the agent's latest completed turn reply or error.
+	LastSummary string `json:"last_summary,omitempty"`
 	// Interrupted: true when the pane's latest ended turn was interrupted by
 	// the user so the sidebar and header show "已中断" instead of "已完成".
 	Interrupted bool `json:"interrupted,omitempty"`
@@ -136,6 +147,9 @@ type herdrAgent struct {
 	// to lie inside a linked git worktree (omitted for main checkouts, non-repos,
 	// or while unknown).
 	Worktree *agentWorktree `json:"worktree,omitempty"`
+	// GitLanded carries the local-only (zero-network) git landed classification
+	// for Cwd ("dirty" | "ahead" | "landed" | "unknown"), populated by HostObserver.
+	GitLanded *GitLandedInfo `json:"git_landed,omitempty"`
 }
 
 // statusMark names a pane's status as herdr counts them: its terminal and
@@ -191,8 +205,9 @@ type herdrSummary struct {
 	// Keys: the bindings of herdr.KeyNames the host's config.toml sets
 	// (read when the watch began), for the shortcut panel's keys; until
 	// read, or if it could not be, KeysUnknown (none are pressed then).
-	Keys        map[string]string `json:"keys,omitempty"`
-	KeysUnknown bool              `json:"keys_unknown,omitempty"`
+	Keys           map[string]string         `json:"keys,omitempty"`
+	KeysUnknown    bool                      `json:"keys_unknown,omitempty"`
+	GitLandedByCwd map[string]*GitLandedInfo `json:"git_landed_by_cwd,omitempty"`
 	// Internal snapshot metadata populated by summarize() for monotonic exit
 	// reconciliation (never serialized).
 	snapEventSeq    uint64
@@ -467,11 +482,18 @@ func summarize(session string, s *herdr.Snapshot, times *agentTimes, old bool, e
 			// showing the state text.)
 			bare = true
 		}
-		if !bare && agyTitleBare(p.Agent, p.Title, cwd) {
-			bare = true
+		if isAgyAgent(p.Agent) {
+			agThread, agBare := agyTitleParts(p.Agent, p.Title, cwd)
+			if agThread != "" && thread == "" {
+				thread = agThread
+			}
+			if agBare {
+				bare = true
+			}
 		}
+		sm := statusMark(p)
 		ag := herdrAgent{ThreadTitle: truncate(thread, 120), BareTitle: bare, PaneID: p.ID, Agent: p.Agent, Name: truncate(p.Name, 120), Status: p.AgentStatus, Title: truncate(p.Title, 120), Cwd: cwd, Session: agentSession(p), Since: paneSince(p, times, old),
-			Tab: p.TabID, TabLabel: truncate(tabs[p.TabID], 120), Tabs: tabCount[p.WorkspaceID], Label: truncate(named[p.ID], 120), Mark: statusMark(p)}
+			Tab: p.TabID, TabLabel: truncate(tabs[p.TabID], 120), Tabs: tabCount[p.WorkspaceID], Label: truncate(named[p.ID], 120), Mark: sm, TurnMark: opaqueTurnMark(sm)}
 		if trackExits {
 			ag.TerminalID = p.TerminalID
 		}
@@ -514,7 +536,96 @@ func summarize(session string, s *herdr.Snapshot, times *agentTimes, old bool, e
 	return out
 }
 
+var (
+	agyNonInterSubcmds = map[string]bool{
+		"acp": true, "agent": true, "agents": true, "changelog": true,
+		"help": true, "install": true, "mcp": true, "mic-serve": true,
+		"models": true, "plugin": true, "plugins": true,
+		"remote-control": true, "update": true,
+	}
+	agyFlagTakesArg = map[string]bool{
+		"-i": true, "--prompt-interactive": true, "--add-dir": true, "--agent": true,
+		"--conversation": true, "--effort": true, "--input-format": true,
+		"--json-schema": true, "--log-file": true, "--mode": true, "--model": true,
+		"--output-format": true, "--print-timeout": true, "--project": true, "--settings": true,
+	}
+)
+
+// extractPinnedAgyConversationFromTitle extracts the normalized lowercase 36-char
+// conversation UUID from an interactive agy pane title such as
+// "agy --conversation <uuid>" or "agy --conversation=<uuid>". Returns "" for
+// aswap wrappers, non-interactive invocations (-p/--print/--prompt or
+// subcommands), flags after "--", or custom titles.
+func extractPinnedAgyConversationFromTitle(title string) string {
+	s := strings.TrimSpace(strings.TrimLeftFunc(title, func(r rune) bool {
+		return unicode.IsSpace(r) || (r >= 0x2800 && r <= 0x28ff) || strings.ContainsRune("·✢✳✶✻✽*◐◑◒◓○●◌", r)
+	}))
+	if s == "" {
+		return ""
+	}
+	fields := strings.Fields(s)
+	if len(fields) < 2 {
+		return ""
+	}
+	low0 := strings.ToLower(fields[0])
+	isAgyCmd := low0 == "agy" || low0 == "antigravity" ||
+		(strings.HasPrefix(low0, "/") && (strings.HasSuffix(low0, "/agy") || strings.HasSuffix(low0, "/antigravity")))
+	if !isAgyCmd {
+		return ""
+	}
+	var pinned string
+	skipVal := false
+	for i := 1; i < len(fields); i++ {
+		tok := fields[i]
+		if skipVal {
+			skipVal = false
+			continue
+		}
+		if tok == "--" {
+			break
+		}
+		low := strings.ToLower(tok)
+		if low == "-p" || low == "--print" || low == "--prompt" ||
+			strings.HasPrefix(low, "--print=") || strings.HasPrefix(low, "--prompt=") {
+			return ""
+		}
+		if strings.HasPrefix(low, "--conversation=") {
+			val := strings.Trim(tok[len("--conversation="):], `"'`)
+			if convoUUID.MatchString(val) {
+				pinned = strings.ToLower(val)
+			}
+			continue
+		}
+		if low == "--conversation" {
+			if i+1 < len(fields) {
+				val := strings.Trim(fields[i+1], `"'`)
+				if convoUUID.MatchString(val) {
+					pinned = strings.ToLower(val)
+				}
+				skipVal = true
+			}
+			continue
+		}
+		if agyFlagTakesArg[low] {
+			skipVal = true
+			continue
+		}
+		if strings.HasPrefix(tok, "-") {
+			continue
+		}
+		if agyNonInterSubcmds[low] {
+			return ""
+		}
+	}
+	return pinned
+}
+
 func agentSession(p herdr.Pane) string {
+	if !p.Exited && p.AgentStatus != "exited" && isAgyAgent(p.Agent) {
+		if pinned := extractPinnedAgyConversationFromTitle(p.Title); pinned != "" {
+			return pinned
+		}
+	}
 	if p.AgentSession == nil || len(p.AgentSession.Value) > 128 || !herdrSessionOK(p.Agent, p.AgentSession.Source, p.AgentSession.Agent, p.AgentSession.Value) {
 		return ""
 	}
@@ -764,6 +875,18 @@ func (h *herdrSockets) setExitScope(sessionID string, ownerID, hostID int64, ser
 	t.scope.serverKey = serverKey
 	t.scope.muxSession = muxSession
 	h.mu.Unlock()
+}
+
+func (h *herdrSockets) exitServerKey(sessionID string) string {
+	if h == nil || sessionID == "" {
+		return ""
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if t := h.exitTrack[sessionID]; t != nil {
+		return t.scope.serverKey
+	}
+	return ""
 }
 
 func (t *herdrExitTracker) allocRoundLocked(minRound int64) int64 {
@@ -1162,6 +1285,25 @@ func (h *herdrSockets) recordExitEvent(s *Server, sessionID, paneID, termID stri
 
 	h.mu.Lock()
 	t := h.trackerLocked(sessionID)
+	var activePID int64
+	if termID != "" {
+		if act := t.active["term:"+termID]; act != nil {
+			activePID = act.procPID
+		}
+	} else if mapped, ok := t.paneToStable[paneID]; ok {
+		if act := t.active[mapped]; act != nil {
+			activePID = act.procPID
+		}
+	}
+	if s != nil && s.isIntentionalRestart(t.scope.ownerID, t.scope.hostID, t.scope.serverKey, paneID, activePID) {
+		if termID != "" {
+			delete(t.active, "term:"+termID)
+		} else if mapped, ok := t.paneToStable[paneID]; ok {
+			delete(t.active, mapped)
+		}
+		h.mu.Unlock()
+		return
+	}
 	t.eventSeq++
 	seq := t.eventSeq
 
@@ -1579,6 +1721,7 @@ func (h *herdrSockets) applyExitSeen(s *Server, sessionID string, sum *herdrSumm
 					continue
 				}
 				a.Round = ex.round
+				a.TurnMark = "exit:" + a.InstanceID
 				a.ExitCode = cloneIntPtr(ex.code)
 				a.ExitSignal = ex.signal
 				a.ExitAbnormal = ex.abnormal
@@ -1700,6 +1843,17 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 		sc := t.scope
 		loadScope = &sc
 	}
+	var agyTitlers []*agyTitler
+	if h.agyTitles != nil {
+		if at := h.agyTitles[sessionID]; at != nil {
+			agyTitlers = append(agyTitlers, at)
+		}
+		for _, psid := range peerSessions {
+			if at := h.agyTitles[psid]; at != nil {
+				agyTitlers = append(agyTitlers, at)
+			}
+		}
+	}
 	h.mu.Unlock()
 
 	if loadScope != nil && s != nil {
@@ -1774,18 +1928,44 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 			}
 		}
 	}
-	lookupProc := func(paneID, termID string) (int64, int64) {
-		if paneProcs == nil {
-			return 0, 0
+	var agyPaneProcs map[string]herdrPaneProcInfo
+	for _, at := range agyTitlers {
+		am := at.snapshotProcs()
+		if len(am) == 0 {
+			continue
 		}
-		pi, ok := paneProcs[paneID]
-		if !ok || pi.pid <= 0 || pi.start <= 0 {
-			return 0, 0
+		if agyPaneProcs == nil {
+			agyPaneProcs = map[string]herdrPaneProcInfo{}
 		}
-		if termID != "" && pi.termID != "" && sanitizeTermID(termID) != sanitizeTermID(pi.termID) {
-			return 0, 0
+		for paneID, pi := range am {
+			if cur, exists := agyPaneProcs[paneID]; !exists || cur.pid <= 0 || cur.start <= 0 {
+				if pi.pid > 0 && pi.start > 0 {
+					agyPaneProcs[paneID] = pi
+				}
+			}
 		}
-		return pi.pid, pi.start
+	}
+	lookupProc := func(paneID, termID, agent, session string) (int64, int64) {
+		if paneProcs != nil {
+			if pi, ok := paneProcs[paneID]; ok && pi.pid > 0 && pi.start > 0 {
+				if termID == "" || pi.termID == "" || sanitizeTermID(termID) == sanitizeTermID(pi.termID) {
+					return pi.pid, pi.start
+				}
+			}
+		}
+		if agyPaneProcs != nil && isAgyAgent(agent) {
+			if pi, ok := agyPaneProcs[paneID]; ok && pi.pid > 0 && pi.start > 0 {
+				if termID == "" || pi.termID == "" || sanitizeTermID(termID) == sanitizeTermID(pi.termID) {
+					if pi.sid != "" {
+						if wantSID := normalizeSessionID(session); wantSID != "" && pi.sid != wantSID {
+							return 0, 0
+						}
+					}
+					return pi.pid, pi.start
+				}
+			}
+		}
+		return 0, 0
 	}
 
 	var toPersist []store.ExitedAgent
@@ -1825,6 +2005,14 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 		keptAgents := ws.Agents[:0]
 		for j := range ws.Agents {
 			a := ws.Agents[j]
+			// When a live interactive agy pane explicitly pins --conversation <uuid>
+			// in its terminal title, keep a.Session bound to that UUID so transient
+			// child subagent .lock FD or codex-review blips cannot cause false exits.
+			if !a.Exited && isAgyAgent(a.Agent) {
+				if pinnedSID := extractPinnedAgyConversationFromTitle(a.Title); pinnedSID != "" && a.Session != pinnedSID {
+					a.Session = pinnedSID
+				}
+			}
 			// Preserve moved pane identity even when herdr does not report terminal_id.
 			var stable string
 			if tid := sanitizeTermID(a.TerminalID); tid != "" {
@@ -1852,7 +2040,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 			// the exact same stable pane and NOT a demonstrably distinct live
 			// process/session/agent, do NOT treat this stale live agent as newly started (R3-4).
 			if !a.Exited && hasSnapEvSeq {
-				livePID, liveStart := lookupProc(a.PaneID, a.TerminalID)
+				livePID, liveStart := lookupProc(a.PaneID, a.TerminalID, a.Agent, a.Session)
 				liveSess := normalizeSessionID(a.Session)
 				var newerExit *herdrExitedInst
 				for _, ex := range t.exited {
@@ -1879,6 +2067,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 				}
 				if newerExit != nil {
 					a.InstanceID = newerExit.instanceID
+					a.TurnMark = "exit:" + newerExit.instanceID
 					a.Exited = true
 					a.ExitCode = cloneIntPtr(newerExit.code)
 					a.ExitSignal = newerExit.signal
@@ -1908,7 +2097,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 				// Early exit event arrived for this pane before we had a snapshot of it.
 				wasActive := a.Status == herdr.StatusWorking || a.Status == herdr.StatusBlocked
 				abnormal, failKind, conf := classifyAgentExitDetailed(pend.code, pend.signal, pend.reason, wasActive)
-				procPID, procStart := lookupProc(a.PaneID, a.TerminalID)
+				procPID, procStart := lookupProc(a.PaneID, a.TerminalID, a.Agent, a.Session)
 				instID := t.computeInstanceIDLocked(s, sessionID, stable, procPID, procStart, a.Agent, a.Session)
 				if t.evicted[instID] > 0 {
 					continue
@@ -1923,6 +2112,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 					toPersist = append(toPersist, t.toStoreRecordLocked(ex))
 				}
 				a.InstanceID = ex.instanceID
+				a.TurnMark = "exit:" + ex.instanceID
 				a.Exited = true
 				a.ExitCode = cloneIntPtr(ex.code)
 				a.ExitSignal = ex.signal
@@ -2016,6 +2206,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 					toPersist = append(toPersist, t.toStoreRecordLocked(ex))
 				}
 				a.InstanceID = ex.instanceID
+				a.TurnMark = "exit:" + ex.instanceID
 				a.Exited = true
 				a.ExitCode = cloneIntPtr(ex.code)
 				a.ExitSignal = ex.signal
@@ -2045,7 +2236,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 			liveStable[stable] = true
 			delete(t.returnedToShell, stable)
 			t.clearDeadSuppressedLocked(t.scope.serviceBootID, stable)
-			procPID, procStart := lookupProc(a.PaneID, a.TerminalID)
+			procPID, procStart := lookupProc(a.PaneID, a.TerminalID, a.Agent, a.Session)
 			act := t.active[stable]
 			nextInstID := t.computeLiveInstanceIDLocked(s, sessionID, stable, procPID, procStart, a.Agent, a.Session, act)
 			sameProcess := false
@@ -2080,17 +2271,19 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 			if act == nil || !sameProcess {
 				// A different agent/process took over the same terminal directly: finalize the previous one.
 				if act != nil {
-					wasActive := act.status == herdr.StatusWorking || act.status == herdr.StatusBlocked
-					abnormal, failKind, conf := classifyAgentExitDetailed(nil, "", "", wasActive)
-					agCopy := act.lastAgent
-					ex, changed := t.mergeExitLocked(
-						act.instanceID, stable, act.procPID, act.procStart, act.paneID, act.terminalID,
-						act.wsID, act.wsLabel, act.wsNum, &agCopy,
-						nil, "", "", abnormal, failKind, conf, "herdr:inferred",
-						t.eventSeq, paneMinRound(act.paneID, act.round), nowMs, true,
-					)
-					if changed && t.scope.ownerID > 0 && t.scope.hostID > 0 {
-						toPersist = append(toPersist, t.toStoreRecordLocked(ex))
+					if s == nil || !s.isIntentionalRestart(t.scope.ownerID, t.scope.hostID, t.scope.serverKey, act.paneID, act.procPID) {
+						wasActive := act.status == herdr.StatusWorking || act.status == herdr.StatusBlocked
+						abnormal, failKind, conf := classifyAgentExitDetailed(nil, "", "", wasActive)
+						agCopy := act.lastAgent
+						ex, changed := t.mergeExitLocked(
+							act.instanceID, stable, act.procPID, act.procStart, act.paneID, act.terminalID,
+							act.wsID, act.wsLabel, act.wsNum, &agCopy,
+							nil, "", "", abnormal, failKind, conf, "herdr:inferred",
+							t.eventSeq, paneMinRound(act.paneID, act.round), nowMs, true,
+						)
+						if changed && t.scope.ownerID > 0 && t.scope.hostID > 0 {
+							toPersist = append(toPersist, t.toStoreRecordLocked(ex))
+						}
 					}
 					// Recompute nextInstID now that act.instanceID is in t.exited (in case no PID/session).
 					nextInstID = t.computeLiveInstanceIDLocked(s, sessionID, stable, procPID, procStart, a.Agent, a.Session, nil)
@@ -2142,6 +2335,9 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 				continue
 			}
 			delete(t.active, stable)
+			if s != nil && s.isIntentionalRestart(t.scope.ownerID, t.scope.hostID, t.scope.serverKey, act.paneID, act.procPID) {
+				continue
+			}
 			retShell := shellStable[stable] || shellStable["pane:"+act.paneID]
 			if retShell {
 				t.returnedToShell[stable] = true
@@ -3180,12 +3376,13 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 	// The bindings are read beside the watch, not before it: a slow host
 	// holds up no summary. The last summary sent goes again with them.
 	var (
-		mu         sync.Mutex
-		last       *herdrSummary
-		keys       map[string]string
-		keysRead   bool
-		scanSeq    uint64
-		fgInputSeq uint64
+		mu          sync.Mutex
+		last        *herdrSummary
+		keys        map[string]string
+		keysRead    bool
+		scanSeq     uint64
+		fgInputSeq  uint64
+		focusedDone = newHerdrFocusedDoneTracker()
 	)
 	acct := s.hostAccountOf(ctx, sess.OwnerID, sess.HostID, h)
 	alertPrefix := corraldAlertPrefix(sess.OwnerID, acct, socket)
@@ -3197,6 +3394,25 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 		sum.AlertTagPrefix = alertPrefix
 		sum.Keys, sum.KeysUnknown = keys, !keysRead
 		last = &sum
+		// Capture real pre-withSeen status and herdr statusMark BEFORE
+		// rounds.withSeen projects seen StatusDone into StatusIdle.
+		rawStatusByPane := make(map[string]string)
+		rawMarkByPane := make(map[string]string)
+		skipDeliveryByPane := make(map[string]bool)
+		for _, ws := range sum.Workspaces {
+			for _, ag := range ws.Agents {
+				if ag.PaneID == "" || ag.Exited {
+					continue
+				}
+				rawStatusByPane[ag.PaneID] = ag.Status
+				if ag.Mark != "" {
+					rawMarkByPane[ag.PaneID] = opaqueTurnMark(ag.Mark)
+				}
+				if ag.Status == herdr.StatusDone && rounds.isPriorSeenOrSuppressed(ag.PaneID, ag.Round, ag.Session, ag.Mark) {
+					skipDeliveryByPane[ag.PaneID] = true
+				}
+			}
+		}
 		told := rounds.withSeen(sum)
 		if s.exitedAgentsEnabled() {
 			s.herdrSocks.applyExitSeen(s, sess.ID, &told)
@@ -3211,8 +3427,66 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 		lineage.decorate(&told)
 		waitKinds.decorate(&told)
 		s.agentWorktrees.decorateWorkspaces(sess.OwnerID, sess.HostID, told.Workspaces)
+
+		// Herdr emits working/blocked -> idle (skipping StatusDone) for its
+		// internal FocusedPane. Promote those confirmed non-interrupted
+		// transitions into real Inbox v2 deliveries without fabricating cards
+		// for initial static idle panes.
+		var focusedCompletedPanes map[string]string
+		for _, ws := range told.Workspaces {
+			for _, ag := range ws.Agents {
+				if ag.Exited || ag.PaneID == "" || ag.Status != herdr.StatusIdle {
+					continue
+				}
+				if mk, ok := focusedDone.consume(ag.PaneID); ok {
+					if !ag.Interrupted && !rounds.isPriorSeenOrSuppressed(ag.PaneID, ag.Round, ag.Session, ag.Mark) {
+						rawStatusByPane[ag.PaneID] = herdr.StatusDone
+						if mk != "" && mk != "__wm__" && rawMarkByPane[ag.PaneID] == "" {
+							rawMarkByPane[ag.PaneID] = mk
+						}
+						if focusedCompletedPanes == nil {
+							focusedCompletedPanes = make(map[string]string)
+						}
+						focusedCompletedPanes[ag.PaneID] = ag.Session
+					}
+				}
+			}
+		}
+
+		inboxServer := sess.Info().InboxServerKey
+		if inboxServer == "" {
+			inboxServer = term.CanonicalMuxServerKey(store.PersistHerdr, socket, name, "", "")
+		}
+		sourceLabel := sess.Info().SourceLabel
+		if sourceLabel == "" && name != "" {
+			sourceLabel = "herdr:" + name
+		}
+		resolvedMarks := s.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+			OwnerID:             sess.OwnerID,
+			HostID:              sess.HostID,
+			Server:              inboxServer,
+			SourceLabel:         sourceLabel,
+			SourceKind:          "herdr",
+			AllowBaseline:       true,
+			Workspaces:          told.Workspaces,
+			RawStatusByPane:     rawStatusByPane,
+			RawMarkByPane:       rawMarkByPane,
+			SkipDeliveryByPane:  skipDeliveryByPane,
+			GitLandedByCwd:      told.GitLandedByCwd,
+			CachedSummaryByPane: s.collectCachedConvoSummaries(sess, told.Workspaces),
+			OnCreatedWithoutSummary: func(ag herdrAgent, resolvedTurnMark string) {
+				s.scheduleInboxDeliverySummaryBackfill(sess, ag, resolvedTurnMark)
+			},
+		})
+		for paneID, agentSess := range focusedCompletedPanes {
+			if s.paneWatched(sess.ID, paneID) {
+				s.syncInboxDeliveryReadFromSeen(ctx, sess, paneID, resolvedMarks[paneID], agentSess, "", false)
+			}
+		}
+		applyResolvedTurnMarksToWorkspaces(told.Workspaces, resolvedMarks)
 		if b, err := json.Marshal(told); err == nil {
 			sess.PublishMeta(b)
+			s.autoWakeSnoozedIfHardAsk(sess.OwnerID, sess.HostID, inboxServer, told.Workspaces)
 			semantic := semanticHerdrSummary(told)
 			if sb, serr := json.Marshal(semantic); serr == nil && !bytes.Equal(sb, lastPublished) {
 				lastPublished = append(lastPublished[:0], sb...)
@@ -3345,6 +3619,7 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 			if snap := latest(); snap != nil {
 				s.herdrSocks.setView(sess.ID, snap)
 			}
+			focusedDone.recordTransition(tr)
 			times.changed(tr.Pane.ID, tr.To)
 			trInfo := s.paneClaudeSession(sess, tr.Pane)
 			trSID := trInfo.Current
@@ -3721,9 +3996,13 @@ func (s *Server) herdrConn(w http.ResponseWriter, r *http.Request, ctx context.C
 // for discovery (or watch/session termination) before returning herdr_unavailable.
 func (s *Server) herdrSessionWait(w http.ResponseWriter, r *http.Request, wait time.Duration) (*term.Session, string) {
 	u := currentUser(r)
-	sess, err := s.terms.Get(u.ID, r.PathValue("id"))
+	sess, err := s.resolveWorkSession(u.ID, r.PathValue("id"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
+		return nil, ""
+	}
+	if sess.CurrentPersistence() == persistACP {
+		writeACPNoTerminal(w)
 		return nil, ""
 	}
 	if socket := s.herdrSocks.get(sess.ID); socket != "" && sess.State() == term.StateRunning {
@@ -3801,6 +4080,10 @@ var herdrUntargeted = map[string]bool{"unzoom": true, "zoom_toggle": true, "new_
 	"focus_left": true, "focus_right": true, "focus_up": true, "focus_down": true, "next_tab": true, "prev_tab": true, "new_workspace": true}
 
 func (s *Server) apiHerdrAction(w http.ResponseWriter, r *http.Request) {
+	if sess, err := s.resolveWorkSession(currentUser(r).ID, r.PathValue("id")); err == nil && sess.CurrentPersistence() == persistACP {
+		writeACPNoTerminal(w)
+		return
+	}
 	var b struct {
 		Action string `json:"action"`
 		Target string `json:"target"`
@@ -4366,6 +4649,7 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if sess.CurrentPersistence() == store.PersistTmux {
+		turnMarkBefore := s.tmuxWatch.currentTurnMark(sess.ID, pane)
 		marked, markedExited, markedInstID, err := s.tmuxWatch.markSeenRoundInst(r.Context(), sess, pane, round, session, instanceID)
 		if err != nil {
 			writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
@@ -4377,6 +4661,7 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 			} else {
 				s.onPaneMarkedSeen(sess, pane)
 			}
+			s.syncInboxDeliveryReadFromSeen(r.Context(), sess, pane, turnMarkBefore, session, markedInstID, markedExited)
 			s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"seen": marked})
@@ -4405,6 +4690,7 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 		if matchedExit {
 			if exitMarked {
 				s.onInstanceMarkedSeen(sess, pane, matchedInstID, true)
+				s.syncInboxDeliveryReadFromSeen(r.Context(), sess, pane, "", session, matchedInstID, true)
 				s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
 			}
 			writeJSON(w, http.StatusOK, map[string]bool{"seen": exitMarked})
@@ -4417,14 +4703,34 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	var turnMarkBefore string
+	if cur, ok := rs.current(pane); ok {
+		turnMarkBefore = opaqueTurnMark(cur.mark)
+		if session == "" {
+			session = cur.session
+		}
+	}
+	if turnMarkBefore == "" {
+		var env inboxMetaEnvelope
+		if json.Unmarshal(sess.Info().Meta, &env) == nil {
+			for _, ws := range env.Workspaces {
+				for _, ag := range ws.Agents {
+					if !ag.Exited && ag.PaneID == pane && ag.TurnMark != "" {
+						turnMarkBefore = ag.TurnMark
+						break
+					}
+				}
+			}
+		}
+	}
 	marked, wasHerdrDone, err := rs.markSeenWithSource(pane, round, session)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
 		return
 	}
 	if marked {
+		liveInst := instanceID
 		if s.exitedAgentsEnabled() {
-			liveInst := instanceID
 			if liveInst == "" {
 				liveInst = s.herdrSocks.liveInstanceID(sess.ID, pane)
 			}
@@ -4432,6 +4738,7 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 		} else {
 			s.onPaneMarkedSeen(sess, pane)
 		}
+		s.syncInboxDeliveryReadFromSeen(r.Context(), sess, pane, turnMarkBefore, session, liveInst, false)
 		s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
 		if wasHerdrDone {
 			go s.syncHerdrSeen(sess, socket, pane)
@@ -5008,7 +5315,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 
 var (
 	agyActiveItemsStripRe     = regexp.MustCompile(`(?i)^[ \t]*(?:[·•▸►▶●◐○◌⏳⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*)?(?:\d+\s+(?:background(?:\s+tasks?)?|running|active|task\(s\)|subagents?)\b|background\s+tasks?\b|running\s+background\b|active\s+tasks?\b|[↑↓]\s+\d+\s+more\b|ctrl\+b\b|shift\+tab\b|\?\s+for\s+shortcuts\b)`)
-	agyActiveItemsRowRe       = regexp.MustCompile(`(?i)^[ \t]*[●◐○◌▸►▶][ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|.*(?:\b(?:running|working|queued|in progress)\b|\(running\)|\(working\)))`)
+	agyActiveItemsRowRe       = regexp.MustCompile(`(?i)^(?:[ \t]*[●◐◑◒◓○◌▸►▶][ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|.*(?:\b(?:running|working|queued|in progress)\b|\(running\)|\(working\)))|(?:[ \t]+●|[ \t]*[◐◑◒◓○◌▸►▶])[ \t]+agent\((?:[^)\n]+\)|[^)\n]*(?:\.\.\.|…)[ \t]*$))`)
 	agyFooterStatusBarRe      = regexp.MustCompile(`(?i)(?:^|\s{2,})(?:auto|plan|accept[- ]edits|default)\s+·|(?:^|\s{2,})(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*\s+·\s+(?:none|low|medium|high|xhigh|max|extra)(?:[\s·]|$)|\besc\s+to\s+cancel\b|\bpress\s+(?:up|↑)\s+to\s+edit\s+queued\b|\balt\+m\s+to\s+send\s+immediately\b|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b|\bAI(?:\s+Credits)?:\s*[0-9][0-9,.\s%kKmM]*\b`)
 	agyFooterStatusPairHeadRe = regexp.MustCompile(`(?i)(?:^|\s{2,})(?:(?:auto|plan|accept[- ]edits|default)|(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*)\s+·\s*$`)
 	agyFooterStatusPairTailRe = regexp.MustCompile(`(?i)^\s*(?:none|low|medium|high|xhigh|max|extra)(?:[\s·].*)?$`)

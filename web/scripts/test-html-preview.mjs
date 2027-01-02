@@ -197,8 +197,11 @@ function loadTextPreview(hooks, { initialRead = null } = {}) {
     Eye: () => React.createElement('EyeIcon'),
     FileCode2: () => React.createElement('FileCode2Icon'),
     BookOpen: () => React.createElement('BookOpenIcon'),
+    Quote: () => React.createElement('QuoteIcon'),
     RotateCw: () => React.createElement('RotateCwIcon'),
     WrapText: () => React.createElement('WrapTextIcon'),
+    formatCodeSelectionQuote: () => '',
+    resolvePreviewSelectionQuote: () => null,
   }
   const mod = new Function(
     'env',
@@ -501,6 +504,54 @@ function loadTextPreview(hooks, { initialRead = null } = {}) {
   assert.match(css, /\.text-preview-dialog\.text-preview-docked\s*\{[^}]*container-type:\s*inline-size/, 'docked preview must declare inline-size container for narrow side panel wrapping')
   assert.match(css, /\.text-preview-docked\s+\.dlg-title\.is-one\s*\{[^}]*text-overflow:\s*ellipsis/, 'docked filename title must truncate with ellipsis')
   assert.match(css, /@container\s*\(max-width:\s*520px\)\s*\{[\s\S]*?\.text-preview-docked\s+\.dlg-head\s*\{[^}]*flex-wrap:\s*wrap[\s\S]*?\.text-preview-docked\s+\.dlg-tools\s*\{[^}]*order:\s*3[^}]*flex:\s*1\s+0\s+100%[^}]*flex-wrap:\s*wrap/, 'narrow docked panel (e.g. 320px on tablet) must wrap toolbar onto row 2 without squeezing title to 0px')
+}
+
+// ============================================================================
+// 7. Batch 2 / Change 06: TextPreview selection quote formatting & truncation
+// ============================================================================
+{
+  const quoteSrc = readSrc('../src/terminal/textQuote.ts')
+  const { outputText } = ts.transpileModule(quoteSrc, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  })
+  const quoteMod = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
+
+  const q1 = quoteMod.formatCodeSelectionQuote({
+    path: '/home/dev/projects/corral/web/src/terminal/dock.tsx',
+    fromLine: 12,
+    toLine: 15,
+    text: 'const a = 1\nconst b = 2',
+    lang: 'typescript',
+  })
+  assert.equal(q1, '> [引用] web/src/terminal/dock.tsx:L12-L15\n```typescript\nconst a = 1\nconst b = 2\n```')
+
+  const qSingle = quoteMod.formatCodeSelectionQuote({
+    path: '/srv/app/main.go',
+    fromLine: 42,
+    toLine: 42,
+    text: 'return nil',
+  })
+  assert.equal(qSingle, '> [引用] /srv/app/main.go:L42\n```go\nreturn nil\n```')
+
+  // Long selection is capped cleanly with ellipsis and triple-backtick body uses 4-backtick fence
+  const longLines = Array.from({ length: 150 }, (_, i) => `line-${i + 1}`).join('\n')
+  const qLong = quoteMod.formatCodeSelectionQuote({
+    path: '/srv/app/big.ts',
+    fromLine: 1,
+    toLine: 150,
+    text: longLines,
+    lang: 'typescript',
+  })
+  assert.ok(qLong.includes('line-120') && !qLong.includes('line-121') && qLong.includes('\n…\n```'))
+
+  const qFence = quoteMod.formatCodeSelectionQuote({
+    path: '/srv/app/doc.md',
+    fromLine: 5,
+    toLine: 7,
+    text: '```ts\nconst x = 1\n```',
+    lang: 'markdown',
+  })
+  assert.ok(qFence.includes('````markdown\n') && qFence.endsWith('\n````'))
 }
 
 console.log('html-preview: all tests passed')

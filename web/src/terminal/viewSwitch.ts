@@ -59,7 +59,7 @@ export function findTerminalChatTarget(opts: {
 
 export function isSafeAgentsReturnPath(path: string | null | undefined): path is string {
   if (!path) return false
-  if (path !== '/agents' && !path.startsWith('/agents?')) return false
+  if (path !== '/agents' && !path.startsWith('/agents?') && path !== '/' && !path.startsWith('/?')) return false
   if (path.includes('//') || path.includes('\\') || /[\x00-\x1f\x7f]/.test(path)) return false
   return true
 }

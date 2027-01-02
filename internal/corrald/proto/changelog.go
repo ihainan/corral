@@ -25,6 +25,44 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
+		Version: "2026-12-31",
+		Zh: []string{
+			"改进 Antigravity 终端在斜杠命令自动补全列表展开时的输入框识别，避免误判或漏发；同时提升存在活跃后台任务与倒计时器时的发送校验稳定性，并优化动态计时刷新下体验评价卡片的点击响应稳定性。",
+		},
+		En: []string{
+			"Improved Antigravity terminal input-box detection when the slash-command autocomplete menu is open, strengthened pre-send verification while background tasks and live timers are active, and stabilized experience feedback card submissions during live timer ticks.",
+		},
+	},
+	{
+		Version: "2026-12-30",
+		Zh: []string{
+			"新增 Antigravity 原生协议（ACP）托管与会话管理能力，支持在后台直接收发消息、同步实时进度、处理结构化授权与表单确认，并与终端模式双向切换。",
+		},
+		En: []string{
+			"Added Antigravity native ACP session management, supporting background prompt delivery, live progress updates, structured permission and form approvals, and two-way switching with terminal mode.",
+		},
+	},
+	{
+		Version: "2026-12-29",
+		Zh: []string{
+			"在持续观测模式下读取 JSONL 会话日志的最后一条记录时间，避免 Claude Code 定期刷新空闲日志文件时间戳时将历史闲置会话误标为刚活跃。",
+			"支持在 Antigravity 体验评价卡片中直接提交「好 / 一般 / 差 / 跳过」四个选项，而不仅限于跳过。",
+		},
+		En: []string{
+			"Read the last record timestamp of JSONL session logs during continuous watch scans so periodic idle file timestamp touches by Claude Code no longer mark old idle sessions as newly active.",
+			"Support submitting all four Antigravity experience feedback choices (Good, Fine, Bad, and Skip) directly from the feedback card instead of skip-only.",
+		},
+	},
+	{
+		Version: "2026-12-26",
+		Zh: []string{
+			"在主机侧智能体发现中补充采集父子智能体关联环境变量（CORRAL_PARENT_PANE、CORRAL_PARENT_TERM、CORRAL_PARENT_SESSION），使后台观测也能完整识别父子智能体谱系。",
+		},
+		En: []string{
+			"Capture parent-child agent lineage environment variables (CORRAL_PARENT_PANE, CORRAL_PARENT_TERM, CORRAL_PARENT_SESSION) during host-side agent discovery so background observation preserves parent-child agent hierarchy.",
+		},
+	},
+	{
 		Version: "2026-12-23",
 		Zh: []string{
 			"改进向 Antigravity 发送消息前的空输入框核对：若终端仅发生边框或宽度重绘且输入框仍确认空白，不再误判为存在未发草稿，而会按画面刚更新处理并允许安全重试；一旦出现真实草稿或附件仍立即拦截。",

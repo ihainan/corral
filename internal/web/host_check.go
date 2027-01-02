@@ -6,7 +6,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"regexp"
@@ -183,33 +185,38 @@ type hostCheckBody struct {
 // first connect). LoginTested: signing in was tried (not for a host whose
 // password is asked each time); Open: such a host let it in with nothing.
 type hostCheck struct {
-	OK              bool                    `json:"ok"`
-	Stage           string                  `json:"stage,omitempty"`
-	Reason          string                  `json:"reason,omitempty"`
-	Field           string                  `json:"field,omitempty"`
-	ProbeStatus     string                  `json:"probe_status,omitempty"` // "ok", "partial", "failed"
-	ProbeReason     string                  `json:"probe_reason,omitempty"` // "timeout", "busy", "incomplete", "exec_failed"
-	Fingerprint     string                  `json:"fingerprint,omitempty"`
-	Expected        string                  `json:"expected,omitempty"`
-	HostKeyToken    string                  `json:"host_key_token,omitempty"`
-	CorraldEnabled  bool                    `json:"corrald_enabled,omitempty"`
-	SharedAccount   bool                    `json:"shared_account,omitempty"`
-	LoginTested     bool                    `json:"login_tested"`
-	Open            bool                    `json:"open,omitempty"`
-	Installed       string                  `json:"installed,omitempty"`  // (install-key: "added" or "present")
-	Switched        bool                    `json:"switched,omitempty"`   // (install-key with switch_to_key: host updated to key auth)
-	Host            *store.Host             `json:"host,omitempty"`       // (updated host when Switched is true)
-	Credential      *credentialView         `json:"credential,omitempty"` // (install-key with generate_key_name: newly generated key)
-	Capabilities    *store.HostCapabilities `json:"capabilities,omitempty"`
-	Diagnostics     *store.HostDiagnostics  `json:"diagnostics,omitempty"`
-	JumpHostID      int64                   `json:"jump_host_id,omitempty"`
-	JumpHostName    string                  `json:"jump_host_name,omitempty"`
-	JumpHop         string                  `json:"jump_hop,omitempty"`
-	seenKey         *sshx.Pinned
-	jumpAddress     string
-	jumpPort        int
-	jumpFingerprint string
-	probeStartedAt  time.Time
+	OK                   bool                    `json:"ok"`
+	Stage                string                  `json:"stage,omitempty"`
+	Reason               string                  `json:"reason,omitempty"`
+	Field                string                  `json:"field,omitempty"`
+	ProbeStatus          string                  `json:"probe_status,omitempty"` // "ok", "partial", "failed"
+	ProbeReason          string                  `json:"probe_reason,omitempty"` // "timeout", "busy", "incomplete", "exec_failed"
+	Fingerprint          string                  `json:"fingerprint,omitempty"`
+	Expected             string                  `json:"expected,omitempty"`
+	HostKeyToken         string                  `json:"host_key_token,omitempty"`
+	CorraldEnabled       bool                    `json:"corrald_enabled,omitempty"`
+	SharedAccount        bool                    `json:"shared_account,omitempty"`
+	LoginTested          bool                    `json:"login_tested"`
+	Open                 bool                    `json:"open,omitempty"`
+	Installed            string                  `json:"installed,omitempty"`               // (install-key: "added" or "present")
+	Switched             bool                    `json:"switched,omitempty"`                // (install-key with switch_to_key: host updated to key auth)
+	Host                 *store.Host             `json:"host,omitempty"`                    // (updated host when Switched is true)
+	Credential           *credentialView         `json:"credential,omitempty"`              // (install-key with generate_key_name: newly generated key)
+	CreatedCredentialID  int64                   `json:"created_credential_id,omitempty"`   // (install-key: generated/saved credential ID for follow-up POST /api/hosts)
+	GeneratedKeyName     string                  `json:"generated_key_name,omitempty"`      // (install-key: name of generated key)
+	GeneratedPublicKeyFP string                  `json:"generated_public_key_fp,omitempty"` // (install-key: SHA256 fingerprint of generated public key)
+	OrphanKeyPossible    bool                    `json:"orphan_key_possible,omitempty"`     // (install-key: key may have been appended remotely before failure)
+	OperationID          string                  `json:"operation_id,omitempty"`            // (install-key: echoed idempotency operation_id)
+	Capabilities         *store.HostCapabilities `json:"capabilities,omitempty"`
+	Diagnostics          *store.HostDiagnostics  `json:"diagnostics,omitempty"`
+	JumpHostID           int64                   `json:"jump_host_id,omitempty"`
+	JumpHostName         string                  `json:"jump_host_name,omitempty"`
+	JumpHop              string                  `json:"jump_hop,omitempty"`
+	seenKey              *sshx.Pinned
+	jumpAddress          string
+	jumpPort             int
+	jumpFingerprint      string
+	probeStartedAt       time.Time
 }
 
 // recentTestCapsKey uniquely binds a server-verified capability check from
@@ -562,7 +569,16 @@ func (s *Server) apiTestHost(w http.ResponseWriter, r *http.Request) {
 	}
 	u := currentUser(r)
 	if c.Stage == "hostkey" && c.Reason == "changed" && b.ID != 0 {
-		c.CorraldEnabled = s.hasActiveCorraldAuth(ctx, u.ID, b.ID)
+		c.CorraldEnabled = s.hasCorraldAuthForRotation(ctx, u.ID, b.ID, c.Expected)
+		s.freezeCorraldOnHostKeyChanged(ctx, u.ID, b.ID)
+	}
+	if c.Stage == "jump" && c.Reason == "key_changed" {
+		if form.JumpHostID != nil {
+			s.freezeCorraldOnHostKeyChanged(ctx, u.ID, *form.JumpHostID)
+		}
+		if b.ID != 0 {
+			s.freezeCorraldOnHostKeyChanged(ctx, u.ID, b.ID)
+		}
 	}
 	if c.OK && c.seenKey != nil {
 		acceptFP := strings.TrimSpace(b.AcceptFingerprint)
@@ -610,7 +626,8 @@ func (s *Server) apiTestHost(w http.ResponseWriter, r *http.Request) {
 					c.Expected = hk.Expected
 					c.Fingerprint = hk.Got
 					if b.ID != 0 {
-						c.CorraldEnabled = s.hasActiveCorraldAuth(ctx, u.ID, b.ID)
+						c.CorraldEnabled = s.hasCorraldAuthForRotation(ctx, u.ID, b.ID, hk.Expected)
+						s.freezeCorraldOnHostKeyChanged(ctx, u.ID, b.ID)
 					}
 				} else {
 					c.Reason = "save_failed"
@@ -651,7 +668,7 @@ func (s *Server) apiTestHost(w http.ResponseWriter, r *http.Request) {
 							}
 							if accepted {
 								s.audit(r, "hostkey.accept", hostTarget(existing), map[string]any{"fingerprint": c.seenKey.Fingerprint})
-								keepCorrald := b.KeepCorrald == nil || *b.KeepCorrald
+								keepCorrald := b.KeepCorrald != nil && *b.KeepCorrald
 								s.applyHostKeyRotation(ctx, u.ID, existing.ID, c.seenKey.Fingerprint, keepCorrald)
 							}
 						case existingPinned != nil && !bytes.Equal(existingPinned.KeyData, c.seenKey.KeyData):
@@ -750,9 +767,35 @@ func checkDetail(id int64, c hostCheck) map[string]any {
 // the saved host to AuthKey and deletes its old password credential.
 type installKeyBody struct {
 	hostCheckBody
-	InstallPassword string `json:"install_password"`
-	SwitchToKey     bool   `json:"switch_to_key,omitempty"`
-	GenerateKeyName string `json:"generate_key_name,omitempty"`
+	InstallPassword  string `json:"install_password"`
+	SwitchToKey      bool   `json:"switch_to_key,omitempty"`
+	GenerateKeyName  string `json:"generate_key_name,omitempty"`
+	OperationID      string `json:"operation_id,omitempty"`
+	SaveGeneratedKey bool   `json:"save_generated_key,omitempty"`
+}
+
+var operationIDRE = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,96}$`)
+
+// installKeyRequestHash hashes the non-secret parameters of an install-key
+// operation so reusing operation_id with a different target or parameters is
+// rejected as 409 operation_conflict. Never hashes or persists install_password.
+func installKeyRequestHash(b *installKeyBody) string {
+	port := b.Port
+	if port == 0 {
+		port = 22
+	}
+	var jumpID, credID int64
+	if b.JumpHostID != nil {
+		jumpID = *b.JumpHostID
+	}
+	if b.CredentialID != nil {
+		credID = *b.CredentialID
+	}
+	addr := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(b.Address), "["), "]")
+	payload := fmt.Sprintf("v1|%d|%s|%d|%s|%d|%t|%s|%d",
+		b.ID, addr, port, strings.TrimSpace(b.Username), jumpID, b.SwitchToKey, strings.TrimSpace(b.GenerateKeyName), credID)
+	sum := sha256.Sum256([]byte(payload))
+	return hex.EncodeToString(sum[:])
 }
 
 // keyComment: what of a key's comment goes onto the host with it — letters,
@@ -896,19 +939,166 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+
+	opID := strings.TrimSpace(b.OperationID)
+	var reqHash string
+	var existingOp *store.HostInstallKeyOp
+	opClaimed := false
+	opFinalized := false
+	claimPort := b.Port
+	if claimPort == 0 {
+		claimPort = 22
+	}
+	targetLabel := fmt.Sprintf("%s@%s:%d", strings.TrimSpace(b.Username), strings.TrimSpace(b.Address), claimPort)
+	if opID != "" {
+		if !operationIDRE.MatchString(opID) {
+			writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_field", "invalid operation_id", map[string]string{"field": "operation_id"})
+			return
+		}
+		reqHash = installKeyRequestHash(&b)
+		claimed, op, err := s.store.ClaimInstallKeyOp(ctx, u.ID, opID, b.ID, targetLabel, reqHash)
+		if err != nil {
+			s.internalError(w, r, err)
+			return
+		}
+		existingOp = op
+		if !claimed {
+			if existingOp == nil {
+				s.internalError(w, r, errors.New("install key operation claim failed"))
+				return
+			}
+			if existingOp.RequestHash != reqHash {
+				writeError(w, http.StatusConflict, "operation_conflict", "operation_id was already used with different request parameters")
+				return
+			}
+			if existingOp.State == store.InstallKeyStateInFlight {
+				writeError(w, http.StatusConflict, "operation_in_flight", "this key installation is already in progress")
+				return
+			}
+			if existingOp.State == store.InstallKeyStateBound && existingOp.ResultJSON != "" {
+				var cached hostCheck
+				if json.Unmarshal([]byte(existingOp.ResultJSON), &cached) == nil {
+					cached.OperationID = opID
+					if b.ID != 0 {
+						if refreshed, err := s.store.Host(ctx, u.ID, b.ID); err == nil {
+							s.enrichHosts(ctx, u.ID, refreshed)
+							cached.Host = refreshed
+						}
+					}
+					writeJSON(w, http.StatusOK, cached)
+					return
+				}
+			}
+			if existingOp.State == store.InstallKeyStateVerified && !b.SwitchToKey && existingOp.ResultJSON != "" {
+				credOK := true
+				if existingOp.CredentialID != nil {
+					if _, err := s.store.Credential(ctx, u.ID, *existingOp.CredentialID); err != nil {
+						credOK = false
+					}
+				}
+				if credOK {
+					var cached hostCheck
+					if json.Unmarshal([]byte(existingOp.ResultJSON), &cached) == nil {
+						cached.OperationID = opID
+						writeJSON(w, http.StatusOK, cached)
+						return
+					}
+				}
+			}
+			writeError(w, http.StatusConflict, "operation_conflict", "operation_id cannot be reused in its current state")
+			return
+		}
+		opClaimed = true
+	}
+
+	var genSec secret
+	var genPubLine, genFP string
+	var genMade bool
+	var createdCredID int64
+	savedGenCred := false
+	lastMilestone := store.InstallKeyStateFailed
+	if existingOp != nil && (existingOp.State == store.InstallKeyStateKeySaved || existingOp.State == store.InstallKeyStateRemoteInstalled) {
+		lastMilestone = existingOp.State
+	}
+	saveOpProgress := func(credID *int64, fp string) error {
+		if opID == "" {
+			return nil
+		}
+		bg, cancelBg := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancelBg()
+		return s.store.SaveInstallKeyProgress(bg, u.ID, opID, credID, fp)
+	}
+	saveOp := func(state string, credID *int64, fp string, res *hostCheck) error {
+		if opID == "" {
+			return nil
+		}
+		var resJSON string
+		if res != nil {
+			if raw, merr := json.Marshal(res); merr == nil {
+				resJSON = string(raw)
+			}
+		}
+		bg, cancelBg := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancelBg()
+		return s.store.UpsertInstallKeyOp(bg, &store.HostInstallKeyOp{
+			OperationID:  opID,
+			OwnerID:      u.ID,
+			HostID:       b.ID,
+			Target:       targetLabel,
+			RequestHash:  reqHash,
+			State:        state,
+			CredentialID: credID,
+			PublicKeyFP:  fp,
+			ResultJSON:   resJSON,
+		})
+	}
+	defer func() {
+		if !opClaimed || opFinalized {
+			return
+		}
+		var cid *int64
+		if savedGenCred && createdCredID != 0 {
+			v := createdCredID
+			cid = &v
+		} else if existingOp != nil && existingOp.CredentialID != nil {
+			v := *existingOp.CredentialID
+			cid = &v
+		} else if b.CredentialID != nil {
+			v := *b.CredentialID
+			cid = &v
+		}
+		fp := genFP
+		if fp == "" && existingOp != nil {
+			fp = existingOp.PublicKeyFP
+		}
+		_ = saveOp(lastMilestone, cid, fp, nil)
+	}()
+
+	// If a previous attempt with the same operation_id already saved a generated
+	// credential, reuse that credential instead of generating a duplicate key.
+	var reusedCred *store.Credential
+	var reusedFP string
+	if existingOp != nil && existingOp.CredentialID != nil && wantGen {
+		if cred, cerr := s.store.Credential(ctx, u.ID, *existingOp.CredentialID); cerr == nil && cred.Kind == store.CredPrivateKey {
+			reusedCred = cred
+			reusedFP = existingOp.PublicKeyFP
+			cid := cred.ID
+			b.CredentialID = &cid
+		}
+	}
+
 	t, form, initialPinned, initialEndpointSame, ok := s.hostCheckTarget(ctx, w, r, &b.hostCheckBody, hostCheckTargetOptions{
-		allowDeferredKey: wantGen,
+		allowDeferredKey: wantGen && reusedCred == nil,
 		requireFirstUse:  true,
 	})
 	if !ok {
 		return
 	}
+	targetLabel = fmt.Sprintf("%s@%s:%d", form.Username, form.Address, form.Port)
 	var line string
-	var genSec secret
-	var genPubLine, genFP string
-	var genMade bool
+
 	var genKey func() ([]byte, string, error)
-	if wantGen {
+	if wantGen && reusedCred == nil {
 		genKey = func() ([]byte, string, error) {
 			sec, pubLine, fp, gerr := generateEd25519Key(u.Username)
 			if gerr != nil {
@@ -919,13 +1109,44 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 				return nil, "", errors.New("generated key has no valid public key")
 			}
 			genSec, genPubLine, genFP, genMade = sec, pubLine, fp, true
+			if opID != "" {
+				// Persist generated credential before mutating remote authorized_keys so
+				// mid-flight disconnects retry with the exact same keypair.
+				cid, cerr := s.saveCredential(ctx, u.ID, genName, store.CredPrivateKey, genPubLine, genSec)
+				if cerr != nil {
+					return nil, "", cerr
+				}
+				createdCredID = cid
+				savedGenCred = true
+				b.CredentialID = &createdCredID
+				s.audit(r, "credential.create", genName, map[string]any{"mode": "generate", "fingerprint": genFP})
+				if serr := saveOpProgress(&createdCredID, genFP); serr != nil {
+					return nil, "", serr
+				}
+				lastMilestone = store.InstallKeyStateKeySaved
+			}
 			return []byte(sec.PrivateKey), l, nil
 		}
 	} else {
-		cred, err := s.store.Credential(ctx, u.ID, *b.CredentialID)
-		if err != nil {
-			s.internalError(w, r, err)
-			return
+		cred := reusedCred
+		if cred == nil {
+			var err error
+			cred, err = s.store.Credential(ctx, u.ID, *b.CredentialID)
+			if err != nil {
+				s.internalError(w, r, err)
+				return
+			}
+		}
+		if reusedCred != nil {
+			createdCredID = reusedCred.ID
+			savedGenCred = true
+			genPubLine = reusedCred.PublicKey
+			genFP = reusedFP
+			if genFP == "" {
+				if pk, _, _, _, perr := ssh.ParseAuthorizedKey([]byte(strings.TrimSpace(reusedCred.PublicKey))); perr == nil {
+					genFP = ssh.FingerprintSHA256(pk)
+				}
+			}
 		}
 		var lok bool
 		line, _, _, lok = authorizedLine(cred.PublicKey)
@@ -934,8 +1155,39 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	c, err := s.installKey(ctx, form, t, b.InstallPassword, line, genKey)
+	var onRemoteInstalled func(string)
+	if opID != "" {
+		onRemoteInstalled = func(_ string) {
+			var cid *int64
+			if savedGenCred && createdCredID != 0 {
+				v := createdCredID
+				cid = &v
+			} else if b.CredentialID != nil {
+				v := *b.CredentialID
+				cid = &v
+			}
+			lastMilestone = store.InstallKeyStateRemoteInstalled
+			if serr := saveOpProgress(cid, genFP); serr != nil && s.log != nil {
+				s.log.Warn("install key op progress update failed", "state", store.InstallKeyStateRemoteInstalled, "err", serr)
+			}
+		}
+	}
+	c, err := s.installKey(ctx, form, t, b.InstallPassword, line, genKey, onRemoteInstalled)
 	if err != nil {
+		if opID != "" {
+			var cid *int64
+			if savedGenCred && createdCredID != 0 {
+				v := createdCredID
+				cid = &v
+			} else if b.CredentialID != nil {
+				v := *b.CredentialID
+				cid = &v
+			}
+			opFinalized = true
+			if serr := saveOp(lastMilestone, cid, genFP, nil); serr != nil && s.log != nil {
+				s.log.Warn("install key op state update failed", "state", lastMilestone, "err", serr)
+			}
+		}
 		if ctx.Err() != nil {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
 			return
@@ -943,15 +1195,25 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
+	if opID != "" {
+		c.OperationID = opID
+	}
 	if c.Stage == "hostkey" && c.Reason == "changed" && b.ID != 0 {
-		c.CorraldEnabled = s.hasActiveCorraldAuth(ctx, u.ID, b.ID)
+		c.CorraldEnabled = s.hasCorraldAuthForRotation(ctx, u.ID, b.ID, c.Expected)
+		s.freezeCorraldOnHostKeyChanged(ctx, u.ID, b.ID)
+	}
+	if c.Stage == "jump" && c.Reason == "key_changed" {
+		if form.JumpHostID != nil {
+			s.freezeCorraldOnHostKeyChanged(ctx, u.ID, *form.JumpHostID)
+		}
+		if b.ID != 0 {
+			s.freezeCorraldOnHostKeyChanged(ctx, u.ID, b.ID)
+		}
 	}
 	acceptFP := strings.TrimSpace(b.AcceptFingerprint)
-	keepCorrald := b.KeepCorrald == nil || *b.KeepCorrald
-	savedGenCred := false
+	keepCorrald := b.KeepCorrald != nil && *b.KeepCorrald
 	if c.OK && b.SwitchToKey && b.ID != 0 {
-		var createdCredID int64
-		if wantGen && genMade {
+		if wantGen && genMade && !savedGenCred {
 			var cerr error
 			createdCredID, cerr = s.saveCredential(ctx, u.ID, genName, store.CredPrivateKey, genPubLine, genSec)
 			if cerr != nil {
@@ -960,17 +1222,33 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 			}
 			b.CredentialID = &createdCredID
 			savedGenCred = true
+			s.audit(r, "credential.create", genName, map[string]any{"mode": "generate", "fingerprint": genFP})
 		}
 		if !s.switchHostToKey(w, r, u, b.ID, &b.hostBody, acceptFP, keepCorrald, &c) {
-			if savedGenCred {
+			if savedGenCred && opID == "" {
 				bg, cancelBg := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				_ = s.store.DeleteCredential(bg, u.ID, createdCredID)
 				cancelBg()
+			} else if opID != "" {
+				var cid *int64
+				if savedGenCred && createdCredID != 0 {
+					v := createdCredID
+					cid = &v
+				} else if b.CredentialID != nil {
+					v := *b.CredentialID
+					cid = &v
+				}
+				opFinalized = true
+				if serr := saveOp(lastMilestone, cid, genFP, nil); serr != nil && s.log != nil {
+					s.log.Warn("install key op state update failed", "state", lastMilestone, "err", serr)
+				}
 			}
 			return
 		}
 		if savedGenCred {
-			s.audit(r, "credential.create", genName, map[string]any{"mode": "generate", "fingerprint": genFP})
+			c.CreatedCredentialID = createdCredID
+			c.GeneratedKeyName = genName
+			c.GeneratedPublicKeyFP = genFP
 			c.Credential = &credentialView{ID: createdCredID, Name: genName, Kind: store.CredPrivateKey, PublicKey: genPubLine, Fingerprint: genFP, CreatedAt: time.Now().Unix()}
 		}
 	}
@@ -1014,7 +1292,8 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 							c.Reason = "changed"
 							c.Expected = hk.Expected
 							c.Fingerprint = hk.Got
-							c.CorraldEnabled = s.hasActiveCorraldAuth(ctx, u.ID, b.ID)
+							c.CorraldEnabled = s.hasCorraldAuthForRotation(ctx, u.ID, b.ID, hk.Expected)
+							s.freezeCorraldOnHostKeyChanged(ctx, u.ID, b.ID)
 						} else {
 							c.Reason = "save_failed"
 						}
@@ -1030,14 +1309,25 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 			issueToken()
 		}
 	}
-	if c.OK && wantGen && genMade && !savedGenCred {
-		createdCredID, cerr := s.saveCredential(ctx, u.ID, genName, store.CredPrivateKey, genPubLine, genSec)
-		if cerr != nil {
-			s.internalError(w, r, cerr)
-			return
+	if c.OK && wantGen {
+		if genMade && !savedGenCred {
+			var cerr error
+			createdCredID, cerr = s.saveCredential(ctx, u.ID, genName, store.CredPrivateKey, genPubLine, genSec)
+			if cerr != nil {
+				s.internalError(w, r, cerr)
+				return
+			}
+			savedGenCred = true
+			s.audit(r, "credential.create", genName, map[string]any{"mode": "generate", "fingerprint": genFP})
 		}
-		s.audit(r, "credential.create", genName, map[string]any{"mode": "generate", "fingerprint": genFP})
-		c.Credential = &credentialView{ID: createdCredID, Name: genName, Kind: store.CredPrivateKey, PublicKey: genPubLine, Fingerprint: genFP, CreatedAt: time.Now().Unix()}
+		if savedGenCred && createdCredID != 0 {
+			c.CreatedCredentialID = createdCredID
+			c.GeneratedKeyName = genName
+			c.GeneratedPublicKeyFP = genFP
+			if c.Credential == nil {
+				c.Credential = &credentialView{ID: createdCredID, Name: genName, Kind: store.CredPrivateKey, PublicKey: genPubLine, Fingerprint: genFP, CreatedAt: time.Now().Unix()}
+			}
+		}
 	}
 	if c.OK && c.Capabilities != nil && !isUncheckedCaps(c.Capabilities) && b.ID != 0 {
 		s.maybeCacheHostCapabilities(ctx, u.ID, b.ID, form, c.Capabilities, c.probeStartedAt)
@@ -1046,6 +1336,29 @@ func (s *Server) apiInstallHostKey(w http.ResponseWriter, r *http.Request) {
 				s.enrichHosts(ctx, u.ID, refreshed)
 				c.Host = refreshed
 			}
+		}
+	}
+	if opID != "" {
+		var cid *int64
+		if savedGenCred && createdCredID != 0 {
+			v := createdCredID
+			cid = &v
+		} else if b.CredentialID != nil {
+			v := *b.CredentialID
+			cid = &v
+		}
+		opFinalized = true
+		var serr error
+		switch {
+		case c.OK && c.Switched:
+			serr = saveOp(store.InstallKeyStateBound, cid, genFP, &c)
+		case c.OK:
+			serr = saveOp(store.InstallKeyStateVerified, cid, genFP, &c)
+		default:
+			serr = saveOp(lastMilestone, cid, genFP, nil)
+		}
+		if serr != nil && s.log != nil {
+			s.log.Warn("install key op final state persist failed", "err", serr)
 		}
 	}
 	s.audit(r, "host.install_key", hostTarget(form), checkDetail(b.ID, c))
@@ -1151,7 +1464,8 @@ func (s *Server) switchHostToKey(w http.ResponseWriter, r *http.Request, u *stor
 						c.Reason = "changed"
 						c.Expected = hk.Expected
 						c.Fingerprint = hk.Got
-						c.CorraldEnabled = s.hasActiveCorraldAuth(bg, u.ID, h.ID)
+						c.CorraldEnabled = s.hasCorraldAuthForRotation(bg, u.ID, h.ID, hk.Expected)
+						s.freezeCorraldOnHostKeyChanged(bg, u.ID, h.ID)
 					} else {
 						c.Reason = "save_failed"
 					}
@@ -1164,8 +1478,8 @@ func (s *Server) switchHostToKey(w http.ResponseWriter, r *http.Request, u *stor
 		if endpointChanged || usernameChanged {
 			_ = s.store.ClearHostCapabilities(bg, u.ID, h.ID)
 			_ = s.store.MarkCorraldRebind(bg, h.ID)
-			if s.corrald != nil {
-				s.corrald.DetachHost(h.ID)
+			if mgr := s.CorraldManager(); mgr != nil {
+				mgr.DetachHost(h.ID)
 			}
 			s.corraldHints.forgetHost(u.ID, h.ID)
 			s.permHooks.invalidateHostBackend(u.ID, h.ID)
@@ -1203,7 +1517,7 @@ func (s *Server) switchHostToKey(w http.ResponseWriter, r *http.Request, u *stor
 // in with the key (checkDial) to see it take. Stage "install": the script
 // said why it did not (reason its word); "verify": put there, but signing in
 // with it did not work (reason as checkDial's).
-func (s *Server) installKey(ctx context.Context, form *store.Host, keyed sshx.Target, password, line string, genKey func() (privKey []byte, line string, err error)) (hostCheck, error) {
+func (s *Server) installKey(ctx context.Context, form *store.Host, keyed sshx.Target, password, line string, genKey func() (privKey []byte, line string, err error), onRemoteInstalled func(string)) (hostCheck, error) {
 	pw := keyed
 	pw.PrivateKey, pw.Passphrase, pw.ProbeOnly = nil, nil, false
 	pw.Password = password
@@ -1251,7 +1565,7 @@ func (s *Server) installKey(ctx context.Context, form *store.Host, keyed sshx.Ta
 		if ctx.Err() != nil {
 			return hostCheck{}, ctx.Err()
 		}
-		return hostCheck{Stage: "install", Reason: "failed"}, nil
+		return hostCheck{Stage: "install", Reason: "failed", OrphanKeyPossible: true}, nil
 	}
 	said := installSaid(string(out.Out), nonce)
 	installed := ""
@@ -1267,12 +1581,16 @@ func (s *Server) installKey(ctx context.Context, form *store.Host, keyed sshx.Ta
 		}
 		return hostCheck{Stage: "install", Reason: why}, nil
 	default:
-		return hostCheck{Stage: "install", Reason: "failed"}, nil
+		return hostCheck{Stage: "install", Reason: "failed", OrphanKeyPossible: true}, nil
+	}
+	if onRemoteInstalled != nil {
+		onRemoteInstalled(installed)
 	}
 	// (Signed in with the key to the very machine the password went to: its key
 	// as that connection saw it, whatever is on record.)
 	first := res.SeenKey
 	prev := keyed.Verify
+	keyed.RequireKeySign = true
 	keyed.Verify = func(seen *sshx.Pinned) error {
 		if first == nil || !bytes.Equal(first.KeyData, seen.KeyData) {
 			exp := ""
@@ -1295,11 +1613,14 @@ func (s *Server) installKey(ctx context.Context, form *store.Host, keyed sshx.Ta
 	c.Installed = installed
 	switch {
 	case c.OK:
-	case installed == "present" && c.Stage == "auth":
+	case installed == "present" && c.Stage == "auth" && c.Reason != "key_not_challenged":
 		// (There already, and signing in with it refused: that line is not
 		// what it seems — restricted, or not right. Nothing is added.)
 		c.Stage, c.Reason, c.Field = "install", "present_but_refused", ""
 	default:
+		if installed == "added" {
+			c.OrphanKeyPossible = true
+		}
 		c.Stage = "verify:" + c.Stage
 	}
 	return c, nil
@@ -1356,6 +1677,8 @@ func (s *Server) checkFailure(ctx context.Context, err error) (hostCheck, error)
 		return hostCheck{Stage: "address", Reason: reason, Field: "address"}, nil
 	case errors.Is(err, sshx.ErrInteractiveAuthRequired):
 		return hostCheck{Stage: "auth", Reason: "interactive_required", LoginTested: true}, nil
+	case errors.Is(err, sshx.ErrKeyNotChallenged):
+		return hostCheck{Stage: "auth", Reason: "key_not_challenged", LoginTested: true}, nil
 	case errors.Is(err, sshx.ErrAuthNotOffered):
 		return hostCheck{Stage: "auth", Reason: "not_offered", LoginTested: true}, nil
 	case errors.Is(err, sshx.ErrAuthFailed):

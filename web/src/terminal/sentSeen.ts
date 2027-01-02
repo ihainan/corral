@@ -12,6 +12,7 @@
 const HAS_PIC_EXT = /\.(?:png|jpe?g|gif|webp)/i
 const PIC_EXT_END = /\.(?:png|jpe?g|gif|webp)$/i
 const IMAGE_TOKEN = /\[Image #\d+\]/g
+const AGY_USER_UPLOADED_MEDIA_RE = /(?:^|\/)\.user_uploaded\/uploaded_media_\d+_[^/]+$/
 const BACKEND_TRUNCATE_MIN_BYTES = 65532 // internal/convo maxText (64 KiB) minus max 4-byte UTF-8 rune boundary
 const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null
 
@@ -196,6 +197,43 @@ function mergedLoggedPictures(logged: string, loggedImagePaths?: string[]): stri
   return out
 }
 
+export function hasAgyTrayStructuredPics(sub: Pick<Submission, 'structuredImagePaths'>): boolean {
+  return (sub.structuredImagePaths ?? []).some((p) => AGY_USER_UPLOADED_MEDIA_RE.test(p))
+}
+
+function splitAgyTrayPics(pics: readonly string[]): { agyTrayPics: string[]; normalPics: string[] } {
+  const agyTrayPics: string[] = []
+  const normalPics: string[] = []
+  for (const p of pics) {
+    if (AGY_USER_UPLOADED_MEDIA_RE.test(p)) agyTrayPics.push(p)
+    else normalPics.push(p)
+  }
+  return { agyTrayPics, normalPics }
+}
+
+function mergeConcreteAgyPics(inlinePics: readonly string[], normalStructured: readonly string[]): string[] {
+  const out = [...inlinePics]
+  const pool = [...inlinePics]
+  for (const p of normalStructured) {
+    const idx = pool.indexOf(p)
+    if (idx >= 0) pool.splice(idx, 1)
+    else out.push(p)
+  }
+  return out
+}
+
+function effectiveInlinePics(
+  sub: Pick<Submission, 'text' | 'inlineImagePaths' | 'structuredImagePaths'>,
+): readonly string[] {
+  if (sub.inlineImagePaths !== undefined) return sub.inlineImagePaths
+  const textPics = picturesIn(sub.text)
+  for (const p of sub.structuredImagePaths ?? []) {
+    const idx = textPics.lastIndexOf(p)
+    if (idx >= 0) textPics.splice(idx, 1)
+  }
+  return textPics
+}
+
 // The same message, however it was written down: the same words, and each
 // path it was sent with still there as a path (in the same relative order) or
 // gone for a placeholder. (A path the log has that was not sent is another
@@ -288,6 +326,46 @@ function matchesMixedImageSources(
   }
   if (allowTruncated) return true
   return remaining.length === loggedTokens
+}
+
+function matchesUnprotectedAgyTraySubmission(
+  sub: Pick<Submission, 'text' | 'imagePaths' | 'inlineImagePaths' | 'structuredImagePaths' | 'truncated'>,
+  sent: string,
+  requireLineMatch: boolean,
+): boolean {
+  const structuredPics = sub.structuredImagePaths
+  if (!structuredPics || structuredPics.length === 0) return false
+  const { agyTrayPics, normalPics: normalStructured } = splitAgyTrayPics(structuredPics)
+  if (agyTrayPics.length === 0) return false
+  const w = wordsOf(sent)
+  const loggedWords = wordsOf(sub.text)
+  const sentPics = picturesIn(sent)
+  const loggedTokens = sub.text.match(IMAGE_TOKEN)?.length ?? 0
+  const inlinePics = effectiveInlinePics(sub)
+  let allowTruncated = false
+  if (!w) {
+    if (sentPics.length === 0 || loggedWords !== '') return false
+    if (sub.truncated === true || utf8ByteLength(sub.text) >= BACKEND_TRUNCATE_MIN_BYTES) return false
+  } else {
+    if (loggedWords !== w) {
+      const isTruncated = sub.truncated === true || utf8ByteLength(sub.text) >= BACKEND_TRUNCATE_MIN_BYTES
+      if (!isTruncated || !loggedWords || !w.startsWith(loggedWords)) return false
+      allowTruncated = true
+    }
+    if (requireLineMatch && !lineWordsMatch(sub.text, sent, sub.truncated)) return false
+  }
+  if (!isOrderedSubsequence(inlinePics, sentPics)) return false
+  if (!isOrderedSubsequence(normalStructured, sentPics)) return false
+  const concreteLogged = mergeConcreteAgyPics(inlinePics, normalStructured)
+  const remaining = [...sentPics]
+  for (const p of concreteLogged) {
+    const idx = remaining.indexOf(p)
+    if (idx < 0) return false
+    remaining.splice(idx, 1)
+  }
+  if (!w) return remaining.length > 0 && remaining.length === loggedTokens + agyTrayPics.length
+  if (allowTruncated) return true
+  return remaining.length <= loggedTokens + agyTrayPics.length
 }
 
 export function sameSubmissionMessage(
@@ -409,6 +487,7 @@ export interface Waiting {
   unqueued?: boolean // (that one, its turn stopped, put back in its input: paired as it, still by its words)
   unknownResult?: boolean // (409 corrald_unknown_result: delivery unconfirmed; never consume by seq order alone)
   state?: string // ('sending' | 'waiting' | 'stuck', optional for full-arg slash command protection)
+  fromSending?: boolean // (restored from in-flight 'sending' after page reload; delivery uncertain)
   was?: string // (preserved draft snapshot when delivery is uncertain)
 }
 
@@ -1030,6 +1109,18 @@ export function pairSent<P extends Waiting>(
 
   const isUncertainOrFailed = (p: P): boolean => isUncertainOrFailedWaiting(p)
   const isProtectedItem = (p: P): boolean => isProtectedWaiting(p)
+  const isAgyTrayProtected = (p: P): boolean => isProtectedItem(p) || p.state === 'stuck' || Boolean(p.fromSending)
+
+  const findPureImageAgyHeadIdx = (x: Submission, extraClaimed?: ReadonlySet<number>): number => {
+    for (let i = 0; i < nWaiting; i++) {
+      if (claimedWaitingIdx.has(i) || extraClaimed?.has(i)) continue
+      if (waiting[i].state === 'stuck' || waiting[i].unqueued) continue
+      if (!camesAfter(x, waiting[i])) return -1
+      if (isAgyTrayProtected(waiting[i]) || wIsCmd[i] || wWords[i] !== '' || wPics[i].length === 0) return -1
+      return i
+    }
+    return -1
+  }
 
   const hasMixedOrderRisk = (x: Submission, p: P, pIdx: number): boolean => {
     if (!x.hasMixedImageSources || !isProtectedItem(p)) return false
@@ -1038,22 +1129,23 @@ export function pairSent<P extends Waiting>(
   }
 
   // Memoize the static per-(sub.key, waitingIdx) line-exact predicate in an
-  // Int8Array (`0 = uncached, 1 = false, 2 = true`) so repeated checks across
-  // `allMembersHaveDedicatedOneToOne` and Pass 1A stay strictly linear.
+  // Int8Array (`0 = uncached, 1 = false, 2 = true, 3 = pure-image AGY tray match`)
+  // so repeated checks across `allMembersHaveDedicatedOneToOne` and Pass 1A stay
+  // strictly linear while dynamic FIFO head validation runs live on code === 3.
   const staticExactCache = new Map<number, Int8Array>()
-  const matchesOneToOneStatic = (x: Submission, p: P, pIdx: number): boolean => {
+  const matchesOneToOneStaticCode = (x: Submission, p: P, pIdx: number): number => {
     let row = staticExactCache.get(x.key)
     if (!row) {
       row = new Int8Array(nWaiting)
       staticExactCache.set(x.key, row)
     }
     const cached = row[pIdx]
-    if (cached !== 0) return cached === 2
+    if (cached !== 0) return cached
 
-    let ok = false
+    let code = 1
     if (!isUntimedQueueSub(x) && camesAfter(x, p)) {
       if (wIsCmd[pIdx]) {
-        ok = matchesCommandSubmission(x, p, wCmdHead[pIdx])
+        if (matchesCommandSubmission(x, p, wCmdHead[pIdx])) code = 2
       } else if (!hasMixedOrderRisk(x, p, pIdx)) {
         // P0-C-1: Protected image-bearing items MUST have every image path
         // concretely present in the log (never settle on a 64 KiB truncated
@@ -1062,21 +1154,26 @@ export function pairSent<P extends Waiting>(
         const truncatedDroppedPics =
           isProtectedItem(p) && wPics[pIdx].length > 0 && pre.mergedPics.length < wPics[pIdx].length
         if (!truncatedDroppedPics) {
-          if (x.hasMixedImageSources) {
-            ok = sameSubmissionMessage(x, p.text) && lineWordsMatch(x.text, p.text, x.truncated)
-          } else {
-            ok = sameLineStructureMessage(x.text, p.text, x.imagePaths, x.truncated)
+          const ok = x.hasMixedImageSources
+            ? sameSubmissionMessage(x, p.text) && lineWordsMatch(x.text, p.text, x.truncated)
+            : sameLineStructureMessage(x.text, p.text, x.imagePaths, x.truncated)
+          if (ok) {
+            code = 2
+          } else if (!isAgyTrayProtected(p) && matchesUnprotectedAgyTraySubmission(x, p.text, true)) {
+            code = wWords[pIdx] === '' ? 3 : 2
           }
         }
       }
     }
-    row[pIdx] = ok ? 2 : 1
-    return ok
+    row[pIdx] = code
+    return code
   }
 
-  const matchesOneToOneLineExact = (x: Submission, p: P, pIdx: number): boolean => {
+  const matchesOneToOneLineExact = (x: Submission, p: P, pIdx: number, extraClaimed?: ReadonlySet<number>): boolean => {
     if (used.has(x.key) || takenSubs.has(x.key)) return false
-    if (!matchesOneToOneStatic(x, p, pIdx)) return false
+    const code = matchesOneToOneStaticCode(x, p, pIdx)
+    if (code <= 1) return false
+    if (code === 3 && pIdx !== findPureImageAgyHeadIdx(x, extraClaimed)) return false
     if (!wIsCmd[pIdx] && getPrecomputedSubLines(x).totalTokens > 0) {
       if (hasUnresolvedPlaceholderConflict(x, p, pIdx, waiting, wWords, wPics, claimedWaitingIdx, opts)) {
         return false
@@ -1091,10 +1188,12 @@ export function pairSent<P extends Waiting>(
     }
     if (isProtectedItem(p)) return false
     if (wIsCmd[pIdx]) return false
-    if (x.hasMixedImageSources) {
-      if (!sameSubmissionMessage(x, p.text)) return false
-    } else if (!sameOrTruncatedMessage(x.text, p.text, x.imagePaths, x.truncated)) {
-      return false
+    const matched = x.hasMixedImageSources
+      ? sameSubmissionMessage(x, p.text)
+      : sameOrTruncatedMessage(x.text, p.text, x.imagePaths, x.truncated)
+    if (!matched) {
+      if (isAgyTrayProtected(p) || !matchesUnprotectedAgyTraySubmission(x, p.text, false)) return false
+      if (wWords[pIdx] === '' && pIdx !== findPureImageAgyHeadIdx(x)) return false
     }
     if (getPrecomputedSubLines(x).totalTokens > 0) {
       if (hasUnresolvedPlaceholderConflict(x, p, pIdx, waiting, wWords, wPics, claimedWaitingIdx, opts)) {
@@ -1106,6 +1205,7 @@ export function pairSent<P extends Waiting>(
 
   const allMembersHaveDedicatedOneToOne = (memberIdxs: readonly number[], excludeSubKey: number): boolean => {
     const usedOtherSubs = new Set<number>([excludeSubKey])
+    const virtualClaimed = new Set<number>()
     for (const mIdx of memberIdxs) {
       const m = waiting[mIdx]
       // Collect all available future 1:1 submissions matching this member.
@@ -1115,7 +1215,7 @@ export function pairSent<P extends Waiting>(
         if (other.key === excludeSubKey || used.has(other.key) || takenSubs.has(other.key) || isUntimedQueueSub(other)) {
           continue
         }
-        if (!matchesOneToOneLineExact(other, m, mIdx)) continue
+        if (!matchesOneToOneLineExact(other, m, mIdx, virtualClaimed)) continue
         availSubs.push(other)
         if (!distinctHit && !usedOtherSubs.has(other.key)) distinctHit = other
       }
@@ -1126,9 +1226,9 @@ export function pairSent<P extends Waiting>(
       // deferring to the same single pair of future `["A", "B"]` logs).
       let needCount = 0
       for (let j = 0; j < nWaiting; j++) {
-        if (claimedWaitingIdx.has(j) || isProtectedItem(waiting[j])) continue
+        if (claimedWaitingIdx.has(j) || virtualClaimed.has(j) || isProtectedItem(waiting[j])) continue
         for (let a = 0; a < availSubs.length; a++) {
-          if (matchesOneToOneLineExact(availSubs[a], waiting[j], j)) {
+          if (matchesOneToOneLineExact(availSubs[a], waiting[j], j, virtualClaimed)) {
             needCount++
             break
           }
@@ -1137,6 +1237,7 @@ export function pairSent<P extends Waiting>(
       }
       if (availSubs.length < needCount) return false
       usedOtherSubs.add(distinctHit.key)
+      virtualClaimed.add(mIdx)
     }
     return true
   }
@@ -1320,6 +1421,69 @@ export function pairSent<P extends Waiting>(
     return { status: 'none', candidates: [] }
   }
 
+  const emitOneToOneWithAgyTrayAbsorb = (x: Submission, oneIdx: number) => {
+    claimedWaitingIdx.add(oneIdx)
+    takenSubs.add(x.key)
+    const absorbedIdxs: number[] = []
+    if (!isAgyTrayProtected(waiting[oneIdx]) && x.structuredImagePaths && x.structuredImagePaths.length > 0) {
+      const { agyTrayPics, normalPics: normalStructured } = splitAgyTrayPics(x.structuredImagePaths)
+      if (agyTrayPics.length > 0) {
+        const concreteLogged = mergeConcreteAgyPics(effectiveInlinePics(x), normalStructured)
+        const remMain = [...wPics[oneIdx]]
+        let matchedConcreteInMain = 0
+        for (const p of concreteLogged) {
+          const idx = remMain.indexOf(p)
+          if (idx >= 0) {
+            remMain.splice(idx, 1)
+            matchedConcreteInMain++
+          }
+        }
+        const loggedTokens = x.text.match(IMAGE_TOKEN)?.length ?? 0
+        const unmatchedInMain = Math.max(0, wPics[oneIdx].length - matchedConcreteInMain)
+        const trayUsedByMain = Math.max(0, unmatchedInMain - loggedTokens)
+        const excessAgyTrayCount = agyTrayPics.length - trayUsedByMain
+        if (excessAgyTrayCount > 0) {
+          let absorbedPicCount = 0
+          for (let k = oneIdx - 1; k >= 0; k--) {
+            if (claimedWaitingIdx.has(k)) break
+            if (isAgyTrayProtected(waiting[k]) || wIsCmd[k] || wWords[k] !== '' || wPics[k].length === 0) break
+            if (!camesAfter(x, waiting[k])) break
+            if (absorbedPicCount + wPics[k].length > excessAgyTrayCount) break
+            absorbedIdxs.push(k)
+            absorbedPicCount += wPics[k].length
+          }
+          absorbedIdxs.reverse()
+          if (absorbedIdxs.length > 0) {
+            let blockedAhead = false
+            for (let j = 0; j < absorbedIdxs[0]; j++) {
+              if (claimedWaitingIdx.has(j)) continue
+              if (waiting[j].state === 'stuck' || waiting[j].unqueued) continue
+              if (camesAfter(x, waiting[j]) && wWords[j] === '' && wPics[j].length > 0 && isAgyTrayProtected(waiting[j])) {
+                blockedAhead = true
+                break
+              }
+            }
+            if (blockedAhead) {
+              absorbedIdxs.length = 0
+            } else {
+              for (const k of absorbedIdxs) claimedWaitingIdx.add(k)
+            }
+          }
+        }
+      }
+    }
+    if (absorbedIdxs.length > 0) {
+      const groupIdxs = [...absorbedIdxs, oneIdx]
+      const group = groupIdxs.map((i) => waiting[i])
+      outWithIdx.push({
+        idx: groupIdxs[0],
+        match: { p: group[0], s: x, strength: 'strong', mergedGroup: group },
+      })
+    } else {
+      outWithIdx.push({ idx: oneIdx, match: { p: waiting[oneIdx], s: x, strength: 'strong' } })
+    }
+  }
+
   // Pass 1A & 1B: Strong submissions in chronological order — line-exact 1-to-1
   // first (with protected-candidate deferral when an unprotected or non-failed
   // merged interpretation exists), then atomic newline-separated merged groups.
@@ -1336,10 +1500,7 @@ export function pairSent<P extends Waiting>(
     }
 
     if (unprotectedOnes.length > 0) {
-      const oneIdx = unprotectedOnes[0]
-      claimedWaitingIdx.add(oneIdx)
-      takenSubs.add(x.key)
-      outWithIdx.push({ idx: oneIdx, match: { p: waiting[oneIdx], s: x, strength: 'strong' } })
+      emitOneToOneWithAgyTrayAbsorb(x, unprotectedOnes[0])
       continue
     }
 
@@ -1382,10 +1543,7 @@ export function pairSent<P extends Waiting>(
         // Multiple protected 1:1 candidates compete for the same single turn -> refuse.
         continue
       }
-      const oneIdx = protectedOnes[0]
-      claimedWaitingIdx.add(oneIdx)
-      takenSubs.add(x.key)
-      outWithIdx.push({ idx: oneIdx, match: { p: waiting[oneIdx], s: x, strength: 'strong' } })
+      emitOneToOneWithAgyTrayAbsorb(x, protectedOnes[0])
       continue
     }
 
@@ -1398,6 +1556,56 @@ export function pairSent<P extends Waiting>(
         idx: merged.idxs[0],
         match: { p: merged.group[0], s: x, strength: 'strong', mergedGroup: merged.group },
       })
+    } else if (
+      mergedRes.status === 'none' &&
+      x.seq !== undefined &&
+      !x.truncated &&
+      utf8ByteLength(x.text) < BACKEND_TRUNCATE_MIN_BYTES &&
+      wordsOf(x.text) === '' &&
+      x.structuredImagePaths &&
+      x.structuredImagePaths.length > 0
+    ) {
+      const { agyTrayPics, normalPics: normalStructured } = splitAgyTrayPics(x.structuredImagePaths)
+      if (agyTrayPics.length >= 2) {
+        const inlinePics = effectiveInlinePics(x)
+        const concreteLogged = mergeConcreteAgyPics(inlinePics, normalStructured)
+        const targetUnmatched = (x.text.match(IMAGE_TOKEN)?.length ?? 0) + agyTrayPics.length
+        const firstIdx = findPureImageAgyHeadIdx(x)
+        if (firstIdx >= 0) {
+          const groupIdxs: number[] = []
+          const groupPics: string[] = []
+          const limit = Math.min(nWaiting, firstIdx + MERGED_GROUP_MAX)
+          let matchedGroupIdxs: number[] | null = null
+          for (let i = firstIdx; i < limit; i++) {
+            if (claimedWaitingIdx.has(i)) break
+            if (isAgyTrayProtected(waiting[i]) || wIsCmd[i] || wWords[i] !== '' || wPics[i].length === 0) break
+            if (!camesAfter(x, waiting[i])) break
+            groupIdxs.push(i)
+            for (const p of wPics[i]) groupPics.push(p)
+            if (groupIdxs.length < 2) continue
+            if (groupPics.length - concreteLogged.length > targetUnmatched) break
+            if (
+              groupPics.length - concreteLogged.length === targetUnmatched &&
+              isOrderedSubsequence(inlinePics, groupPics) &&
+              isOrderedSubsequence(normalStructured, groupPics) &&
+              isOrderedSubsequence(concreteLogged, groupPics) &&
+              !allMembersHaveDedicatedOneToOne(groupIdxs, x.key)
+            ) {
+              matchedGroupIdxs = [...groupIdxs]
+              break
+            }
+          }
+          if (matchedGroupIdxs) {
+            for (const mIdx of matchedGroupIdxs) claimedWaitingIdx.add(mIdx)
+            takenSubs.add(x.key)
+            const group = matchedGroupIdxs.map((i) => waiting[i])
+            outWithIdx.push({
+              idx: matchedGroupIdxs[0],
+              match: { p: group[0], s: x, strength: 'strong', mergedGroup: group },
+            })
+          }
+        }
+      }
     }
   }
 
@@ -1413,9 +1621,7 @@ export function pairSent<P extends Waiting>(
       }
     }
     if (fallbackIdx >= 0) {
-      claimedWaitingIdx.add(fallbackIdx)
-      takenSubs.add(x.key)
-      outWithIdx.push({ idx: fallbackIdx, match: { p: waiting[fallbackIdx], s: x, strength: 'strong' } })
+      emitOneToOneWithAgyTrayAbsorb(x, fallbackIdx)
     }
   }
 

@@ -18,6 +18,10 @@ import (
 	"github.com/ihainan/corral/internal/term"
 )
 
+// startupActionPollInterval controls the polling cadence for gateway-driven
+// startup workspace-trust and update-skip actions (overridable in tests).
+var startupActionPollInterval = 100 * time.Millisecond
+
 // flexInt64 unmarshals either a JSON integer (12345), a decimal string
 // ("12345"), empty string (""), or null into an int64 so new endpoints accept
 // both string and numeric process start times.
@@ -61,6 +65,7 @@ type agyDismissSurveyReq struct {
 	ClaudeSession string    `json:"claude_session"`
 	Session       string    `json:"session"`
 	SurveyDigest  string    `json:"survey_digest"`
+	Choice        string    `json:"choice,omitempty"`
 }
 
 type agyTrustReq struct {
@@ -74,6 +79,25 @@ type agyTrustReq struct {
 	Action        string    `json:"action"`
 }
 
+type startupSkipUpdateReq struct {
+	Pane          string    `json:"pane"`
+	PID           int64     `json:"pid"`
+	Start         flexInt64 `json:"start"`
+	ClaudeSession string    `json:"claude_session"`
+	Session       string    `json:"session"`
+	UpdateDigest  string    `json:"update_digest"`
+}
+
+func (s *Server) herdrActionSocket(sess *term.Session) string {
+	if s == nil || sess == nil {
+		return ""
+	}
+	if sock := s.herdrSocks.get(sess.ID); sock != "" {
+		return sock
+	}
+	return sess.BoundHerdrSock()
+}
+
 func agyReqSID(claudeSess, sess string) string {
 	if s := strings.TrimSpace(claudeSess); s != "" {
 		return s
@@ -82,6 +106,13 @@ func agyReqSID(claudeSess, sess string) string {
 }
 
 func (s *Server) locateAgyActionFront(ctx context.Context, sess *term.Session, pane, socket string, wantPID, wantStart int64, wantSID string) (*convoProc, int, string, string) {
+	return s.locateStartupActionFront(ctx, sess, pane, socket, wantPID, wantStart, wantSID, map[string]bool{"agy": true})
+}
+
+func (s *Server) locateStartupActionFront(ctx context.Context, sess *term.Session, pane, socket string, wantPID, wantStart int64, wantSID string, allowedAgents map[string]bool) (*convoProc, int, string, string) {
+	if wantPID <= 0 || wantStart <= 0 {
+		return nil, http.StatusBadRequest, "bad_request", "pid and start are required"
+	}
 	tmuxTarget := ""
 	if sess.CurrentPersistence() == "tmux" {
 		tmuxTarget = pane
@@ -92,6 +123,35 @@ func (s *Server) locateAgyActionFront(ctx context.Context, sess *term.Session, p
 	boundSrv, boundSock := sess.CurrentTmuxServerIdentity()
 	if boundSock == "" || !isValidTmuxSocket(boundSock) {
 		boundSock = tmuxSocketOf(sess)
+	}
+
+	probeHerdrFront := func() (*convoProc, bool) {
+		if sess.CurrentPersistence() != "herdr" || socket == "" {
+			return nil, false
+		}
+		probe, probed := s.runHerdrClaudeProbe(ctx, sess, socket, pane, wantSID, 64)
+		if !probed || probe.noProc {
+			return nil, false
+		}
+		if allowedAgents["claude"] && probe.fgClaudeCount <= 1 && probe.otherFGAgent == "" {
+			for _, c := range []*convoProc{probe.fgClaude, probe.fgClaudeNoSess} {
+				if c != nil && c.fg && c.pid == wantPID && c.start == wantStart {
+					cp := *c
+					return &cp, true
+				}
+			}
+		}
+		if ag := canonicalAgentKind(probe.otherFGAgent); allowedAgents[ag] && probe.fgClaude == nil && probe.fgClaudeNoSess == nil && probe.otherFGPID == wantPID && probe.otherFGStart == wantStart {
+			return &convoProc{
+				pid:         probe.otherFGPID,
+				start:       probe.otherFGStart,
+				fg:          true,
+				agent:       ag,
+				herdrPane:   pane,
+				herdrSocket: socket,
+			}, true
+		}
+		return nil, true
 	}
 
 	var out []byte
@@ -115,50 +175,153 @@ func (s *Server) locateAgyActionFront(ctx context.Context, sess *term.Session, p
 			usedCorrald = true
 		}
 	}
+	var front *convoProc
 	if !usedCorrald {
-		locCmd := convoLocateCommand(sess.CurrentPersistence(), tmuxName, tmuxTarget)
-		if sess.CurrentPersistence() == "tmux" {
-			locCmd = convoLocateTmuxWithIdentity(tmuxName, boundID, boundSrv, boundSock, tmuxTarget)
+		notifyTimingMu.RLock()
+		hasProbeHook := herdrReplyProbeHook != nil
+		notifyTimingMu.RUnlock()
+		if hasProbeHook && sess.CurrentPersistence() == "herdr" && socket != "" {
+			if pf, probed := probeHerdrFront(); probed {
+				front = pf
+			}
 		}
-		lr, lerr := sshx.Exec(ctx, sess.Client(), locCmd, convoLocateMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-		out, err = lr.Out, lerr
-		if errors.Is(err, sshx.ErrBusy) {
-			return nil, http.StatusTooManyRequests, "ssh_channels_busy", "host is busy"
+		if front == nil {
+			locCmd := convoLocateCommand(sess.CurrentPersistence(), tmuxName, tmuxTarget)
+			if sess.CurrentPersistence() == "tmux" {
+				locCmd = convoLocateTmuxWithIdentity(tmuxName, boundID, boundSrv, boundSock, tmuxTarget)
+			}
+			lr, lerr := sshx.Exec(ctx, sess.Client(), locCmd, convoLocateMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+			out, err = lr.Out, lerr
+			if errors.Is(err, sshx.ErrBusy) {
+				return nil, http.StatusTooManyRequests, "ssh_channels_busy", "host is busy"
+			}
+			if err != nil {
+				if hasProbeHook && sess.CurrentPersistence() == "herdr" && socket != "" {
+					return nil, http.StatusConflict, "agent_changed", "that pane no longer runs the requested agent process"
+				}
+				return nil, http.StatusBadGateway, "host_error", "the host did not answer"
+			}
 		}
-		if err != nil {
-			return nil, http.StatusBadGateway, "host_error", "the host did not answer"
+	}
+	if front == nil {
+		l := parseConvoLocate(string(out))
+		if !l.noProc {
+			s.recordLocatedProcs(sess, l, true, "", time.Now())
+		}
+		if sess.CurrentPersistence() == "tmux" && pane != "" && l.paneOther {
+			return nil, http.StatusForbidden, "pane_not_in_session", "pane does not belong to this tmux session"
+		}
+		if sess.CurrentPersistence() == "tmux" && pane != "" && l.paneMissing {
+			s.revokeTmuxPaneMoved(sess, pane)
+			return nil, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session"
+		}
+		front = pickConvoProc(l.procs, sess.CurrentPersistence(), pane, socket, l.tmuxPID, l.paneTTY, s.herdrWantSID(sess, pane))
+		// On herdr, startup Claude (before ~/.claude/sessions/<pid>.json exists)
+		// is not emitted by convoLocateCommand; fall back to runHerdrClaudeProbe
+		// which strictly verifies foreground Claude/Codex/Agy /proc identity.
+		if (front == nil || !allowedAgents[front.agent] || !front.fg || front.pid != wantPID || front.start != wantStart) &&
+			sess.CurrentPersistence() == "herdr" && socket != "" {
+			if pf, probed := probeHerdrFront(); probed && pf != nil {
+				front = pf
+			}
 		}
 	}
-	l := parseConvoLocate(string(out))
-	if !l.noProc {
-		s.recordLocatedProcs(sess, l, true, "", time.Now())
-	}
-	if sess.CurrentPersistence() == "tmux" && pane != "" && l.paneOther {
-		return nil, http.StatusForbidden, "pane_not_in_session", "pane does not belong to this tmux session"
-	}
-	if sess.CurrentPersistence() == "tmux" && pane != "" && l.paneMissing {
-		s.revokeTmuxPaneMoved(sess, pane)
-		return nil, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session"
-	}
-	front := pickConvoProc(l.procs, sess.CurrentPersistence(), pane, socket, l.tmuxPID, l.paneTTY, s.herdrWantSID(sess, pane))
-	if front == nil || front.agent != "agy" {
-		return nil, http.StatusConflict, "agent_changed", "that pane no longer runs Antigravity CLI"
+	if front == nil || !allowedAgents[front.agent] {
+		return nil, http.StatusConflict, "agent_changed", "that pane no longer runs the requested agent"
 	}
 	if !front.fg {
-		return nil, http.StatusConflict, "agent_changed", "Antigravity CLI is not in front in its pane"
-	}
-	if wantPID <= 0 || wantStart <= 0 {
-		return nil, http.StatusBadRequest, "bad_request", "pid and start are required"
+		return nil, http.StatusConflict, "agent_changed", "the agent is not in front in its pane"
 	}
 	if front.pid != wantPID || front.start <= 0 || front.start != wantStart {
-		return nil, http.StatusConflict, "agent_changed", "that pane no longer runs the requested Antigravity CLI process"
+		return nil, http.StatusConflict, "agent_changed", "that pane no longer runs the requested agent process"
 	}
 	if realWant := normalizeRealSID(wantSID); realWant != "" {
 		if realFront := normalizeRealSID(front.sid); realFront != "" && realFront != realWant {
-			return nil, http.StatusConflict, "agent_changed", "that pane is running a different Antigravity CLI conversation"
+			return nil, http.StatusConflict, "agent_changed", "that pane is running a different agent conversation"
 		}
 	}
 	return front, 0, "", ""
+}
+
+func (s *Server) readStartupPromptScreen(ctx context.Context, sess *term.Session, pane, socket string) (string, error) {
+	if sess.CurrentPersistence() == "herdr" {
+		c, err := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second)
+		if err != nil {
+			return "", err
+		}
+		full, _, _, _, rerr := paneScreenFullFor(ctx, c, pane, false)
+		_ = c.Close()
+		return full, rerr
+	}
+	raw, err := s.execConvoColorScreen(ctx, sess, pane, socket)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func tmuxStartupKeyCommand(sess *term.Session, pane, tmuxKey string) string {
+	id := tmuxTargetOf(sess)
+	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+pane=$1 sidwant=$2 pidwant=$3 tsock=$4 key=$5
+` + tmuxCheckPaneSh + `
+check_tmux_pane || exit 22
+tcmd send-keys -t "$pane" "$key" 9>&- || exit 6`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " +
+		sshx.QuoteShell(pane) + " " +
+		sshx.QuoteShell(id.SessionID) + " " +
+		sshx.QuoteShell(id.ServerPID) + " " +
+		sshx.QuoteShell(id.SocketPath) + " " +
+		sshx.QuoteShell(tmuxKey)
+}
+
+func (s *Server) sendStartupPromptKey(ctx context.Context, sess *term.Session, pane, socket, herdrKey, tmuxKey string) error {
+	switch herdrKey {
+	case "esc":
+		if tmuxKey != "Escape" {
+			return errors.New("invalid startup key")
+		}
+	case "up":
+		if tmuxKey != "Up" {
+			return errors.New("invalid startup key")
+		}
+	case "down":
+		if tmuxKey != "Down" {
+			return errors.New("invalid startup key")
+		}
+	case "enter":
+		if tmuxKey != "Enter" {
+			return errors.New("invalid startup key")
+		}
+	default:
+		return errors.New("invalid startup key")
+	}
+	if sess.CurrentPersistence() == "herdr" {
+		c, err := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second)
+		if err != nil {
+			return err
+		}
+		serr := c.SendKeys(ctx, pane, []string{herdrKey})
+		_ = c.Close()
+		return serr
+	}
+	s.ensureTmuxTarget(ctx, sess)
+	_, err := sshx.Exec(ctx, sess.Client(), tmuxStartupKeyCommand(sess, pane, tmuxKey), 256, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	return err
+}
+
+func sleepStartupPoll(ctx context.Context) bool {
+	if startupActionPollInterval <= 0 {
+		return ctx.Err() == nil
+	}
+	tm := time.NewTimer(startupActionPollInterval)
+	defer tm.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-tm.C:
+		return true
+	}
 }
 
 // agyUnescapeRawJSONFragment lightly unescapes common JSON string escapes in a
@@ -254,10 +417,121 @@ func collectAgyRowStrings(v any, out *strings.Builder) {
 	}
 }
 
+// autoSkipAgySurveyPollInterval controls the polling delay after auto-skipping
+// ProactiveFeedbackModel before a send, model/effort switch, or mode switch
+// (overridable in tests).
+var autoSkipAgySurveyPollInterval = 120 * time.Millisecond
+
+// autoSkipAgySurveyIfPresent checks whether rawAnsi currently displays
+// Antigravity CLI's ProactiveFeedbackModel survey. When safe (passing the exact
+// same transcript_full.jsonl anti-echo verification as
+// apiConversationAgyDismissSurvey), it submits "0" via the host-side
+// asurvey:<16-hex> gate and polls until the survey disappears and PromptModel
+// returns, so user actions proceed without bouncing to 409 proactive_feedback.
+func (s *Server) autoSkipAgySurveyIfPresent(
+	ctx context.Context,
+	sess *term.Session,
+	pane, socket string,
+	pid, start int64,
+	sid, logPath string,
+	rawAnsi []byte,
+	paneCols int,
+	ended *sync.WaitGroup,
+) (newRaw []byte, newCols int, skipped bool) {
+	sd, _, hasAssistantAbove, okSurvey := agyDetectFeedbackSurveyFromRaw(rawAnsi, paneCols)
+	if !okSurvey {
+		return rawAnsi, paneCols, false
+	}
+	sidOrZero := strings.TrimSpace(sid)
+	resolvedLog := strings.TrimSpace(logPath)
+	hasHistory := normalizeRealSID(sidOrZero) != ""
+	if hasAssistantAbove || hasHistory || resolvedLog != "" {
+		if resolvedLog == "" {
+			front, st, _, _ := s.locateAgyActionFront(ctx, sess, pane, socket, pid, start, sidOrZero)
+			if st != 0 || front == nil || strings.TrimSpace(front.log) == "" {
+				return rawAnsi, paneCols, false
+			}
+			resolvedLog = strings.TrimSpace(front.log)
+			if normalizeRealSID(sidOrZero) == "" && strings.TrimSpace(front.sid) != "" {
+				sidOrZero = strings.TrimSpace(front.sid)
+			}
+		}
+		tail, okTail := s.readAgyTranscriptTailBytes(ctx, sess, resolvedLog)
+		if !okTail || agyTranscriptContainsSurveyEcho(tail) {
+			return rawAnsi, paneCols, false
+		}
+	}
+	if sidOrZero == "" {
+		sidOrZero = convoNoSession
+	}
+	var releaseFn func()
+	if ended != nil {
+		ended.Add(1)
+		releaseFn = ended.Done
+	}
+	s.agyPressed(sess, pane)
+	defer s.agyPressed(sess, pane)
+	_, gerr := s.runGated(ctx, sess, gatedReq{
+		Gate:      "asurvey:" + sd,
+		Mode:      sess.CurrentPersistence(),
+		Session:   sess.CurrentTmuxSession(),
+		Pane:      pane,
+		Socket:    socket,
+		PID:       pid,
+		Start:     start,
+		SID:       sidOrZero,
+		LenSpec:   "keys",
+		Keys:      []string{"0"},
+		Read:      0,
+		MaxOut:    16 << 10,
+		Release:   releaseFn,
+		AwaitSlot: pressSlotWait("send"),
+		What:      "agy_auto_skip_survey",
+		Agent:     "agy",
+	})
+	if gerr != nil {
+		return rawAnsi, paneCols, false
+	}
+	s.notePaneInput(sess.ID, pane)
+
+	var lastNonSurvey []byte
+	lastNonSurveyCols := paneCols
+	for i := 0; i < 5; i++ {
+		if i > 0 && autoSkipAgySurveyPollInterval > 0 {
+			tm := time.NewTimer(autoSkipAgySurveyPollInterval)
+			select {
+			case <-ctx.Done():
+				tm.Stop()
+				return rawAnsi, paneCols, false
+			case <-tm.C:
+			}
+		}
+		sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
+		clean, cols, _, rerr := s.readAgyColorScreenWithCols(sctx, sess, pane, socket)
+		scancel()
+		if rerr != nil {
+			continue
+		}
+		if _, _, _, stillSurvey := agyDetectFeedbackSurveyFromRaw(clean, cols); stillSurvey {
+			continue
+		}
+		lastNonSurvey = clean
+		lastNonSurveyCols = cols
+		if _, boxed := agyBoxInspectWithCols(clean, cols); boxed {
+			return clean, cols, true
+		}
+	}
+	if len(lastNonSurvey) > 0 {
+		return lastNonSurvey, lastNonSurveyCols, true
+	}
+	return rawAnsi, paneCols, false
+}
+
 // POST /api/sessions/{id}/conversation/agy-dismiss-survey
-// Explicitly dismisses Antigravity CLI's ProactiveFeedbackModel survey via the
-// asurvey:<16-hex> gate (sends ONLY a single '0' after foreground, double-read,
-// upward anti-quote, transcript anti-echo, and non-approval checks).
+// Explicitly submits a choice ("1" Good / "2" Fine / "3" Bad / "0" Skip;
+// empty defaults to "0") on Antigravity CLI's ProactiveFeedbackModel survey
+// via the asurvey:<16-hex> gate (after foreground, double-read, upward
+// anti-quote, transcript anti-echo, and non-approval checks).
 func (s *Server) apiConversationAgyDismissSurvey(w http.ResponseWriter, r *http.Request) {
 	sess, ok := s.runningSession(w, r)
 	if !ok {
@@ -282,6 +556,14 @@ func (s *Server) apiConversationAgyDismissSurvey(w http.ResponseWriter, r *http.
 	}
 	if req.PID <= 0 || int64(req.Start) <= 0 {
 		writeError(w, http.StatusBadRequest, "bad_request", "pid and start are required")
+		return
+	}
+	choice := strings.TrimSpace(req.Choice)
+	if choice == "" {
+		choice = "0"
+	}
+	if choice != "0" && choice != "1" && choice != "2" && choice != "3" {
+		writeError(w, http.StatusBadRequest, "bad_request", "choice must be 0, 1, 2, or 3")
 		return
 	}
 
@@ -310,7 +592,7 @@ func (s *Server) apiConversationAgyDismissSurvey(w http.ResponseWriter, r *http.
 		}()
 	}()
 
-	socket := s.herdrSocks.get(sess.ID)
+	socket := s.herdrActionSocket(sess)
 	wantSID := agyReqSID(req.ClaudeSession, req.Session)
 	front, status, code, msg := s.locateAgyActionFront(ctx, sess, req.Pane, socket, req.PID, int64(req.Start), wantSID)
 	if status != 0 {
@@ -336,7 +618,7 @@ func (s *Server) apiConversationAgyDismissSurvey(w http.ResponseWriter, r *http.
 		return
 	}
 	sd, _, hasAssistantAbove, okSurvey := agyDetectFeedbackSurveyFromRaw(cleanOut, paneCols)
-	if !okSurvey || sd != req.SurveyDigest {
+	if !okSurvey {
 		writeError(w, http.StatusConflict, "screen_changed", "the experience survey is no longer displayed or changed; refresh before retrying")
 		return
 	}
@@ -372,7 +654,7 @@ func (s *Server) apiConversationAgyDismissSurvey(w http.ResponseWriter, r *http.
 	s.agyPressed(sess, req.Pane)
 	defer s.agyPressed(sess, req.Pane)
 	_, gerr := s.runGated(ctx, sess, gatedReq{
-		Gate:      "asurvey:" + req.SurveyDigest,
+		Gate:      "asurvey:" + sd,
 		Mode:      sess.CurrentPersistence(),
 		Session:   sess.CurrentTmuxSession(),
 		Pane:      req.Pane,
@@ -381,7 +663,7 @@ func (s *Server) apiConversationAgyDismissSurvey(w http.ResponseWriter, r *http.
 		Start:     front.start,
 		SID:       sid,
 		LenSpec:   "keys",
-		Keys:      []string{"0"},
+		Keys:      []string{choice},
 		Read:      0,
 		MaxOut:    16 << 10,
 		Release:   ended.Done,
@@ -393,7 +675,7 @@ func (s *Server) apiConversationAgyDismissSurvey(w http.ResponseWriter, r *http.
 	switch {
 	case gerr == nil:
 		s.notePaneInput(sess.ID, req.Pane)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "choice": choice})
 	case errors.Is(gerr, gw.ErrUnknownResult):
 		writeCorraldUnknownResult(w)
 	case errors.Is(gerr, sshx.ErrBusy):
@@ -471,9 +753,10 @@ func (s *Server) apiConversationAgyTrust(w http.ResponseWriter, r *http.Request)
 		}()
 	}()
 
-	socket := s.herdrSocks.get(sess.ID)
+	socket := s.herdrActionSocket(sess)
 	wantSID := agyReqSID(req.ClaudeSession, req.Session)
-	front, status, code, msg := s.locateAgyActionFront(ctx, sess, req.Pane, socket, req.PID, int64(req.Start), wantSID)
+	allowedTrustAgents := map[string]bool{"agy": true, "claude": true, "codex": true}
+	front, status, code, msg := s.locateStartupActionFront(ctx, sess, req.Pane, socket, req.PID, int64(req.Start), wantSID, allowedTrustAgents)
 	if status != 0 {
 		if code == "ssh_channels_busy" {
 			writeSSHChannelsBusy(w)
@@ -483,7 +766,84 @@ func (s *Server) apiConversationAgyTrust(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	cleanOut, _, _, serr := s.readAgyColorScreenWithCols(ctx, sess, req.Pane, socket)
+	if front.agent == "agy" {
+		cleanOut, _, _, serr := s.readAgyColorScreenWithCols(ctx, sess, req.Pane, socket)
+		if serr != nil {
+			if isPaneMovedExit(serr) {
+				writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+				return
+			}
+			if errors.Is(serr, sshx.ErrBusy) {
+				writeSSHChannelsBusy(w)
+				return
+			}
+			writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
+			return
+		}
+		trustInfo, okTrust := convo.ParseAgyWorkspaceTrust(string(cleanOut))
+		if !okTrust || trustInfo.WorkspacePath != req.WorkspacePath || trustInfo.Digest != req.TrustDigest {
+			writeError(w, http.StatusConflict, "screen_changed", "the workspace trust prompt changed or no longer matches; refresh before confirming")
+			return
+		}
+
+		sid := front.sid
+		if sid == "" {
+			sid = convoNoSession
+		}
+		ended.Add(1)
+		s.agyPressed(sess, req.Pane)
+		defer s.agyPressed(sess, req.Pane)
+		_, gerr := s.runGated(ctx, sess, gatedReq{
+			Gate:      "atrust:" + req.TrustDigest + ":" + req.Action,
+			Mode:      sess.CurrentPersistence(),
+			Session:   sess.CurrentTmuxSession(),
+			Pane:      req.Pane,
+			Socket:    socket,
+			PID:       front.pid,
+			Start:     front.start,
+			SID:       sid,
+			LenSpec:   "keys",
+			Keys:      []string{},
+			Read:      0,
+			MaxOut:    16 << 10,
+			Release:   ended.Done,
+			AwaitSlot: 0,
+			What:      "agy_trust",
+			Agent:     "agy",
+		})
+		var exitErr *sshx.ExitError
+		switch {
+		case gerr == nil:
+			s.notePaneInput(sess.ID, req.Pane)
+			s.convoRelocNow(sess, req.Pane)
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "action": req.Action})
+		case errors.Is(gerr, gw.ErrUnknownResult):
+			writeCorraldUnknownResult(w)
+		case errors.Is(gerr, sshx.ErrBusy):
+			writeSSHChannelsBusy(w)
+		case errors.As(gerr, &exitErr) && exitErr.Status == exitTmuxPaneMoved:
+			writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+		case errors.As(gerr, &exitErr) && exitErr.Status == 3:
+			writeError(w, http.StatusConflict, "agent_changed", "that pane no longer runs Antigravity CLI")
+		case errors.As(gerr, &exitErr) && (exitErr.Status == 9 || exitErr.Status == 10):
+			writeError(w, http.StatusConflict, "screen_changed", "the workspace trust prompt changed before confirming; nothing was sent")
+		case errors.As(gerr, &exitErr) && exitErr.Status == exitPartialSent:
+			writeError(w, http.StatusConflict, "partial_sent", "selection moved before confirmation completed; check the terminal")
+		case errors.As(gerr, &exitErr) && exitErr.Status == 7:
+			writeError(w, http.StatusTooManyRequests, "busy", "the host is still answering earlier requests")
+		default:
+			writeError(w, http.StatusConflict, "cannot_verify", "could not verify workspace trust confirmation; check the terminal")
+		}
+		return
+	}
+
+	// Claude Code / Codex startup workspace trust confirmation (gateway-verified).
+	// Startup workspace trust only occurs before an active conversation log exists.
+	if normalizeRealSID(front.sid) != "" && strings.TrimSpace(front.log) != "" {
+		writeError(w, http.StatusConflict, "screen_changed", "workspace trust can only be confirmed at startup before an active conversation log exists")
+		return
+	}
+	scr, serr := s.readStartupPromptScreen(ctx, sess, req.Pane, socket)
 	if serr != nil {
 		if isPaneMovedExit(serr) {
 			writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
@@ -496,58 +856,392 @@ func (s *Server) apiConversationAgyTrust(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 		return
 	}
-	trustInfo, okTrust := convo.ParseAgyWorkspaceTrust(string(cleanOut))
+	trustInfo, okTrust := convo.ParseWorkspaceTrust(front.agent, scr)
 	if !okTrust || trustInfo.WorkspacePath != req.WorkspacePath || trustInfo.Digest != req.TrustDigest {
 		writeError(w, http.StatusConflict, "screen_changed", "the workspace trust prompt changed or no longer matches; refresh before confirming")
 		return
 	}
 
-	sid := front.sid
-	if sid == "" {
-		sid = convoNoSession
-	}
-	ended.Add(1)
-	s.agyPressed(sess, req.Pane)
-	defer s.agyPressed(sess, req.Pane)
-	_, gerr := s.runGated(ctx, sess, gatedReq{
-		Gate:      "atrust:" + req.TrustDigest + ":" + req.Action,
-		Mode:      sess.CurrentPersistence(),
-		Session:   sess.CurrentTmuxSession(),
-		Pane:      req.Pane,
-		Socket:    socket,
-		PID:       front.pid,
-		Start:     front.start,
-		SID:       sid,
-		LenSpec:   "keys",
-		Keys:      []string{},
-		Read:      0,
-		MaxOut:    16 << 10,
-		Release:   ended.Done,
-		AwaitSlot: 0,
-		What:      "agy_trust",
-		Agent:     "agy",
-	})
-	var exitErr *sshx.ExitError
-	switch {
-	case gerr == nil:
+	agentOnly := map[string]bool{front.agent: true}
+	if req.Action == "exit" {
+		if _, st, cd, ms := s.locateStartupActionFront(ctx, sess, req.Pane, socket, req.PID, int64(req.Start), wantSID, agentOnly); st != 0 {
+			if cd == "ssh_channels_busy" {
+				writeSSHChannelsBusy(w)
+			} else {
+				writeError(w, st, cd, ms)
+			}
+			return
+		}
+		if kerr := s.sendStartupPromptKey(ctx, sess, req.Pane, socket, "esc", "Escape"); kerr != nil {
+			if isPaneMovedExit(kerr) {
+				writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+				return
+			}
+			if errors.Is(kerr, sshx.ErrBusy) {
+				writeSSHChannelsBusy(w)
+				return
+			}
+			writeError(w, http.StatusBadGateway, "send_failed", "could not send key to pane")
+			return
+		}
+		cleared := false
+		for i := 0; i < 8; i++ {
+			if !sleepStartupPoll(ctx) {
+				break
+			}
+			nextScr, rerr := s.readStartupPromptScreen(ctx, sess, req.Pane, socket)
+			if rerr != nil {
+				continue
+			}
+			nextInfo, stillTrust := convo.ParseWorkspaceTrust(front.agent, nextScr)
+			if !stillTrust || nextInfo.Digest != req.TrustDigest {
+				cleared = true
+				break
+			}
+		}
 		s.notePaneInput(sess.ID, req.Pane)
+		if front.agent == "codex" {
+			s.codexPressed(sess, req.Pane)
+		}
 		s.convoRelocNow(sess, req.Pane)
+		if !cleared {
+			writeError(w, http.StatusConflict, "cannot_verify", "could not verify workspace trust exit; check the terminal")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "action": req.Action})
-	case errors.Is(gerr, gw.ErrUnknownResult):
-		writeCorraldUnknownResult(w)
-	case errors.Is(gerr, sshx.ErrBusy):
-		writeSSHChannelsBusy(w)
-	case errors.As(gerr, &exitErr) && exitErr.Status == exitTmuxPaneMoved:
-		writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
-	case errors.As(gerr, &exitErr) && exitErr.Status == 3:
-		writeError(w, http.StatusConflict, "agent_changed", "that pane no longer runs Antigravity CLI")
-	case errors.As(gerr, &exitErr) && (exitErr.Status == 9 || exitErr.Status == 10):
-		writeError(w, http.StatusConflict, "screen_changed", "the workspace trust prompt changed before confirming; nothing was sent")
-	case errors.As(gerr, &exitErr) && exitErr.Status == exitPartialSent:
-		writeError(w, http.StatusConflict, "partial_sent", "selection moved before confirmation completed; check the terminal")
-	case errors.As(gerr, &exitErr) && exitErr.Status == 7:
-		writeError(w, http.StatusTooManyRequests, "busy", "the host is still answering earlier requests")
-	default:
-		writeError(w, http.StatusConflict, "cannot_verify", "could not verify workspace trust confirmation; check the terminal")
+		return
 	}
+
+	// req.Action == "trust": navigate cursor to TrustRow if needed, re-verify
+	// foreground process + trust digest, then send Enter and poll for clear.
+	movedAny := false
+	for step := 0; step < 2 && trustInfo.SelectedRow != trustInfo.TrustRow; step++ {
+		dirHerdr, dirTmux := "down", "Down"
+		if trustInfo.TrustRow < trustInfo.SelectedRow {
+			dirHerdr, dirTmux = "up", "Up"
+		}
+		if kerr := s.sendStartupPromptKey(ctx, sess, req.Pane, socket, dirHerdr, dirTmux); kerr != nil {
+			if isPaneMovedExit(kerr) {
+				writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+				return
+			}
+			if errors.Is(kerr, sshx.ErrBusy) {
+				writeSSHChannelsBusy(w)
+				return
+			}
+			if movedAny {
+				writeError(w, http.StatusConflict, "partial_sent", "selection moved before confirmation completed; check the terminal")
+				return
+			}
+			writeError(w, http.StatusBadGateway, "send_failed", "could not send key to pane")
+			return
+		}
+		movedAny = true
+		landed := false
+		for i := 0; i < 5; i++ {
+			if !sleepStartupPoll(ctx) {
+				break
+			}
+			nextScr, rerr := s.readStartupPromptScreen(ctx, sess, req.Pane, socket)
+			if rerr != nil {
+				continue
+			}
+			nextInfo, stillTrust := convo.ParseWorkspaceTrust(front.agent, nextScr)
+			if !stillTrust || nextInfo.Digest != req.TrustDigest || nextInfo.WorkspacePath != req.WorkspacePath {
+				writeError(w, http.StatusConflict, "partial_sent", "the workspace trust prompt changed before confirming; check the terminal")
+				return
+			}
+			if nextInfo.SelectedRow != trustInfo.SelectedRow {
+				trustInfo = nextInfo
+				if trustInfo.SelectedRow == trustInfo.TrustRow {
+					landed = true
+				}
+				break
+			}
+		}
+		if landed {
+			break
+		}
+	}
+	if trustInfo.SelectedRow != trustInfo.TrustRow {
+		writeError(w, http.StatusConflict, "partial_sent", "selection did not reach the trust option; check the terminal")
+		return
+	}
+	if _, st, cd, ms := s.locateStartupActionFront(ctx, sess, req.Pane, socket, req.PID, int64(req.Start), wantSID, agentOnly); st != 0 {
+		if movedAny {
+			writeError(w, http.StatusConflict, "partial_sent", "agent state changed before confirmation completed; check the terminal")
+			return
+		}
+		if cd == "ssh_channels_busy" {
+			writeSSHChannelsBusy(w)
+		} else {
+			writeError(w, st, cd, ms)
+		}
+		return
+	}
+	finalScr, ferr := s.readStartupPromptScreen(ctx, sess, req.Pane, socket)
+	if ferr != nil {
+		if movedAny {
+			writeError(w, http.StatusConflict, "partial_sent", "could not re-read screen before confirming; check the terminal")
+			return
+		}
+		writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
+		return
+	}
+	finalInfo, okFinal := convo.ParseWorkspaceTrust(front.agent, finalScr)
+	if !okFinal || finalInfo.WorkspacePath != req.WorkspacePath || finalInfo.Digest != req.TrustDigest || finalInfo.SelectedRow != finalInfo.TrustRow {
+		if movedAny {
+			writeError(w, http.StatusConflict, "partial_sent", "selection moved before confirmation completed; check the terminal")
+			return
+		}
+		writeError(w, http.StatusConflict, "screen_changed", "the workspace trust prompt changed before confirming; nothing was sent")
+		return
+	}
+	if kerr := s.sendStartupPromptKey(ctx, sess, req.Pane, socket, "enter", "Enter"); kerr != nil {
+		if isPaneMovedExit(kerr) {
+			writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+			return
+		}
+		if errors.Is(kerr, sshx.ErrBusy) {
+			writeSSHChannelsBusy(w)
+			return
+		}
+		writeError(w, http.StatusConflict, "partial_sent", "could not send confirmation key; check the terminal")
+		return
+	}
+	cleared := false
+	for i := 0; i < 8; i++ {
+		if !sleepStartupPoll(ctx) {
+			break
+		}
+		nextScr, rerr := s.readStartupPromptScreen(ctx, sess, req.Pane, socket)
+		if rerr != nil {
+			continue
+		}
+		nextInfo, stillTrust := convo.ParseWorkspaceTrust(front.agent, nextScr)
+		if !stillTrust || nextInfo.Digest != req.TrustDigest {
+			cleared = true
+			break
+		}
+	}
+	s.notePaneInput(sess.ID, req.Pane)
+	if front.agent == "codex" {
+		s.codexPressed(sess, req.Pane)
+	}
+	s.convoRelocNow(sess, req.Pane)
+	if !cleared {
+		writeError(w, http.StatusConflict, "cannot_verify", "could not verify workspace trust confirmation; check the terminal")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "action": req.Action})
+}
+
+// POST /api/sessions/{id}/conversation/skip-update
+// Explicitly skips a standalone startup "Update available" prompt for Codex or
+// Claude Code after verifying foreground (pid, start) and 16-hex update_digest.
+// Strictly uses Up/Down + Enter (never sends digits).
+func (s *Server) apiConversationSkipUpdate(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.runningSession(w, r)
+	if !ok {
+		return
+	}
+	var req startupSkipUpdateReq
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid request body")
+		return
+	}
+	if sess.CurrentPersistence() != "herdr" && sess.CurrentPersistence() != "tmux" {
+		writeError(w, http.StatusConflict, "unsupported", "only in tmux and herdr sessions")
+		return
+	}
+	if (sess.CurrentPersistence() == "herdr" && !herdrPane.MatchString(req.Pane)) || (sess.CurrentPersistence() == "tmux" && !tmuxPane.MatchString(req.Pane)) {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid pane")
+		return
+	}
+	if !hex16Digest.MatchString(req.UpdateDigest) {
+		writeError(w, http.StatusBadRequest, "bad_request", "update_digest must be 16 lowercase hex characters")
+		return
+	}
+	if req.PID <= 0 || int64(req.Start) <= 0 {
+		writeError(w, http.StatusBadRequest, "bad_request", "pid and start are required")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+
+	lock, err := s.replies.lock(ctx, s.convoReplyKey(sess, req.Pane))
+	if err != nil {
+		writeError(w, http.StatusTooManyRequests, "busy", "an earlier answer to this pane is still under way")
+		return
+	}
+	var unlockOnce sync.Once
+	unlockAnswer := func() { unlockOnce.Do(func() { s.replies.unlock(lock) }) }
+	turn, tok := convoSending.take(ctx, convoTurnKey(sess.ID, req.Pane))
+	if !tok {
+		unlockAnswer()
+		writeError(w, http.StatusTooManyRequests, "busy", "another message to this agent is still being sent")
+		return
+	}
+	defer func() {
+		turn()
+		unlockAnswer()
+	}()
+
+	socket := s.herdrActionSocket(sess)
+	wantSID := agyReqSID(req.ClaudeSession, req.Session)
+	allowedUpdateAgents := map[string]bool{"codex": true, "claude": true}
+	front, status, code, msg := s.locateStartupActionFront(ctx, sess, req.Pane, socket, req.PID, int64(req.Start), wantSID, allowedUpdateAgents)
+	if status != 0 {
+		if code == "ssh_channels_busy" {
+			writeSSHChannelsBusy(w)
+		} else {
+			writeError(w, status, code, msg)
+		}
+		return
+	}
+
+	// Startup update prompts only occur before an active conversation log exists.
+	if normalizeRealSID(front.sid) != "" && strings.TrimSpace(front.log) != "" {
+		writeError(w, http.StatusConflict, "screen_changed", "startup update prompt can only be dismissed at startup before an active conversation log exists")
+		return
+	}
+	scr, serr := s.readStartupPromptScreen(ctx, sess, req.Pane, socket)
+	if serr != nil {
+		if isPaneMovedExit(serr) {
+			writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+			return
+		}
+		if errors.Is(serr, sshx.ErrBusy) {
+			writeSSHChannelsBusy(w)
+			return
+		}
+		writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
+		return
+	}
+	updInfo, okUpd := convo.ParseStartupUpdatePrompt(front.agent, scr)
+	if !okUpd || updInfo.Digest != req.UpdateDigest {
+		writeError(w, http.StatusConflict, "screen_changed", "the startup update prompt changed or is no longer displayed; refresh before retrying")
+		return
+	}
+
+	movedAny := false
+	for step := 0; step < 4 && updInfo.SelectedRow != updInfo.SkipRow; step++ {
+		dirHerdr, dirTmux := "down", "Down"
+		if updInfo.SkipRow < updInfo.SelectedRow {
+			dirHerdr, dirTmux = "up", "Up"
+		}
+		if kerr := s.sendStartupPromptKey(ctx, sess, req.Pane, socket, dirHerdr, dirTmux); kerr != nil {
+			if isPaneMovedExit(kerr) {
+				writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+				return
+			}
+			if errors.Is(kerr, sshx.ErrBusy) {
+				writeSSHChannelsBusy(w)
+				return
+			}
+			if movedAny {
+				writeError(w, http.StatusConflict, "partial_sent", "selection moved before skipping update completed; check the terminal")
+				return
+			}
+			writeError(w, http.StatusBadGateway, "send_failed", "could not send key to pane")
+			return
+		}
+		movedAny = true
+		progressed := false
+		for i := 0; i < 5; i++ {
+			if !sleepStartupPoll(ctx) {
+				break
+			}
+			nextScr, rerr := s.readStartupPromptScreen(ctx, sess, req.Pane, socket)
+			if rerr != nil {
+				continue
+			}
+			nextInfo, stillUpd := convo.ParseStartupUpdatePrompt(front.agent, nextScr)
+			if !stillUpd || nextInfo.Digest != req.UpdateDigest {
+				writeError(w, http.StatusConflict, "partial_sent", "the startup update prompt changed before skipping; check the terminal")
+				return
+			}
+			if nextInfo.SelectedRow != updInfo.SelectedRow {
+				updInfo = nextInfo
+				progressed = true
+				break
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	if updInfo.SelectedRow != updInfo.SkipRow {
+		writeError(w, http.StatusConflict, "partial_sent", "selection did not reach the skip option; check the terminal")
+		return
+	}
+	agentOnly := map[string]bool{front.agent: true}
+	if _, st, cd, ms := s.locateStartupActionFront(ctx, sess, req.Pane, socket, req.PID, int64(req.Start), wantSID, agentOnly); st != 0 {
+		if movedAny {
+			writeError(w, http.StatusConflict, "partial_sent", "agent state changed before skipping update completed; check the terminal")
+			return
+		}
+		if cd == "ssh_channels_busy" {
+			writeSSHChannelsBusy(w)
+		} else {
+			writeError(w, st, cd, ms)
+		}
+		return
+	}
+	finalScr, ferr := s.readStartupPromptScreen(ctx, sess, req.Pane, socket)
+	if ferr != nil {
+		if movedAny {
+			writeError(w, http.StatusConflict, "partial_sent", "could not re-read screen before skipping update; check the terminal")
+			return
+		}
+		writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
+		return
+	}
+	finalInfo, okFinal := convo.ParseStartupUpdatePrompt(front.agent, finalScr)
+	if !okFinal || finalInfo.Digest != req.UpdateDigest || finalInfo.SelectedRow != finalInfo.SkipRow {
+		if movedAny {
+			writeError(w, http.StatusConflict, "partial_sent", "selection moved before skipping update completed; check the terminal")
+			return
+		}
+		writeError(w, http.StatusConflict, "screen_changed", "the startup update prompt changed before skipping; nothing was sent")
+		return
+	}
+	if kerr := s.sendStartupPromptKey(ctx, sess, req.Pane, socket, "enter", "Enter"); kerr != nil {
+		if isPaneMovedExit(kerr) {
+			writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+			return
+		}
+		if errors.Is(kerr, sshx.ErrBusy) {
+			writeSSHChannelsBusy(w)
+			return
+		}
+		writeError(w, http.StatusConflict, "partial_sent", "could not send confirmation key; check the terminal")
+		return
+	}
+	cleared := false
+	for i := 0; i < 8; i++ {
+		if !sleepStartupPoll(ctx) {
+			break
+		}
+		nextScr, rerr := s.readStartupPromptScreen(ctx, sess, req.Pane, socket)
+		if rerr != nil {
+			continue
+		}
+		nextInfo, stillUpd := convo.ParseStartupUpdatePrompt(front.agent, nextScr)
+		if !stillUpd || nextInfo.Digest != req.UpdateDigest {
+			cleared = true
+			break
+		}
+	}
+	s.notePaneInput(sess.ID, req.Pane)
+	if front.agent == "codex" {
+		s.codexPressed(sess, req.Pane)
+	}
+	s.convoRelocNow(sess, req.Pane)
+	if !cleared {
+		writeError(w, http.StatusConflict, "cannot_verify", "could not verify startup update dismissal; check the terminal")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

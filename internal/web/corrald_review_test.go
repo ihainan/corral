@@ -153,8 +153,8 @@ func TestCorraldReview_AccountWideOpExclusivityAndWithdrawalFirst(t *testing.T) 
 
 	updatePaused := make(chan struct{})
 	releaseUpdate := make(chan struct{})
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      distV1,
 		GatewayID: "gw-r345.local",
@@ -167,7 +167,7 @@ func TestCorraldReview_AccountWideOpExclusivityAndWithdrawalFirst(t *testing.T) 
 			}
 			<-releaseUpdate
 		},
-	})
+	}))
 
 	aliceHost, _ := createAndPinHost(t, alice, srv, "acct-alice")
 	bobHost, _ := createAndPinHost(t, bob, srv, "acct-bob")
@@ -217,8 +217,8 @@ func TestCorraldReview_AccountWideOpExclusivityAndWithdrawalFirst(t *testing.T) 
 	installPaused := make(chan struct{})
 	releaseInstall := make(chan struct{})
 	srv2, home2 := startCorraldSSH(t)
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      distV1,
 		GatewayID: "gw-r345.local",
@@ -231,7 +231,7 @@ func TestCorraldReview_AccountWideOpExclusivityAndWithdrawalFirst(t *testing.T) 
 			}
 			<-releaseInstall
 		},
-	})
+	}))
 	delHost, _ := createAndPinHost(t, admin, srv2, "del-during-install")
 	startCorraldInstall(t, admin, delHost)
 	select {
@@ -527,8 +527,8 @@ func TestCorraldReview_InterruptedFirstInstallReconcilesNotRebind(t *testing.T) 
 	dist, _ := gw.LoadDist(v1Dir)
 	hit := make(chan struct{})
 	gate := make(chan struct{})
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      dist,
 		GatewayID: "gw-r11.local",
@@ -537,7 +537,7 @@ func TestCorraldReview_InterruptedFirstInstallReconcilesNotRebind(t *testing.T) 
 			close(hit)
 			<-gate
 		},
-	})
+	}))
 
 	startCorraldInstall(t, admin, hostID)
 	select {
@@ -557,13 +557,13 @@ func TestCorraldReview_InterruptedFirstInstallReconcilesNotRebind(t *testing.T) 
 
 	// Simulate hard gateway restart: swap to a brand-new Manager while DB still has
 	// state=installing + active op (without letting old op mark cancelled).
-	oldMgr := h.srv.corrald
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	oldMgr := h.srv.CorraldManager()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      dist,
 		GatewayID: "gw-r11.local",
 		SSH:       &webSSHProvider{s: h.srv},
-	})
+	}))
 	// Reconnect -> MUST reconcile ops/<id>.json + install.json -> start daemon -> running (NOT rebind!).
 	mustStatus(t, admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "shell"}}), http.StatusCreated, "reconnect after crash")
 	st := waitCorraldState(t, admin, hostID, "running")
@@ -893,8 +893,8 @@ func TestCorraldReview_PostUpdateCrashWindowPersistsAcrossRestart(t *testing.T) 
 			CrashThreshold:  2,
 		})
 	}
-	h.srv.corrald.Close()
-	h.srv.corrald = newMgr(distV1)
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(newMgr(distV1))
 
 	hostID, _ := createAndPinHost(t, admin, srv, "r22box")
 	startCorraldInstall(t, admin, hostID)
@@ -934,8 +934,8 @@ func TestCorraldReview_PostUpdateCrashWindowPersistsAcrossRestart(t *testing.T) 
 	}
 
 	// Gateway restarts (fresh gw.Manager, empty in-memory sharedConn!).
-	h.srv.corrald.Close()
-	h.srv.corrald = newMgr(distV2)
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(newMgr(distV2))
 	mustStatus(t, admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID, "open": map[string]any{"kind": "shell"}}), http.StatusCreated, "reconnect after restart")
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) && h.srv.CorraldManager().SharedConnCount() == 0 {
@@ -1159,10 +1159,10 @@ func TestCorraldReview_FailedThenSuccessfulLoginSharedAndIsolatedAttach(t *testi
 		c.GatewayID = "gw-r3.local"
 	})
 	installMgr := func() {
-		if h.srv.corrald != nil {
-			h.srv.corrald.Close()
+		if mgr := h.srv.CorraldManager(); mgr != nil {
+			mgr.Close()
 		}
-		h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+		h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 			Store:          h.store,
 			Dist:           dist,
 			GatewayID:      "gw-r3.local",
@@ -1178,7 +1178,7 @@ func TestCorraldReview_FailedThenSuccessfulLoginSharedAndIsolatedAttach(t *testi
 					SocketPath:        sockPath,
 				}, nil
 			},
-		})
+		}))
 	}
 	installMgr()
 

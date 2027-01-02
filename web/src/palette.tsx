@@ -4,6 +4,7 @@ import {
   ArrowLeftRight,
   ArrowRight,
   Bell,
+  BookmarkCheck,
   Bot,
   ChevronLeft,
   ChevronRight,
@@ -16,9 +17,11 @@ import {
   FolderOpen,
   Film,
   Gauge,
+  GitBranch,
   Globe,
   History,
   Import,
+  Inbox,
   KeyRound,
   Keyboard,
   Languages,
@@ -29,10 +32,13 @@ import {
   OctagonX,
   Palette as PaletteIcon,
   PanelLeft,
+  PanelRight,
   Pin,
   PinOff,
   Plus,
   RefreshCw,
+  RotateCcw,
+  RotateCw,
   ScrollText,
   Search,
   Server,
@@ -53,20 +59,27 @@ import { getLang, setLang, t, type I18nKey } from './i18n'
 import { match, navigate, usePath, useSearch } from './router'
 import { copyText, Dialog, keysInUse, useMedia, useToast } from './components/ui'
 import { useConnect } from './connect'
-import { isPi, knownSession, listAgents, matchQuery, rowTitle, useRunningSessions, type AgentRow } from './terminal/agents'
+import { hasSameWsParent, isPi, knownSession, listAgents, matchQuery, rowTitle, useRunningSessions, type AgentRow } from './terminal/agents'
 import { buildAgentAddress, sessionMuxKind } from './terminal/sessionName'
 import { rowFailedOf } from './terminal/agentOrder'
 import { countBgWork, formatBgRunningNote } from './terminal/sideState'
 import { dedupeRowSubtitle, tmuxSingleSubtitle } from './terminal/tmuxRow'
-import { useKeptConvoVersion } from './terminal/conversation'
+import { keptConvoState, useKeptConvoVersion } from './terminal/conversation'
+import { resolveLiveRestartPlan } from './terminal/reviveExited'
+import { getCachedWorktreeForDir, getWorktreeCacheVersion, subscribeWorktreeCache } from './terminal/worktreeCache'
 import { AgentIcon } from './terminal/agentIcons'
-import { askNewAgent } from './terminal/newAgent'
+import { askNewAgent } from './terminal/newAgentIntent'
 import { buildTerminalNewAgentAsk, NEW_AGENT_KEY } from './terminal/newAgentPolicy'
 import { openSettingsModal } from './pages/settingsModal'
-import { OPEN_PICKER, readFront, readTabs, readWorkspace } from './pages/agentTabs'
+import { getClosedTabsCount, OPEN_PICKER, readFront, readTabs, readWorkspace } from './pages/agentTabs'
+import { WORKSPACE_CHANGED_EVENT } from './terminal/agentWindow'
+import { isDraftTabKey } from './terminal/draftTabPolicy'
+import { openInNewTab } from './components/AppLink'
+import { applyPrefsPatchWithUndo } from './terminal/SchemePicker'
 import { flattenWorkspaceTabs } from './terminal/agentTabPolicy'
 import { toggleConvoSidebar } from './terminal/Conversation'
-import { setPrefs, usePrefs } from './prefs'
+import { getPrefs, usePrefs } from './prefs'
+import { isAgentsWorkbenchPath, primaryNavHref } from './routePolicy'
 import { useWorkbench } from './workbench'
 import {
   CHANGES_PANEL_KEY,
@@ -87,6 +100,7 @@ import {
   capGroupItems,
   clearRecentCommands,
   dispatchPaletteAction,
+  filterPaletteAgents,
   highlightMatches,
   initialPaletteSelection,
   isPaletteCommandShortcut,
@@ -111,6 +125,7 @@ import {
   sortPaletteCommands,
   splitShortcutCaps,
   stepPaletteSelection,
+  type PaletteAgentFilter,
   type PaletteContext,
   type PaletteGroup,
   type PalettePrefix,
@@ -142,6 +157,7 @@ type Item = {
   icon: ReactNode
   title: string
   sub?: string
+  branch?: string
   badge?: 'current' | 'open'
   recent?: boolean
   statusLabel?: string
@@ -280,7 +296,7 @@ function Palette({
   const prefs = usePrefs()
   const toast = useToast()
   const wb = useWorkbench()
-  const wide700 = useMedia('(min-width: 700px)')
+  const wide760 = useMedia('(min-width: 760px)')
   const wide900 = useMedia('(min-width: 900px)')
   const phoneSheet = useMedia('(max-width: 599.98px)')
   const coarse = useMedia('(pointer: coarse)')
@@ -306,6 +322,9 @@ function Palette({
   const { sessions } = useRunningSessions(true, 5000)
   const keptConvoVer = useKeptConvoVersion()
   const [hosts, setHosts] = useState<Host[] | null>(null)
+  const [agentFilters, setAgentFilters] = useState<Set<PaletteAgentFilter>>(() => new Set())
+  const [wtVer, setWtVer] = useState(() => getWorktreeCacheVersion())
+  useEffect(() => subscribeWorktreeCache(() => setWtVer(getWorktreeCacheVersion())), [])
   useEffect(() => {
     let live = true
     api<Host[]>('GET', '/api/hosts').then(
@@ -318,9 +337,15 @@ function Palette({
   }, [])
 
   const userId = me?.id ?? 0
-  const workspace = useMemo(() => readWorkspace(userId)?.state ?? null, [userId])
-  const tabs = useMemo(() => (workspace ? flattenWorkspaceTabs(workspace) : (readTabs(userId) ?? [])), [workspace, userId])
-  const frontTabId = useMemo(() => readFront(), [])
+  const [wsVer, setWsVer] = useState(0)
+  useEffect(() => {
+    const onWs = () => setWsVer((n) => n + 1)
+    window.addEventListener(WORKSPACE_CHANGED_EVENT, onWs)
+    return () => window.removeEventListener(WORKSPACE_CHANGED_EVENT, onWs)
+  }, [])
+  const workspace = useMemo(() => readWorkspace(userId)?.state ?? null, [userId, wsVer])
+  const tabs = useMemo(() => (workspace ? flattenWorkspaceTabs(workspace) : (readTabs(userId) ?? [])), [workspace, userId, wsVer])
+  const frontTabId = useMemo(() => readFront(), [wsVer])
   const frontTab = useMemo(() => tabs.find((x) => x.id === frontTabId) ?? null, [tabs, frontTabId])
   const hasSplitGroups = (workspace?.groups.length ?? 0) > 1
   const focusedGroupTabs = useMemo(() => {
@@ -352,11 +377,11 @@ function Palette({
       resolveFocusedAgentKey({
         path,
         search: urlSearch,
-        wide700,
+        wide760,
         frontTab,
         rows,
       }),
-    [path, urlSearch, rows, frontTab, wide700],
+    [path, urlSearch, rows, frontTab, wide760],
   )
 
   const activeTab = useMemo(
@@ -366,7 +391,29 @@ function Palette({
 
   const currentItemKey = currentAgentKey ? 'a ' + currentAgentKey : null
   const currentRow = useMemo(() => (currentAgentKey ? rows.find((r) => r.key === currentAgentKey) ?? null : null), [rows, currentAgentKey])
-  const inAgentConvo = path === '/agents' && (!!currentAgentKey || (wide700 && !!activeTab))
+  const currentWtInfo = useMemo(() => {
+    if (!currentRow) return null
+    const cached = currentRow.a.cwd ? getCachedWorktreeForDir(currentRow.s.host_id, currentRow.a.cwd, currentRow.s.id) : null
+    return {
+      mainDir: currentRow.a.worktree?.main || cached?.mainPath || '',
+      branch: currentRow.a.worktree?.branch || cached?.branch || '',
+    }
+  }, [currentRow, wtVer])
+  const toggleAgentFilter = (filter: PaletteAgentFilter) => {
+    setAgentFilters((prev) => {
+      const next = new Set(prev)
+      if (next.has(filter)) next.delete(filter)
+      else next.add(filter)
+      return next
+    })
+    setUserMoved(false)
+    setPickedKey(null)
+    inputRef.current?.focus()
+  }
+  const hasActiveAgentFilters = agentFilters.size > 0 && parsed.mode !== 'commands'
+  const showFilterChips = (parsed.mode === 'all' || parsed.mode === 'agents') && rows.length > 0
+  const isAgentsPage = isAgentsWorkbenchPath(path, prefs.defaultHome)
+  const inAgentConvo = isAgentsPage && (!!currentAgentKey || (wide760 && !!activeTab))
   const context = useMemo(() => resolvePaletteContext({ path, inAgentConvo }), [path, inAgentConvo])
   const contextLabelKey = CONTEXT_LABEL_KEYS[context]
   const termMatch = useMemo(() => match('/t/:id', path), [path])
@@ -375,7 +422,7 @@ function Palette({
   const railShortcut = useMemo(() => {
     const map: Partial<Record<string, string>> = {}
     if (!wb) return map
-    const order: string[] = ['agents', 'terminals', 'hosts', 'keys']
+    const order: string[] = ['agents', 'inbox', 'terminals', 'hosts']
     if (boot.recordings) order.push('recordings')
     order.forEach((k, idx) => {
       if (idx < 9) map[k] = railKeyName(idx + 1)
@@ -394,25 +441,63 @@ function Palette({
       f()
     }
     const showAgents = parsed.mode === 'all' || parsed.mode === 'agents'
-    const showHosts = parsed.mode === 'all' || parsed.mode === 'hosts'
-    const showCommands = parsed.mode === 'all' || parsed.mode === 'commands'
-    const caps = parsed.mode === 'all' ? PALETTE_CAPS.all : PALETTE_CAPS.single
+    const showHosts = !hasActiveAgentFilters && (parsed.mode === 'all' || parsed.mode === 'hosts')
+    const showCommands = !hasActiveAgentFilters && (parsed.mode === 'all' || parsed.mode === 'commands')
+    const caps = parsed.mode === 'all' && !hasActiveAgentFilters ? PALETTE_CAPS.all : PALETTE_CAPS.single
 
     const allAgents: Item[] = showAgents
-      ? sortPaletteAgents(
-          rows.map((r) => ({
-            row: r,
-            key: r.key,
-            status: r.status,
-            lost: r.lost,
-            since: r.a.since,
-            recentAt: recentMap[r.key],
-            hostName: r.s.host_name,
-            ws: r.ws,
-          })),
+      ? filterPaletteAgents(
+          sortPaletteAgents(
+            rows.map((r) => {
+              const cachedWt = r.a.cwd ? getCachedWorktreeForDir(r.s.host_id, r.a.cwd, r.s.id) : null
+              const wtBranch = r.a.worktree?.branch || cachedWt?.branch || ''
+              const wtMainDir = r.a.worktree?.main || cachedWt?.mainPath || ''
+              const isCur = r.key === currentAgentKey
+              const isOpen = !isCur && openTabKeys.has(r.key)
+              const failedText = rowFailedOf(r, r.status)
+              return {
+                row: r,
+                key: r.key,
+                hostId: r.s.host_id,
+                cwd: r.a.cwd,
+                worktreeMainDir: wtMainDir || undefined,
+                wtBranch,
+                status: r.status,
+                lost: r.lost,
+                exitAbnormal: r.a.exit_abnormal,
+                failed: failedText,
+                unreadDone: r.status === 'done' && !isCur,
+                isCurrent: isCur,
+                isOpen,
+                since: r.a.since,
+                recentAt: recentMap[r.key],
+                hostName: r.s.host_name,
+                ws: r.ws,
+              }
+            }),
+          ),
+          hasActiveAgentFilters ? agentFilters : [],
+          {
+            currentHostId: currentRow?.s.host_id ?? null,
+            currentCwd: currentRow?.a.cwd,
+            currentWorktreeMainDir: currentWtInfo?.mainDir || undefined,
+            openTabKeys,
+          },
         )
-          .filter(({ row: r }) => matchQuery(search, rowTitle(r), r.s.host_name, r.ws, r.a.cwd, r.a.agent, sessionMuxKind(r.s)))
-          .map(({ row: r }): Item => {
+          .filter(({ row: r, wtBranch, worktreeMainDir }) =>
+            matchQuery(
+              search,
+              rowTitle(r, { sameWsParent: hasSameWsParent(r, rows) }),
+              r.s.host_name,
+              r.ws,
+              r.a.cwd,
+              r.a.agent,
+              sessionMuxKind(r.s),
+              wtBranch,
+              worktreeMainDir,
+            ),
+          )
+          .map(({ row: r, wtBranch, failed: failedText, isCurrent: isCur, isOpen }): Item => {
             const bgTasks = r.a.bg_agent_list?.map((x) => ({ kind: 'agent', id: x.id, agent: x.agent, task: x.task, live: true }))
             const bgCmds = r.a.bg_cmds ? { n: r.a.bg_cmds, list: r.a.bg_cmd_list, tasks: r.a.bg_cmd_tasks } : undefined
             const st = agentPaletteStatus({
@@ -422,14 +507,12 @@ function Palette({
               bg: r.bg,
               cmds: bgCmds,
               tasks: bgTasks,
-              failed: rowFailedOf(r, r.status),
+              failed: typeof failedText === 'string' ? failedText : undefined,
             })
             const statusSub = st.hasBg
               ? formatBgRunningNote(countBgWork({ bgN: r.a.bg_n, cmds: bgCmds, tasks: bgTasks }), t, 'convo.status.bg')
               : undefined
-            const isCur = r.key === currentAgentKey
-            const isOpen = !isCur && openTabKeys.has(r.key)
-            const title = rowTitle(r)
+            const title = rowTitle(r, { sameWsParent: hasSameWsParent(r, rows) })
             const sub =
               r.s.persistence === 'tmux'
                 ? tmuxSingleSubtitle({
@@ -447,6 +530,7 @@ function Palette({
               icon: <AgentIcon program={r.a.agent} size={15} bare />,
               title,
               sub,
+              branch: wtBranch || undefined,
               badge: isCur ? 'current' : isOpen ? 'open' : undefined,
               statusLabel: st.labelKey ? t(st.labelKey as I18nKey) : undefined,
               statusSub,
@@ -482,10 +566,10 @@ function Palette({
         const tm = !host ? match('/t/:id', path) : null
         const termSess = tm ? (sessions?.find((x) => x.id === tm.id) ?? knownSession(tm.id)) : null
         const ask = host ? { hostId: host.id, hostName: host.name } : tm ? buildTerminalNewAgentAsk(termSess, tm.id) : undefined
-        if (path === '/agents') {
+        if (isAgentsPage) {
           askNewAgent(ask)
         } else {
-          navigate('/agents', false, null, false, () => askNewAgent(ask))
+          navigate(primaryNavHref('agents', prefs.defaultHome), false, null, false, () => askNewAgent(ask))
         }
       }
 
@@ -504,7 +588,7 @@ function Palette({
         if (currentRow) {
           return location.origin + buildAgentAddress({ s: currentRow.s.id, pane: currentRow.a.pane_id, session: currentRow.s })
         }
-        if (activeTab && path === '/agents' && (!currentAgentKey || activeTab.key === currentAgentKey)) {
+        if (activeTab && isAgentsPage && (!currentAgentKey || activeTab.key === currentAgentKey)) {
           const tabSess = (sessions ?? []).find((x) => x.id === activeTab.s)
           return location.origin + buildAgentAddress({ s: activeTab.s, pane: activeTab.pane, session: tabSess })
         }
@@ -514,10 +598,13 @@ function Palette({
 
       const fullTermUrl = (() => {
         if (currentRow) {
+          if (currentRow.s.persistence === 'acp') return ''
           const pane = currentRow.a.pane_id
           return `/t/${encodeURIComponent(currentRow.s.id)}${pane ? '?pane=' + encodeURIComponent(pane) : ''}`
         }
-        if (activeTab && path === '/agents' && (!currentAgentKey || activeTab.key === currentAgentKey)) {
+        if (activeTab && isAgentsPage && (!currentAgentKey || activeTab.key === currentAgentKey)) {
+          const tabSess = (sessions ?? []).find((x) => x.id === activeTab.s)
+          if (tabSess?.persistence === 'acp') return ''
           return `/t/${encodeURIComponent(activeTab.s)}${activeTab.pane ? '?pane=' + encodeURIComponent(activeTab.pane) : ''}`
         }
         return ''
@@ -546,16 +633,18 @@ function Palette({
 
       // 1. Active agent conversation commands (contextBoost: 0)
       if (inAgentConvo) {
-        pushCmd({
-          key: 'c term-view',
-          icon: <SquareTerminal size={15} strokeWidth={1.75} aria-hidden="true" />,
-          title: t('palette.toggleTermView'),
-          sub: catConvo,
-          shortcut: TERM_VIEW_KEY,
-          keywords: 'terminal chat view switch toggle 切换 聊天 终端 视图',
-          contextBoost: 0,
-          run: () => dispatchPaletteAction({ type: 'toggle-term-view', targetKey: currentAgentKey ?? undefined }),
-        })
+        if (currentRow?.s.persistence !== 'acp') {
+          pushCmd({
+            key: 'c term-view',
+            icon: <SquareTerminal size={15} strokeWidth={1.75} aria-hidden="true" />,
+            title: t('palette.toggleTermView'),
+            sub: catConvo,
+            shortcut: TERM_VIEW_KEY,
+            keywords: 'terminal chat view switch toggle 切换 聊天 终端 视图',
+            contextBoost: 0,
+            run: () => dispatchPaletteAction({ type: 'toggle-term-view', targetKey: currentAgentKey ?? undefined }),
+          })
+        }
         pushCmd({
           key: 'c find-convo',
           icon: <Search size={15} strokeWidth={1.75} aria-hidden="true" />,
@@ -565,6 +654,15 @@ function Palette({
           keywords: 'find search messages conversation 查找 搜索 消息 对话',
           contextBoost: 0,
           run: () => dispatchPaletteAction({ type: 'find-in-convo', targetKey: currentAgentKey ?? undefined }),
+        })
+        pushCmd({
+          key: 'c toggle-dock',
+          icon: <PanelRight size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.toggleDock'),
+          sub: catConvo,
+          keywords: 'dock right panel context auxiliary toggle 辅助 面板 右侧 展开 收起',
+          contextBoost: 0,
+          run: () => dispatchPaletteAction({ type: 'toggle-dock', targetKey: currentAgentKey ?? undefined }),
         })
         pushCmd({
           key: 'c files',
@@ -656,6 +754,33 @@ function Palette({
             run: () => dispatchPaletteAction({ type: 'interrupt-agent', targetKey: currentAgentKey ?? undefined }),
           })
         }
+        if (currentRow) {
+          const kept = keptConvoState(currentRow.s.id, currentRow.a.pane_id)
+          const restartPlan = resolveLiveRestartPlan({
+            persistence: currentRow.s.persistence,
+            pane: currentRow.a.pane_id,
+            lost: currentRow.lost,
+            reconnecting: currentRow.reconnecting,
+            exited: currentRow.a.exited,
+            standaloneExited: Boolean(currentRow.s.standalone_exited),
+            rawAgent: currentRow.a.agent,
+            boundAgent: kept?.bind?.agent,
+            rowSession: currentRow.a.session,
+            boundSession: kept?.bind?.session,
+            noSessionSentinel: '__no_session__',
+          })
+          if (restartPlan.visible && restartPlan.enabled) {
+            pushCmd({
+              key: 'c restart-agent',
+              icon: <RotateCw size={15} strokeWidth={1.75} aria-hidden="true" />,
+              title: t('palette.restartAgent'),
+              sub: catConvo,
+              keywords: 'restart reload cli upgrade resume agent 重启 刷新 智能体 恢复',
+              contextBoost: 0,
+              run: () => dispatchPaletteAction({ type: 'restart-agent', targetKey: currentAgentKey ?? undefined }),
+            })
+          }
+        }
         if (curLink) {
           pushCmd({
             key: 'c copylink',
@@ -690,7 +815,7 @@ function Palette({
         })
 
         // 2. Tab & split workspace commands (contextBoost: 1)
-        if (wide700 && activeTab) {
+        if (wide760 && activeTab) {
           pushCmd({
             key: 'c split-toggle',
             icon: <Columns2 size={15} strokeWidth={1.75} aria-hidden="true" />,
@@ -734,20 +859,39 @@ function Palette({
               run: () => dispatchPaletteAction({ type: 'focus-other-split' }),
             })
           }
-          pushCmd({
-            key: 'c pintab',
-            icon: activeTab.preview ? <Pin size={15} strokeWidth={1.75} aria-hidden="true" /> : <PinOff size={15} strokeWidth={1.75} aria-hidden="true" />,
-            title: t(activeTab.preview ? 'palette.pinTab' : 'palette.unpinTab'),
-            sub: catTab,
-            keywords: 'pin unpin tab preview 固定 取消固定 标签',
-            contextBoost: 1,
-            run: () =>
-              dispatchPaletteAction({
-                type: activeTab.preview ? 'pin-tab' : 'unpin-tab',
-                tabId: activeTab.id,
-                targetKey: currentAgentKey ?? undefined,
-              }),
-          })
+          if (activeTab.preview) {
+            pushCmd({
+              key: 'c keeptab',
+              icon: <BookmarkCheck size={15} strokeWidth={1.75} aria-hidden="true" />,
+              title: t('agentTabs.pin'),
+              sub: catTab,
+              keywords: 'keep tab open preview promote 保持 打开 预览 标签',
+              contextBoost: 1,
+              run: () =>
+                dispatchPaletteAction({
+                  type: 'keep-tab-open',
+                  tabId: activeTab.id,
+                  targetKey: currentAgentKey ?? undefined,
+                }),
+            })
+          }
+          if (!isDraftTabKey(activeTab.key)) {
+            const isPinnedTab = Boolean(activeTab.pinned)
+            pushCmd({
+              key: 'c pintab',
+              icon: isPinnedTab ? <PinOff size={15} strokeWidth={1.75} aria-hidden="true" /> : <Pin size={15} strokeWidth={1.75} aria-hidden="true" />,
+              title: t(isPinnedTab ? 'palette.unpinTab' : 'palette.pinTab'),
+              sub: catTab,
+              keywords: 'pin unpin tab 固定 取消固定 标签',
+              contextBoost: 1,
+              run: () =>
+                dispatchPaletteAction({
+                  type: isPinnedTab ? 'unpin-tab' : 'pin-tab',
+                  tabId: activeTab.id,
+                  targetKey: currentAgentKey ?? undefined,
+                }),
+            })
+          }
           pushCmd({
             key: 'c closetab',
             icon: <X size={15} strokeWidth={1.75} aria-hidden="true" />,
@@ -762,6 +906,22 @@ function Palette({
                 targetKey: currentAgentKey ?? undefined,
               }),
           })
+          if (!isDraftTabKey(activeTab.key)) {
+            pushCmd({
+              key: 'c move-tab-new-window',
+              icon: <ExternalLink size={15} strokeWidth={1.75} aria-hidden="true" />,
+              title: t('palette.moveTabToNewWindow'),
+              sub: catTab,
+              keywords: 'move tab new window detach popout 移到 移动 当前 标签 新窗口',
+              contextBoost: 1,
+              run: () =>
+                dispatchPaletteAction({
+                  type: 'move-tab-to-new-window',
+                  tabId: activeTab.id,
+                  targetKey: currentAgentKey ?? undefined,
+                }),
+            })
+          }
           if (hasMultiTabs) {
             pushCmd({
               key: 'c close-other-tabs',
@@ -857,6 +1017,34 @@ function Palette({
 
       // 4. Global & context-boosted core commands
       pushCmd({
+        key: 'c inbox',
+        icon: <Inbox size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.toInbox'),
+        sub: catNav,
+        badge: path === '/inbox' ? 'current' : undefined,
+        shortcut: railShortcut.inbox,
+        keywords: 'inbox focus decisions results triage 收件箱 待处理 决策 结果',
+        contextBoost: context === 'agents-list' || context === 'agent-convo' ? 0 : 1,
+        run: () => navigate('/inbox'),
+      })
+      pushCmd({
+        key: 'c wb-draft-tab',
+        icon: <Plus size={15} aria-hidden="true" />,
+        title: t('palette.newDraftTab'),
+        sub: catConvo,
+        keywords: 'new blank conversation draft tab 新建 空白 对话 标签',
+        contextBoost: context === 'agents-list' || context === 'agent-convo' ? 0 : 1,
+        run: () => {
+          if (isAgentsPage) {
+            dispatchPaletteAction({ type: 'open-draft-tab' })
+          } else {
+            navigate(primaryNavHref('agents', getPrefs().defaultHome), false, null, false, () =>
+              queuePendingPaletteAction({ type: 'open-draft-tab' }),
+            )
+          }
+        },
+      })
+      pushCmd({
         key: 'c new',
         icon: <Plus size={15} aria-hidden="true" />,
         title: t('palette.newAgent'),
@@ -866,8 +1054,43 @@ function Palette({
         contextBoost: context === 'agents-list' || context === 'terminal' ? 0 : 1,
         run: () => openNewAgent(),
       })
+      pushCmd({
+        key: 'c new-window',
+        icon: <ExternalLink size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.newWindow'),
+        sub: catTab,
+        keywords: 'new window open separate workspace 新建 窗口 新窗口',
+        contextBoost: isAgentsPage ? 1 : 2,
+        run: () => openInNewTab(location.origin + '/agents?new_win=1'),
+      })
 
-      if (path === '/agents') {
+      if (isAgentsPage && wide760) {
+        pushCmd({
+          key: 'c recent-tabs',
+          icon: <History size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.recentTabs'),
+          sub: catTab,
+          shortcut: mac ? '⌥Q' : 'Alt+Q',
+          keywords: 'recent tabs switch mru history 最近 标签 切换',
+          contextBoost: 1,
+          run: () => dispatchPaletteAction({ type: 'recent-tabs' }),
+        })
+      }
+
+      if (isAgentsPage && wide760 && getClosedTabsCount() > 0) {
+        pushCmd({
+          key: 'c reopen-closed-tab',
+          icon: <RotateCcw size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('tabs.reopenClosed'),
+          sub: catTab,
+          shortcut: mac ? '⌘⇧T' : 'Ctrl+Shift+T',
+          keywords: 'reopen closed tab undo restore 恢复 重新打开 关闭 标签',
+          contextBoost: 1,
+          run: () => dispatchPaletteAction({ type: 'reopen-closed-tab' }),
+        })
+      }
+
+      if (isAgentsPage) {
         pushCmd({
           key: 'c quick-switch',
           icon: <ArrowRight size={15} strokeWidth={1.75} aria-hidden="true" />,
@@ -880,7 +1103,7 @@ function Palette({
         })
       }
 
-      if (path === '/agents' && wide900) {
+      if (isAgentsPage && wide900) {
         pushCmd({
           key: 'c sidebar',
           icon: <PanelLeft size={15} strokeWidth={1.75} aria-hidden="true" />,
@@ -987,7 +1210,7 @@ function Palette({
         badge: prefs.theme === 'light' ? 'current' : undefined,
         keywords: 'theme light appearance 主题 浅色 外观',
         contextBoost: 2,
-        run: () => setPrefs({ theme: 'light' }),
+        run: () => applyPrefsPatchWithUndo({ theme: 'light' }, t('theme.switchedToast', { name: t('settings.themeLight') }), toast),
       })
       pushCmd({
         key: 'c theme-dark',
@@ -997,7 +1220,7 @@ function Palette({
         badge: prefs.theme === 'dark' ? 'current' : undefined,
         keywords: 'theme dark appearance 主题 深色 暗色 外观',
         contextBoost: 2,
-        run: () => setPrefs({ theme: 'dark' }),
+        run: () => applyPrefsPatchWithUndo({ theme: 'dark' }, t('theme.switchedToast', { name: t('settings.themeDark') }), toast),
       })
       pushCmd({
         key: 'c theme-system',
@@ -1007,7 +1230,7 @@ function Palette({
         badge: prefs.theme === 'system' ? 'current' : undefined,
         keywords: 'theme system auto appearance 主题 跟随系统 自动 外观',
         contextBoost: 2,
-        run: () => setPrefs({ theme: 'system' }),
+        run: () => applyPrefsPatchWithUndo({ theme: 'system' }, t('theme.switchedToast', { name: t('settings.themeSystem') }), toast),
       })
       pushCmd({
         key: 'c lang',
@@ -1028,9 +1251,9 @@ function Palette({
         shortcut: railShortcut.agents,
         keywords: 'agents conversations 智能体 对话',
         contextBoost: 2,
-        run: () => navigate('/agents'),
+        run: () => navigate(primaryNavHref('agents', getPrefs().defaultHome)),
       })
-      if (wide700) {
+      if (wide760) {
         pushCmd({
           key: 'c terms',
           icon: <SquareTerminal size={15} strokeWidth={1.75} aria-hidden="true" />,
@@ -1050,7 +1273,7 @@ function Palette({
         shortcut: railShortcut.hosts,
         keywords: 'hosts servers 主机',
         contextBoost: 2,
-        run: () => navigate('/'),
+        run: () => navigate('/hosts'),
       })
       pushCmd({
         key: 'c keys',
@@ -1294,15 +1517,21 @@ function Palette({
     recentCmds,
     currentAgentKey,
     currentRow,
+    currentWtInfo,
+    agentFilters,
+    hasActiveAgentFilters,
+    wtVer,
     openTabKeys,
     inAgentConvo,
-    wide700,
+    wide760,
     wide900,
     activeTab,
     hasSplitGroups,
     hasMultiTabs,
     hasMultiGroupTabs,
+    wsVer,
     prefs.theme,
+    prefs.defaultHome,
     railShortcut,
     boot.recordings,
     boot.forwarding,
@@ -1376,6 +1605,24 @@ function Palette({
       return (
         <div className="palette-empty">
           <p className="palette-empty-title">{t('common.loading')}</p>
+        </div>
+      )
+    }
+    if (hasActiveAgentFilters) {
+      return (
+        <div className="palette-empty">
+          <p className="palette-empty-title">{t('palette.noneFiltered')}</p>
+          <p className="palette-empty-hint">{t('palette.noneFilteredHint')}</p>
+          <button
+            type="button"
+            className="btn palette-filter-reset"
+            onClick={() => {
+              setAgentFilters(new Set())
+              inputRef.current?.focus()
+            }}
+          >
+            {t('palette.filterClear')}
+          </button>
         </div>
       )
     }
@@ -1460,26 +1707,68 @@ function Palette({
         )}
       </div>
       <div className="palette-modes" role="group" aria-label={t('palette.modeHint')}>
-        {modes.map((m) => {
-          const active = parsed.prefix === m.prefix
-          return (
-            <button
-              key={m.prefix}
-              type="button"
-              tabIndex={-1}
-              className={'palette-mode' + (active ? ' is-active' : '')}
-              aria-pressed={active}
-              onClick={() => togglePrefix(m.prefix)}
-            >
-              <span className="palette-mode-sig" aria-hidden="true">
-                {m.prefix}
-              </span>
-              <span>{m.label}</span>
-            </button>
-          )
-        })}
+        <div className="palette-mode-track">
+          {modes.map((m) => {
+            const active = parsed.prefix === m.prefix
+            return (
+              <button
+                key={m.prefix}
+                type="button"
+                tabIndex={-1}
+                className={'palette-mode' + (active ? ' is-active' : '')}
+                aria-pressed={active}
+                onClick={() => togglePrefix(m.prefix)}
+              >
+                <span className="palette-mode-sig" aria-hidden="true">
+                  {m.prefix}
+                </span>
+                <span>{m.label}</span>
+              </button>
+            )
+          })}
+        </div>
         {contextLabelKey && <span className="palette-ctx">{t(contextLabelKey)}</span>}
       </div>
+      {showFilterChips && (
+        <div className="palette-filter-chips" role="group" aria-label={t('palette.filterAria')}>
+          {(
+            [
+              { id: 'host', label: t('palette.filterHost'), disabled: !(currentRow && currentRow.s.host_id > 0) },
+              { id: 'project', label: t('palette.filterProject'), disabled: !currentRow?.a.cwd },
+              { id: 'needs', label: t('palette.filterNeeds'), disabled: false },
+              { id: 'open', label: t('palette.filterOpen'), disabled: false },
+            ] as const
+          ).map((chip) => {
+            const active = agentFilters.has(chip.id)
+            return (
+              <button
+                key={chip.id}
+                type="button"
+                tabIndex={-1}
+                disabled={chip.disabled && !active}
+                className={'palette-filter-chip' + (active ? ' is-active' : '')}
+                aria-pressed={active}
+                onClick={() => toggleAgentFilter(chip.id)}
+              >
+                {chip.label}
+              </button>
+            )
+          })}
+          {agentFilters.size > 0 && (
+            <button
+              type="button"
+              tabIndex={-1}
+              className="palette-filter-clear"
+              onClick={() => {
+                setAgentFilters(new Set())
+                inputRef.current?.focus()
+              }}
+            >
+              {t('palette.filterClear')}
+            </button>
+          )}
+        </div>
+      )}
       <div className="palette-list" id="palette-list" role="listbox" ref={listRef} aria-label={t('palette.title')}>
         {!items.length && emptyBlock}
         {items.map((it, i) => {
@@ -1536,6 +1825,14 @@ function Palette({
                     {it.sub && (
                       <span className="palette-sub">
                         <Highlight text={it.sub} query={search} />
+                      </span>
+                    )}
+                    {it.branch && (
+                      <span className="palette-branch-pill" title={it.branch}>
+                        <GitBranch size={11} aria-hidden="true" />
+                        <span>
+                          <Highlight text={it.branch} query={search} />
+                        </span>
                       </span>
                     )}
                   </span>

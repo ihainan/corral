@@ -32,7 +32,7 @@ import (
 // compare-and-swap afterward (same contract as Claude Code's settings.json).
 
 const (
-	agyModelsCommand = `PATH="$HOME/.local/bin:$HOME/bin:/usr/local/bin:$PATH" agy models 2>/dev/null`
+	agyModelsCommand = "sh -c 'PATH=\"$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"\n" + agentSupplementPathBody + "\nexec agy models 2>/dev/null'"
 
 	agySettingsReadCommand = `f="$HOME/.gemini/antigravity-cli/settings.json"
 if [ -L "$f" ]; then f=$(readlink -f "$f") && [ -n "$f" ] || exit 5; fi
@@ -983,11 +983,15 @@ func (s *Server) convoAgyModel(w http.ResponseWriter, ctx context.Context, sess 
 		return
 	}
 	if sd, _, _, okSurvey := agyDetectFeedbackSurveyFromRaw(rawAnsi, paneCols); okSurvey {
-		*outcome, *reason = "refused", "proactive_feedback"
-		writeErrorExtra(w, http.StatusConflict, "proactive_feedback", "Antigravity CLI is showing an experience survey; skip it to continue.", map[string]any{
-			"survey_digest": sd,
-		})
-		return
+		if newRaw, newCols, skipped := s.autoSkipAgySurveyIfPresent(ctx, sess, pane, socket, pid, start, sid, "", rawAnsi, paneCols, nil); skipped {
+			rawAnsi, paneCols = newRaw, newCols
+		} else {
+			*outcome, *reason = "refused", "proactive_feedback"
+			writeErrorExtra(w, http.StatusConflict, "proactive_feedback", "Antigravity CLI is showing an experience survey; skip it to continue.", map[string]any{
+				"survey_digest": sd,
+			})
+			return
+		}
 	}
 	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawAnsi)), "")
 	if ierr := agyIdleInputColorWithCols(string(rawAnsi), paneCols); ierr != nil && !errors.Is(ierr, errAgyModePrompt) {
@@ -1068,11 +1072,15 @@ func (s *Server) convoAgyEffort(w http.ResponseWriter, ctx context.Context, sess
 		return
 	}
 	if sd, _, _, okSurvey := agyDetectFeedbackSurveyFromRaw(rawAnsi, paneCols); okSurvey {
-		*outcome, *reason = "refused", "proactive_feedback"
-		writeErrorExtra(w, http.StatusConflict, "proactive_feedback", "Antigravity CLI is showing an experience survey; skip it to continue.", map[string]any{
-			"survey_digest": sd,
-		})
-		return
+		if newRaw, newCols, skipped := s.autoSkipAgySurveyIfPresent(ctx, sess, pane, socket, pid, start, sid, "", rawAnsi, paneCols, nil); skipped {
+			rawAnsi, paneCols = newRaw, newCols
+		} else {
+			*outcome, *reason = "refused", "proactive_feedback"
+			writeErrorExtra(w, http.StatusConflict, "proactive_feedback", "Antigravity CLI is showing an experience survey; skip it to continue.", map[string]any{
+				"survey_digest": sd,
+			})
+			return
+		}
 	}
 	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawAnsi)), "")
 	if ierr := agyIdleInputColorWithCols(string(rawAnsi), paneCols); ierr != nil && !errors.Is(ierr, errAgyModePrompt) {
@@ -1220,7 +1228,7 @@ func (s *Server) runAgySlashSwitch(
 		*reason = "check_failed"
 		writeError(w, http.StatusConflict, "check_failed", "could not verify the agent in this pane; nothing was sent")
 		return
-	case errors.As(err, &exitErr) && (exitErr.Status == exitCheckFailedTyped || exitErr.Status == exitPartialSent):
+	case errors.As(err, &exitErr) && (exitErr.Status == exitCheckFailedTyped || exitErr.Status == exitPartialSent || exitErr.Status == 5):
 		stage := gatedErrorStage(err, refusalMeta)
 		// Restore Antigravity's default model ONLY if the submitting key may
 		// have been sent (stage == "after_enter" or partial_sent). Before the

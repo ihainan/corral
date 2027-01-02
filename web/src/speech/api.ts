@@ -56,7 +56,7 @@ function normalizeConfig(raw: unknown): SpeechConfig {
 }
 
 export async function fetchSpeechConfig(signal?: AbortSignal): Promise<SpeechConfig> {
-  const sentAt = authGen()
+  const sentAt = (authGen.req ?? authGen)()
   const ctl = new AbortController()
   const onAbort = () => ctl.abort()
   if (signal?.aborted) ctl.abort()
@@ -101,7 +101,7 @@ export interface TranscribeOptions {
  * Parses both contract.md's `{"code","message"}` and Corral's `{"error","message","extra"}`.
  */
 export async function transcribeAudio(wav: Blob, opts: TranscribeOptions = {}): Promise<TranscribeResult> {
-  const sentAt = authGen()
+  const sentAt = (authGen.req ?? authGen)()
   const ctl = new AbortController()
   let timedOut = false
   const onAbort = () => ctl.abort()

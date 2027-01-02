@@ -563,15 +563,54 @@ self.addEventListener('notificationclick', (e) => {
   e.waitUntil(openPage(url))
 })
 
+// Probe an /agents window to rank how well it matches a notification target:
+// 3 = visible active/split pane, 2 = background tab, 1 = ready /agents window, 0 = login/modal/unready.
+function probeAgentClient(c, href) {
+  if (typeof MessageChannel !== 'function') return Promise.resolve(0)
+  return new Promise((resolve) => {
+    let settled = false
+    const ch = new MessageChannel()
+    const finish = (rank) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      try {
+        ch.port1.close()
+      } catch {
+        /* ignore */
+      }
+      resolve(typeof rank === 'number' ? rank : 0)
+    }
+    const timer = setTimeout(() => finish(0), 220)
+    ch.port1.onmessage = (e) => finish(e.data && typeof e.data.rank === 'number' ? e.data.rank : 0)
+    try {
+      c.postMessage({ t: 'probe-agent', url: href }, [ch.port2])
+    } catch {
+      finish(0)
+    }
+  })
+}
+
 // openPage shows an address of Corral in a window: one showing it already,
 // one with terminal tabs, one elsewhere in Corral, or a new one.
 function openPage(url) {
   return (
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (list) => {
       const path = (c) => new URL(c.url).pathname
       // A window already showing it comes to the front as it is.
-      const same = list.find((c) => path(c) === url.pathname)
-      if (same) {
+      const sameList = list.filter((c) => path(c) === url.pathname)
+      if (sameList.length) {
+        let same = sameList[0]
+        if (sameList.length > 1 && url.pathname === '/agents') {
+          const ranks = await Promise.all(sameList.map((c) => probeAgentClient(c, url.href)))
+          let bestRank = ranks[0]
+          for (let i = 1; i < ranks.length; i++) {
+            if (ranks[i] > bestRank) {
+              bestRank = ranks[i]
+              same = sameList[i]
+            }
+          }
+        }
         const answerErr = url.searchParams.get('answer_err')
         const onlyAnswerErr = !!answerErr && [...url.searchParams.keys()].every((k) => k === 'answer_err')
         if (onlyAnswerErr) {

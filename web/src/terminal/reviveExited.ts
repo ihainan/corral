@@ -102,3 +102,61 @@ export function resolveExitedRevivePlan(input: ResolveExitedReviveInput): Exited
     canDirectLaunch: Boolean(resumeId && dir),
   }
 }
+
+export interface ResolveLiveRestartInput {
+  persistence?: string
+  pane?: string | null
+  lost?: boolean
+  reconnecting?: boolean
+  exited?: boolean
+  standaloneExited?: boolean
+  rawAgent?: string | null
+  boundAgent?: string | null
+  rowSession?: string | null
+  boundSession?: string | null
+  noSessionSentinel?: string
+}
+
+export type LiveRestartPlan =
+  | { visible: false }
+  | { visible: true; enabled: false; kind: RevivableAgentKind; pane: string; disabledReasonKey: 'agent.restartNoSessionHint' }
+  | { visible: true; enabled: true; kind: RevivableAgentKind; pane: string; session: string }
+
+// Determine whether a live herdr/tmux agent pane can be restarted in-place via
+// POST /api/sessions/:id/agents/restart. Resumable agents without a bound/row
+// session ID remain visible but disabled with an explanatory 1-line hint.
+export function resolveLiveRestartPlan(input: ResolveLiveRestartInput): LiveRestartPlan {
+  if (input.persistence !== 'herdr' && input.persistence !== 'tmux') {
+    return { visible: false }
+  }
+  if (input.lost || input.reconnecting || input.exited || input.standaloneExited) {
+    return { visible: false }
+  }
+  const pane = (input.pane ?? '').trim()
+  if (!pane) return { visible: false }
+  const kind = normalizeRevivableKind(input.boundAgent) ?? normalizeRevivableKind(input.rawAgent)
+  if (!kind) return { visible: false }
+  const sentinel = input.noSessionSentinel ?? ''
+  const cleanSession = (v?: string | null): string => {
+    const trimmed = (v ?? '').trim()
+    if (!trimmed || (sentinel && trimmed === sentinel)) return ''
+    return trimmed
+  }
+  const session = cleanSession(input.boundSession) || cleanSession(input.rowSession)
+  if (!session) {
+    return {
+      visible: true,
+      enabled: false,
+      kind,
+      pane,
+      disabledReasonKey: 'agent.restartNoSessionHint',
+    }
+  }
+  return {
+    visible: true,
+    enabled: true,
+    kind,
+    pane,
+    session,
+  }
+}

@@ -79,6 +79,7 @@ import { triggerCorraldHintsCheck } from '../corraldApi'
 import { navigate, registerNavGuard, usePath } from '../router'
 import { rememberSettingsScroll, signOut, takeSettingsScroll, useSession } from '../app'
 import { BackButton, Confirm, CopyButton, Dialog, Field, LoadError, useMedia, useToast } from '../components/ui'
+import { CorralMascot } from '../components/CorralMascot'
 import { InfoTip, Seg, Setting, SettingNavRow, Switch } from '../components/SettingsControls'
 import { LlmConnectionDialog, type LlmConnectionValue } from '../components/LlmConnectionDialog'
 import { ConnectionSummary } from '../components/ConnectionSummary'
@@ -136,7 +137,7 @@ import {
   type WebhookDraftMap,
   type WebhookFormState,
 } from './webhookSettingsLogic'
-import { CurrentScheme, SchemeDialog, useCurrentSchemeName } from '../terminal/SchemePicker'
+import { applyPrefsPatchWithUndo, CurrentScheme, SchemeDialog, useCurrentSchemeName } from '../terminal/SchemePicker'
 import { TwoStepSetting } from './TwoStep'
 import { ssoErrorText } from './Auth'
 import { CustomKeysSection } from './CustomKeys'
@@ -1894,7 +1895,7 @@ function DeliveriesSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
   }
 
   return (
-    <section className="section" data-setting-item="deliveries">
+    <section className="section sm-sub-head-sr" data-setting-item="deliveries">
       <h2>{t('push.delivery.title')}</h2>
       <div className="settings-group">
         <div className="setting setting-stack">
@@ -2439,6 +2440,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
   const ttId = useId()
   const fsId = useId()
   const clipId = useId()
+  const defaultHomeId = useId()
 
   const stepFont = (d: number) => setPrefs({ fontSize: Math.min(FONT_MAX, Math.max(FONT_MIN, prefs.fontSize + d)) })
 
@@ -2447,7 +2449,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
       if (sub === 'shortcuts') {
         return (
           <>
-            <section className="section" data-setting-item="shortcuts">
+            <section className="section sm-sub-head-sr" data-setting-item="shortcuts">
               <h2>{t('settings.sub.shortcuts')}</h2>
               <div className="settings-group">
                 <Setting label={t('settings.general.scSettings')}>
@@ -2525,7 +2527,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
       }
       if (sub === 'advanced') {
         return (
-          <section className="section">
+          <section className="section sm-sub-head-sr">
             <h2>{t('settings.sub.advanced')}</h2>
             <div className="settings-group">
               {isSettingItemVisible('keysFirst', visibility) && (
@@ -2567,16 +2569,10 @@ function SettingsCategoryContent(props: SettingsContentProps) {
         const docs = corralDocLinks(getLang())
         return (
           <>
-            <section className="section">
+            <section className="section sm-sub-head-sr">
               <h2>{t('settings.sub.about')}</h2>
               <div className="settings-group">
-                <div className="setting">
-                  <span className="setting-row-ic" aria-hidden="true"><Info {...ROW_ICON} /></span>
-                  <div className="setting-label">
-                    <span>Corral</span>
-                    <span className="hint">{t('settings.about.appDesc')}</span>
-                  </div>
-                </div>
+                <AboutMascotHero />
                 <Setting label={t('settings.about.version')} hint={fullCommitText} icon={<Hash {...ROW_ICON} />} itemId="version">
                   <div className="settings-inline">
                     <span className="sm-version-val mono" title={fullCommitText}>{versionInfo.display}</span>
@@ -2600,7 +2596,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
                   onClick={() => {
                     setPrefs({ onboardingDismissed: false })
                     onClose?.()
-                    navigate('/?guide=1')
+                    navigate('/hosts?guide=1')
                   }}
                 >
                   <span className="setting-row-ic" aria-hidden="true"><BookOpen {...ROW_ICON} /></span>
@@ -2668,7 +2664,10 @@ function SettingsCategoryContent(props: SettingsContentProps) {
                   labelledBy={themeId}
                   value={prefs.theme}
                   options={[['system', t('settings.themeSystem')], ['light', t('settings.themeLight')], ['dark', t('settings.themeDark')]]}
-                  onChange={(v) => setPrefs({ theme: v })}
+                  onChange={(v) => {
+                    const name = t(v === 'light' ? 'settings.themeLight' : v === 'dark' ? 'settings.themeDark' : 'settings.themeSystem')
+                    applyPrefsPatchWithUndo({ theme: v }, t('theme.switchedToast', { name }), toast)
+                  }}
                 />
               </Setting>
               <Setting label={t('settings.language')} hint={t('settings.themeHint')} icon={<Languages {...ROW_ICON} />} id={langId} itemId="language">
@@ -2679,6 +2678,14 @@ function SettingsCategoryContent(props: SettingsContentProps) {
                   onChange={(v) => {
                     if (v !== lang) onRequestLang(v)
                   }}
+                />
+              </Setting>
+              <Setting label={t('settings.defaultHome')} hint={t('settings.defaultHomeHint')} icon={<Bot {...ROW_ICON} />} id={defaultHomeId} itemId="defaultHome" wide>
+                <Seg
+                  labelledBy={defaultHomeId}
+                  value={prefs.defaultHome}
+                  options={[['agents', t('settings.defaultHomeAgents')], ['hosts', t('settings.defaultHomeHosts')]]}
+                  onChange={(v) => setPrefs({ defaultHome: v })}
                 />
               </Setting>
             </div>
@@ -2721,7 +2728,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
       if (sub === 'sidebar') {
         const pinnedCount = prefs.pinnedAgents.length
         return (
-          <section className="section">
+          <section className="section sm-sub-head-sr">
             <h2>{t('settings.sub.sidebar')}</h2>
             <div className="settings-group">
               <Setting label={t('convo.order.groupBy')} hint={t('settings.syncedHint')} icon={<Layers {...ROW_ICON} />} id={grpId} itemId="sidebarGroup" wide>
@@ -2797,7 +2804,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
     case 'terminal':
       if (sub === 'advanced') {
         return (
-          <section className="section">
+          <section className="section sm-sub-head-sr">
             <h2>{t('settings.sub.advanced')}</h2>
             <div className="settings-group">
               {isSettingItemVisible('optionIsMeta', visibility) && (
@@ -2912,7 +2919,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
       const touchLayout = layoutIn(prefs.keyLayout, prefs.customKeys)
       const customKeyCount = [...touchLayout.pinned, ...touchLayout.row].filter((k) => !isBuiltin(k)).length
       return (
-        <section className="section">
+        <section className="section sm-sub-head-sr">
           <h2>{t('settings.touch')}</h2>
           <div className="settings-group">
             <Switch
@@ -2958,7 +2965,7 @@ function SettingsCategoryContent(props: SettingsContentProps) {
       if (sub === 'tokens') return <AccessTokensSubpage />
       return (
         <>
-          <section className="section">
+          <section className="section sm-sub-head-sr">
             <h2>{t('settings.account')}</h2>
             <div className="settings-group">
               <div className="sm-profile-banner">
@@ -4459,9 +4466,74 @@ function PasswordDialog({ onClose }: { onClose: () => void }) {
         {error && <p className="err" role="alert">{error}</p>}
         <div className="dialog-actions">
           <button type="button" className="btn" onClick={close} disabled={busy}>{t('common.cancel')}</button>
-          <button className="btn btn-primary" disabled={busy || !cur || next.length < 8 || !again}>{t('settings.password')}</button>
+          <button type="submit" className="btn btn-primary" disabled={busy || !cur || next.length < 8 || !again}>{t('settings.password')}</button>
         </div>
       </form>
     </Dialog>
+  )
+}
+
+function AboutMascotHero() {
+  const [petted, setPetted] = useState(false)
+  const pettedRef = useRef(false)
+  const timerRef = useRef<number | null>(null)
+  const rafRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current)
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current)
+    }
+  }, [])
+
+  const handlePet = () => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current)
+      timerRef.current = null
+    }
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
+    }
+    const armReset = () => {
+      timerRef.current = window.setTimeout(() => {
+        pettedRef.current = false
+        setPetted(false)
+        timerRef.current = null
+      }, 1200)
+    }
+    if (pettedRef.current) {
+      pettedRef.current = false
+      setPetted(false)
+      rafRef.current = requestAnimationFrame(() => {
+        rafRef.current = null
+        pettedRef.current = true
+        setPetted(true)
+        armReset()
+      })
+      return
+    }
+    pettedRef.current = true
+    setPetted(true)
+    armReset()
+  }
+
+  return (
+    <div className="setting about-mascot-row">
+      <button
+        type="button"
+        className="about-mascot-btn"
+        aria-label={t('settings.about.petMascot')}
+        title={t('settings.about.petMascot')}
+        onClick={handlePet}
+      >
+        <CorralMascot variant="chibi" mood={petted ? 'petted' : 'alert'} height={60} />
+      </button>
+      <div className="setting-label about-mascot-copy">
+        <span>Corral</span>
+        <span className="hint">{t('settings.about.appDesc')}</span>
+        <span className="about-mascot-caption">{t(petted ? 'settings.about.pettedHint' : 'settings.about.petHint')}</span>
+      </div>
+    </div>
   )
 }

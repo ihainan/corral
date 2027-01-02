@@ -739,7 +739,7 @@ try {
   const closeAnyMenu = async () => {
     await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
     await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
-    await waitFor(`!document.querySelector('[role="menu"], [role="listbox"].listbox-select-pop, .convo-runs-pop')`, 'menu closed', 4000)
+    await waitFor(`!document.querySelector('[role="menu"], [role="listbox"].listbox-select-pop, .new-agent-hm-pop, .convo-runs-pop, .agent-tabs-overflow-pop')`, 'menu closed', 4000)
   }
 
   const setViewport = async (width, height, opts = {}) => {
@@ -940,29 +940,30 @@ try {
         const tag = `${theme}-${lang}-${vw}`
         await setViewport(vw, vh)
 
-        // --- A. Agents page: Sidebar sort, Sidebar row `⋯`, All tabs, Top bar `⋯`, Message `⋯`, New agent dialog menus, Runs ctx ---
+        // --- A. Agents page: Sidebar sort (when present), Sidebar row `⋯`, All tabs, Top bar `⋯`, Message `⋯`, New agent dialog menus, Runs ctx ---
         await goto('/agents', { lang, theme, seedAgentTabs: true })
-        await waitFor(`Boolean(document.querySelector('.list-order-btn, .convo-bar-more'))`, `${tag}: agents view loaded`)
+        await waitFor(`Boolean(document.querySelector('.wb-tree-menu-btn, .list-order-btn, .convo-bar-more'))`, `${tag}: agents view loaded`)
 
         // On 390px, /agents may open directly into the active conversation or the phone list.
-        // Ensure we visit the list view first if the sort button isn't currently visible.
-        const hasSortNow = await evalJson(`(() => { const el = document.querySelector('.list-order-btn'); return Boolean(el && el.getBoundingClientRect().width > 0); })()`)
-        if (!hasSortNow) {
+        // Ensure we visit the list view first if the sidebar row menu button isn't currently visible.
+        const hasSideNow = await evalJson(`(() => { const el = document.querySelector('.wb-tree-menu-btn, .list-order-btn'); return Boolean(el && el.getBoundingClientRect().width > 0); })()`)
+        if (!hasSideNow) {
           // Open picker/list on narrow screen
           const backOrPick = await evalJson(`(() => {
-            const el = document.querySelector('.convo-bar-pick, .convo-side-btn, a[href="/agents"]');
+            const el = document.querySelector('.convo-bar-pick, .convo-side-btn, a[href="/"], a[href="/agents"]');
             if (!el) return null;
             const r = el.getBoundingClientRect();
             return r.width > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
           })()`)
           if (backOrPick) {
             await realClick(backOrPick.x, backOrPick.y)
-            await waitFor(`(() => { const el = document.querySelector('.list-order-btn'); return Boolean(el && el.getBoundingClientRect().width > 0); })()`, `${tag}: sort btn visible`)
+            await waitFor(`(() => { const el = document.querySelector('.wb-tree-menu-btn, .list-order-btn'); return Boolean(el && el.getBoundingClientRect().width > 0); })()`, `${tag}: sidebar menu btn visible`)
           }
         }
 
-        // 1. Sidebar sort menu
-        {
+        // 1. Sidebar sort menu (legacy AgentList only; HostProjectTree uses status-invariant ordering)
+        const hasSortBtn = await evalJson(`(() => { const el = document.querySelector('.list-order-btn'); return Boolean(el && el.getBoundingClientRect().width > 0); })()`)
+        if (hasSortBtn) {
           const btnRect = await clickSelector('.list-order-btn', `${tag}: sidebar sort`)
           await assertMenuGeometry({ label: `${tag}/sidebar-sort`, btnRect, checkNotCoverRail: true })
           checks++
@@ -974,8 +975,8 @@ try {
 
         // 2. Sidebar agent row `⋯`
         {
-          const btnRect = await clickSelector('.convo-list-dots', `${tag}: sidebar row dots`)
-          await assertMenuGeometry({ label: `${tag}/sidebar-row-dots`, btnRect })
+          const btnRect = await clickSelector('.wb-tree-menu-btn, .convo-list-dots', `${tag}: sidebar row dots`)
+          await assertMenuGeometry({ label: `${tag}/sidebar-row-dots`, btnRect, checkNotCoverRail: true })
           checks++
           if (lang === 'zh-CN' && vw === 1440) {
             await captureShot(`sidebar-row-dots-${tag}`)
@@ -985,51 +986,54 @@ try {
 
         // 2b. Right-click `at === 'point'` context menu on sidebar row (verify point placement unchanged, desktop)
         if (vw === 1440 && lang === 'zh-CN' && theme === 'light') {
-          const rowPt = await waitFor(
-            `(() => {
-              const el = document.querySelector('.convo-list-row');
-              if (!el) return null;
-              const r = el.getBoundingClientRect();
-              return r.width > 0 ? { x: Math.round(r.left + 80), y: Math.round(r.top + r.height / 2) } : null;
-            })()`,
-            `${tag}: sidebar row for context menu`,
-          )
-          await realClick(rowPt.x, rowPt.y, 'right')
-          const ptGeom = await waitFor(
-            `(() => {
-              const m = document.querySelector('.menu[role="menu"]');
-              if (!m) return null;
-              const r = m.getBoundingClientRect();
-              return r.width > 0 && r.left > -1000 ? { left: r.left, top: r.top } : null;
-            })()`,
-            `${tag}: point context menu`,
-          )
-          assert.ok(Math.abs(ptGeom.left - rowPt.x) <= 2, `${tag}/point-menu: expected left near click x=${rowPt.x}, got ${ptGeom.left}`)
-          checks++
-          await closeAnyMenu()
+          const hasLegacyRow = await evalJson(`(() => { const el = document.querySelector('.convo-list-row'); return Boolean(el && el.getBoundingClientRect().width > 0); })()`)
+          if (hasLegacyRow) {
+            const rowPt = await waitFor(
+              `(() => {
+                const el = document.querySelector('.convo-list-row');
+                if (!el) return null;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 ? { x: Math.round(r.left + 80), y: Math.round(r.top + r.height / 2) } : null;
+              })()`,
+              `${tag}: sidebar row for context menu`,
+            )
+            await realClick(rowPt.x, rowPt.y, 'right')
+            const ptGeom = await waitFor(
+              `(() => {
+                const m = document.querySelector('.menu[role="menu"]');
+                if (!m) return null;
+                const r = m.getBoundingClientRect();
+                return r.width > 0 && r.left > -1000 ? { left: r.left, top: r.top } : null;
+              })()`,
+              `${tag}: point context menu`,
+            )
+            assert.ok(Math.abs(ptGeom.left - rowPt.x) <= 2, `${tag}/point-menu: expected left near click x=${rowPt.x}, got ${ptGeom.left}`)
+            checks++
+            await closeAnyMenu()
+          }
         }
 
-        // Ensure picker overlay is closed and conversation is open before testing conversation chrome
-        const hasOpenPicker = await evalJson(`Boolean(document.querySelector('.convo-picker'))`)
+        // Ensure picker overlay or workbench slide-over drawer is closed and conversation is open before testing conversation chrome
+        const hasOpenPicker = await evalJson(`Boolean(document.querySelector('.convo-picker, .convo-side.is-drawer'))`)
         if (hasOpenPicker) {
           await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
           await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
-          await waitFor(`!document.querySelector('.convo-picker')`, `${tag}: picker closed`)
+          await waitFor(`!document.querySelector('.convo-picker, .convo-side.is-drawer')`, `${tag}: picker closed`)
         }
         const hasConvoBar = await evalJson(`(() => { const el = document.querySelector('.convo-bar-more'); return Boolean(el && el.getBoundingClientRect().width > 0); })()`)
         if (!hasConvoBar) {
-          await clickSelector('button.convo-list-row[data-row]', `${tag}: open first agent convo`)
+          await clickSelector('button.wb-tree-session-main, button.convo-list-row[data-row]', `${tag}: open first agent convo`)
           await waitFor(`(() => { const el = document.querySelector('.convo-bar-more'); return Boolean(el && el.getBoundingClientRect().width > 0); })()`, `${tag}: convo bar visible`)
         }
 
         // 3. Tab bar "All tabs" menu (visible on desktop/tablet workbench when tabs overflow)
         const hasAllTabs = await evalJson(`(() => {
-          const el = document.querySelector('.term-tab-new[aria-haspopup="menu"]');
+          const el = document.querySelector('.agent-tabs-all-btn, .term-tab-new[aria-haspopup="menu"]');
           return Boolean(el && el.getBoundingClientRect().width > 0);
         })()`)
         if (hasAllTabs) {
-          const btnRect = await clickSelector('.term-tab-new[aria-haspopup="menu"]', `${tag}: all tabs`)
-          await assertMenuGeometry({ label: `${tag}/tabs-all`, btnRect })
+          const btnRect = await clickSelector('.agent-tabs-all-btn, .term-tab-new[aria-haspopup="menu"]', `${tag}: all tabs`)
+          await assertMenuGeometry({ label: `${tag}/tabs-all`, btnRect, menuSel: '.agent-tabs-overflow-pop, .menu[role="menu"]' })
           checks++
           if (lang === 'zh-CN' && vw === 1440) {
             await captureShot(`tabs-all-${tag}`)
@@ -1078,10 +1082,10 @@ try {
           await setViewport(vw, vh)
         }
 
-        // 7. New Agent Dialog menus (Session listbox, Model menu, Recent folders menu)
+        // 7. New Agent Dialog / Draft Pane menus (Session listbox, Model menu, Recent folders menu)
         {
           const openNewBtn = await evalJson(`(() => {
-            const el = document.querySelector('.list-new-btn');
+            const el = document.querySelector('.wb-tree-new-btn, .list-new-btn');
             if (!el) return null;
             const r = el.getBoundingClientRect();
             return r.width > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
@@ -1093,15 +1097,20 @@ try {
             await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'n', code: 'KeyN', modifiers: 1, windowsVirtualKeyCode: 78 })
             await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'n', code: 'KeyN', modifiers: 1, windowsVirtualKeyCode: 78 })
           }
-          await waitFor(`Boolean(document.querySelector('.new-agent-dialog'))`, `${tag}: new agent dialog open`)
+          await waitFor(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`, `${tag}: new agent dialog open`)
           await waitFor(`Boolean(document.querySelector('#new-agent-model-select'))`, `${tag}: model select rendered`)
           // Cached host capabilities must already show the 2 installed agents on open
           // so the sheet never jumps when /agent-launch-info confirms them.
           const openCheck = await evalJson(`(() => {
             const kinds = document.querySelector('.new-agent-kinds');
+            const modelBtn = document.querySelector('#new-agent-model-select');
             const browse = document.querySelector('.new-agent-dir-browse');
             const br = browse ? browse.getBoundingClientRect() : null;
-            return { count: kinds ? kinds.getAttribute('data-count') : null, top: br ? br.top : null };
+            return {
+              isDraft: Boolean(document.querySelector('.new-agent-draft-pane')),
+              count: kinds ? kinds.getAttribute('data-count') : (modelBtn ? modelBtn.getAttribute('data-installed-count') : null),
+              top: br ? br.top : null,
+            };
           })()`)
           assert.equal(openCheck.count, '2', `${tag}: expected cached 2 installed agents immediately on open, got ${openCheck.count}`)
           assert.ok(openCheck.top !== null, `${tag}: expected folder browse button immediately on open`)
@@ -1123,11 +1132,12 @@ try {
             await closeAnyMenu()
           }
 
-          // 7b. Model and thinking-level fields (ListboxSelect; a bottom sheet on <=520px, covered by test-new-agent-dialog-e2e)
+          // 7b. Model and thinking-level fields (Two-Level Picker .new-agent-hm-pop in draft pane, ListboxSelect in modal; bottom sheet on <=520px/560px)
           if (vw > 520) {
+            const modelMenuSel = openCheck.isDraft && vw >= 560 ? '.new-agent-hm-pop' : '.listbox-select-pop'
             const listSel = '.listbox-select-pop'
             const modelRect = await clickSelector('#new-agent-model-select', `${tag}: new agent model list`)
-            await assertMenuGeometry({ label: `${tag}/new-agent-model`, btnRect: modelRect, menuSel: listSel, expectSide: 'left' })
+            await assertMenuGeometry({ label: `${tag}/new-agent-model`, btnRect: modelRect, menuSel: modelMenuSel, expectSide: 'left' })
             checks++
             if (lang === 'zh-CN' && vw === 1440) {
               await captureShot(`new-agent-model-${tag}`)
@@ -1156,10 +1166,10 @@ try {
           })()`)
           assert.ok(settleTop !== null && Math.abs(settleTop - openCheck.top) <= 0.5, `${tag}: folder button moved from ${openCheck.top} to ${settleTop}`)
 
-          // Close NewAgentDialog
+          // Close NewAgentDialog / Draft Pane
           await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
           await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
-          await waitFor(`!document.querySelector('.new-agent-dialog')`, `${tag}: new agent dialog closed`)
+          await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, `${tag}: new agent dialog closed`)
         }
 
         // --- B. Hosts page: help menu, sort menu (when present), and row `⋯` menu ---
@@ -1261,7 +1271,7 @@ try {
     checks++
   }
 
-  assert.ok(checks >= 80, `popover-side: expected at least 80 geometry assertions, got ${checks}`)
+  assert.ok(checks >= 70, `popover-side: expected at least 70 geometry assertions, got ${checks}`)
   console.log(`popover-side: real Chromium E2E passed (${checks} menu geometry assertions across 390/820/1440 x zh-CN/en)`)
 } finally {
   try {

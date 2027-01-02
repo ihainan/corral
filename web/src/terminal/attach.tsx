@@ -3,8 +3,8 @@ import { File as FileIcon, FileText, Image as ImageIcon, RotateCw, X } from 'luc
 import { t } from '../i18n'
 import { attachedIn, keepAttached, keepAttachedBatch, pastesIn, type Attached } from './drafts'
 import { Dialog, DialogHead } from '../components/ui'
-import { lookAt, useObjectURL } from './picture'
-import { ATTACH_FILE_LABEL_RE } from './rewindFiles'
+import { lookAt, useObjectURL } from './pictureMeta'
+import { ATTACH_GUARD_LABEL_RE } from './rewindFiles'
 
 // Files put up from a composer: a label in the draft (sent as the path),
 // and over the box a chip each — its picture small, its name, its whole
@@ -30,9 +30,10 @@ export function labelName(name: string): string {
 // typed so are no file lost; such a label goes as its path while its file is
 // known, as words if not — review 3374eba.)
 // (11-13: a file's label is its number alone, its name on its card — "[文件 4]"; one of
-// before, with its name, still known in a draft kept since. A picture's, "[图片 3]", as
-// the pasted picture's was: words typed so are no file lost.)
-export const ATTACH_LABEL = ATTACH_FILE_LABEL_RE
+// before, with its name, still known in a draft kept since. A manually typed "[图片 3]" or
+// "[Picture 3]" stays plain words, whereas a Corral-generated random-tagged "[Picture 7-x9i2fw]"
+// / "[图片 7-x9i2fw]" IS guarded so a lost path is never sent as raw literal text.)
+export const ATTACH_LABEL = ATTACH_GUARD_LABEL_RE
 
 
 // (A picture pasted is named "image.png" by the browser, every one alike:

@@ -40,8 +40,8 @@ async function runUnitAndBehavioralChecks() {
   assert.match(convoSrc, /const \[wbW, setWbW\] = useState\(0\)/, 'Conversation.tsx must track wbW state')
   assert.match(
     convoSrc,
-    /const canTermView = !!dockTerminal\?\.can && !!viewOf && !!convo\.of && \(wbW \|\| viewW\) >= TERM_VIEW_MIN/,
-    'canTermView must use (wbW || viewW) >= TERM_VIEW_MIN',
+    /const canTermView = canShowInlineTerminalToggle\(/,
+    'canTermView must delegate to canShowInlineTerminalToggle (unblocking narrow/split viewports)',
   )
   assert.match(
     convoSrc,

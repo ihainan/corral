@@ -475,7 +475,7 @@ try {
   // Prime origin localStorage once
   await setViewport(390, 844, true)
   await setAppState('light', 'zh-CN')
-  await navigate('/', `Boolean(document.querySelector('.hosts-head h1'))`, 'initial prime')
+  await navigate('/hosts', `Boolean(document.querySelector('.hosts-head h1'))`, 'initial prime')
   await setAppState('light', 'zh-CN')
 
   const viewports = [
@@ -491,7 +491,7 @@ try {
       await setAppState(theme, 'zh-CN')
 
       // 1. Measure Hosts main page h1 top offset as baseline
-      await navigate('/', `Boolean(document.querySelector('.hosts-head h1'))`, `${ctx} hosts main`)
+      await navigate('/hosts', `Boolean(document.querySelector('.hosts-head h1'))`, `${ctx} hosts main`)
       const hostsBaseline = await waitGeometryStable(
         evalJson,
         `(() => {

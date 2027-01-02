@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -152,19 +153,61 @@ func TestAgyBlockersContractNuxResizeAndSubagentGuard(t *testing.T) {
 	})
 
 	t.Run("survey_digest16_go_and_shell_parity", func(t *testing.T) {
-		scr := "\x1b[1mRun (gh pr merge 214) (ctrl+o to expand)\x1b[0m\n\nHow's the CLI experience so far? Help us improve:\n[1] Good  [2] Fine  [3] Bad  [0] Skip\n\nesc to cancel   auto · Gemini Carbon · high\n"
-		goDig := agyScreenDigest16([]byte(scr))
+		base := "\x1b[1mRun (gh pr merge 214) (ctrl+o to expand)\x1b[0m\n\nHow's the CLI experience so far? Help us improve:\n[1] Good  [2] Fine  [3] Bad  [0] Skip\n\nesc to cancel   auto · Gemini Carbon · high\n"
+		runShellDig := func(s string) string {
+			t.Helper()
+			shCmd := exec.Command("sh", "-c", agyScreenDigest16Pipe)
+			shCmd.Stdin = strings.NewReader(s)
+			out, err := shCmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("agyScreenDigest16Pipe failed: %v\n%s", err, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+		goDig := agyScreenDigest16([]byte(base))
 		if !hex16Digest.MatchString(goDig) {
 			t.Fatalf("goDig = %q, want 16-hex", goDig)
 		}
-		shCmd := exec.Command("sh", "-c", agyScreenDigest16Pipe)
-		shCmd.Stdin = strings.NewReader(scr)
-		out, err := shCmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("agyScreenDigest16Pipe failed: %v\n%s", err, string(out))
-		}
-		if got := strings.TrimSpace(string(out)); got != goDig {
+		if got := runShellDig(base); got != goDig {
 			t.Fatalf("agyScreenDigest16Pipe = %q, want %q", got, goDig)
+		}
+
+		// Ticking active-item elapsed timers, bracketed wall-clock timers, and
+		// leading spinners + parenthesized durations MUST remain steady in BOTH Go and Shell.
+		tickPairs := []struct {
+			name string
+			a    string
+			b    string
+		}{
+			{
+				name: "agent_elapsed_dot_duration",
+				a:    "  ● Agent(self: Worker)  Matrix review... · 5m12s\n" + base,
+				b:    "  ● Agent(self: Worker)  Matrix review... · 5m13s\n" + base,
+			},
+			{
+				name: "agent_hms_vs_s",
+				a:    "  ● Agent(self: Worker)  Matrix review... · 1h 2m 3s\n" + base,
+				b:    "  ● Agent(self: Worker)  Matrix review... · 12s\n" + base,
+			},
+			{
+				name: "bracketed_timer_row",
+				a:    "  ● [20:38:04] 4m timer running\n" + base,
+				b:    "  ● [20:38:05] 3m59s timer running\n" + base,
+			},
+			{
+				name: "spinner_and_paren_duration",
+				a:    "  ⠋ Working (12s)\n" + base,
+				b:    "  ⠙ Working (13s)\n" + base,
+			},
+		}
+		for _, tc := range tickPairs {
+			ga := agyScreenDigest16([]byte(tc.a))
+			gb := agyScreenDigest16([]byte(tc.b))
+			sa := runShellDig(tc.a)
+			sb := runShellDig(tc.b)
+			if ga != gb || ga != sa || gb != sb {
+				t.Fatalf("%s parity/stability failed: go=(%q,%q) sh=(%q,%q)", tc.name, ga, gb, sa, sb)
+			}
 		}
 	})
 
@@ -733,6 +776,246 @@ func TestAgyBlockersContractNuxResizeAndSubagentGuard(t *testing.T) {
 		if resSurveyNoStart.Status != http.StatusBadRequest {
 			t.Fatalf("agy-dismiss-survey without start: status=%d body=%s, want 400", resSurveyNoStart.Status, string(resSurveyNoStart.Body))
 		}
+
+		// Survey endpoint accepts explicit choice "1", "2", "3", defaults "" -> "0", and rejects invalid "4".
+		t.Run("agy_dismiss_survey_4_choices_and_validation", func(t *testing.T) {
+			surveyScr := strings.Join([]string{
+				"How's the CLI experience so far? Help us improve:",
+				"[1] Good  [2] Fine  [3] Bad  [0] Skip",
+				"",
+				"? for shortcuts   auto · Gemini Carbon · high",
+			}, "\n") + "\n"
+			surveyDig16 := agyScreenDigest16([]byte(surveyScr))
+
+			hS := newHarness(t)
+			adminS := hS.admin()
+			hdS := newFakeHerdr(t)
+			hdS.setScreen(surveyScr)
+			hdS.setRecent(surveyScr)
+			hdS.mu.Lock()
+			hdS.paneCols = 80
+			hdS.panes = []any{map[string]any{"pane_id": "w1:p1", "tab_id": "t1", "workspace_id": "w1", "agent": "agy", "agent_status": "idle", "cwd": "/repo"}}
+			hdS.agents = hdS.panes
+			hdS.procInfo = map[string]herdr.PaneProcessInfoResult{
+				"w1:p1": {
+					PaneID:              "w1:p1",
+					ShellPID:            50,
+					ForegroundProcesses: []herdr.ProcessEntry{{PID: 501, Name: "agy", Cmdline: "agy"}},
+				},
+			}
+			hdS.mu.Unlock()
+
+			locateOut := convoRec(
+				"pid=501", "start=601", "fg=1", "procstart=601", "sid="+convoNoSession,
+				"anc=50:zsh,40:herdr,", "agent=agy",
+				"HERDR_PANE_ID=w1:p1", "HERDR_SOCKET_PATH="+hdS.path,
+			)
+			var sentChoices []string
+			idS := herdrExecEnv(t, hS, adminS, hdS, t.TempDir(), func(cmd string) func(ssh.Channel) {
+				if strings.Contains(cmd, "'tree:50:501'") || strings.HasSuffix(cmd, ` corral 'herdr' '' '' '' ''`) {
+					return sshExecReply(locateOut, 0)
+				}
+				if strings.Contains(cmd, "'asurvey:"+surveyDig16+"'") {
+					return func(ch ssh.Channel) {
+						// Extract trailing key arg ('0'|'1'|'2'|'3') from shell invocation.
+						for _, chKey := range []string{"0", "1", "2", "3"} {
+							if strings.HasSuffix(strings.TrimSpace(cmd), " '"+chKey+"'") {
+								hdS.mu.Lock()
+								sentChoices = append(sentChoices, chKey)
+								hdS.mu.Unlock()
+								_ = ch.CloseWrite()
+								_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+								return
+							}
+						}
+						_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 4})
+					}
+				}
+				return nil
+			})
+			eventually(t, "herdr agy survey pane discovered", func() bool {
+				hp, ok := hS.srv.herdrSocks.paneOf(idS, "w1:p1")
+				return ok && hp.Agent == "agy"
+			})
+
+			for _, tc := range []struct {
+				name       string
+				choice     string
+				omitChoice bool
+				wantChoice string
+			}{
+				{"explicit_good_1", "1", false, "1"},
+				{"explicit_fine_2", "2", false, "2"},
+				{"explicit_bad_3", "3", false, "3"},
+				{"empty_defaults_to_0", "", false, "0"},
+				{"omitted_defaults_to_0", "", true, "0"},
+			} {
+				hdS.mu.Lock()
+				sentChoices = nil
+				hdS.mu.Unlock()
+				payload := map[string]any{
+					"pane": "w1:p1", "pid": 501, "start": 601, "survey_digest": surveyDig16,
+				}
+				if !tc.omitChoice {
+					payload["choice"] = tc.choice
+				}
+				res := adminS.do("POST", "/api/sessions/"+idS+"/conversation/agy-dismiss-survey", payload)
+				if res.Status != http.StatusOK {
+					t.Fatalf("%s: status=%d body=%s, want 200", tc.name, res.Status, string(res.Body))
+				}
+				body := res.json()
+				if body["ok"] != true || body["choice"] != tc.wantChoice {
+					t.Fatalf("%s: body=%v, want ok=true choice=%q", tc.name, body, tc.wantChoice)
+				}
+				hdS.mu.Lock()
+				got := append([]string(nil), sentChoices...)
+				hdS.mu.Unlock()
+				if len(got) != 1 || got[0] != tc.wantChoice {
+					t.Fatalf("%s: sentChoices=%v, want [%q]", tc.name, got, tc.wantChoice)
+				}
+			}
+
+			// Invalid choice "4", "y", and "00" MUST return 400 Bad Request with 0 keys sent.
+			for _, badChoice := range []string{"4", "y", "00"} {
+				hdS.mu.Lock()
+				sentChoices = nil
+				hdS.mu.Unlock()
+				resBad := adminS.do("POST", "/api/sessions/"+idS+"/conversation/agy-dismiss-survey", map[string]any{
+					"pane": "w1:p1", "pid": 501, "start": 601, "survey_digest": surveyDig16, "choice": badChoice,
+				})
+				if resBad.Status != http.StatusBadRequest || resBad.code() != "bad_request" {
+					t.Fatalf("invalid choice %q: status=%d code=%q body=%s, want 400 bad_request", badChoice, resBad.Status, resBad.code(), string(resBad.Body))
+				}
+				hdS.mu.Lock()
+				got := append([]string(nil), sentChoices...)
+				hdS.mu.Unlock()
+				if len(got) != 0 {
+					t.Fatalf("invalid choice %q must send 0 keys, got %v", badChoice, got)
+				}
+			}
+		})
+
+		// Survey dismissal succeeds on the first click even if scrollback above
+		// the survey gained a new non-approval line since the client's
+		// survey_digest was captured (gating host-side with the freshly verified
+		// digest), while STILL returning 409 screen_changed with 0 keys when
+		// replaced by an approval prompt or normal '>' input box.
+		t.Run("agy_dismiss_survey_scrollback_growth_succeeds_and_replaced_screen_409", func(t *testing.T) {
+			surveyOrig := strings.Join([]string{
+				"Run (gh pr list) (ctrl+o to expand)",
+				"",
+				"How's the CLI experience so far? Help us improve:",
+				"[1] Good  [2] Fine  [3] Bad  [0] Skip",
+				"",
+				"? for shortcuts   auto · Gemini Carbon · high",
+			}, "\n") + "\n"
+			surveyWithNewScrollback := "Background worker completed step 2.\n" + surveyOrig
+			staleDig16 := agyScreenDigest16([]byte(surveyOrig))
+			freshDig16 := agyScreenDigest16([]byte(surveyWithNewScrollback))
+			if staleDig16 == freshDig16 {
+				t.Fatalf("expected new scrollback line to change digest (%q)", staleDig16)
+			}
+
+			hS := newHarness(t)
+			adminS := hS.admin()
+			hdS := newFakeHerdr(t)
+			hdS.setScreen(surveyWithNewScrollback)
+			hdS.setRecent(surveyWithNewScrollback)
+			hdS.mu.Lock()
+			hdS.paneCols = 80
+			hdS.panes = []any{map[string]any{"pane_id": "w1:p1", "tab_id": "t1", "workspace_id": "w1", "agent": "agy", "agent_status": "idle", "cwd": "/repo"}}
+			hdS.agents = hdS.panes
+			hdS.procInfo = map[string]herdr.PaneProcessInfoResult{
+				"w1:p1": {
+					PaneID:              "w1:p1",
+					ShellPID:            50,
+					ForegroundProcesses: []herdr.ProcessEntry{{PID: 501, Name: "agy", Cmdline: "agy"}},
+				},
+			}
+			hdS.mu.Unlock()
+
+			locateOut := convoRec(
+				"pid=501", "start=601", "fg=1", "procstart=601", "sid="+convoNoSession,
+				"anc=50:zsh,40:herdr,", "agent=agy",
+				"HERDR_PANE_ID=w1:p1", "HERDR_SOCKET_PATH="+hdS.path,
+			)
+			var seenGates []string
+			idS := herdrExecEnv(t, hS, adminS, hdS, t.TempDir(), func(cmd string) func(ssh.Channel) {
+				if strings.Contains(cmd, "'tree:50:501'") || strings.HasSuffix(cmd, ` corral 'herdr' '' '' '' ''`) {
+					return sshExecReply(locateOut, 0)
+				}
+				if strings.Contains(cmd, "'asurvey:") {
+					return func(ch ssh.Channel) {
+						hdS.mu.Lock()
+						if strings.Contains(cmd, "'asurvey:"+freshDig16+"'") {
+							seenGates = append(seenGates, "fresh")
+						} else if strings.Contains(cmd, "'asurvey:"+staleDig16+"'") {
+							seenGates = append(seenGates, "stale")
+						} else {
+							seenGates = append(seenGates, "other")
+						}
+						hdS.mu.Unlock()
+						_ = ch.CloseWrite()
+						_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+					}
+				}
+				return nil
+			})
+			eventually(t, "herdr agy survey scrollback pane discovered", func() bool {
+				hp, ok := hS.srv.herdrSocks.paneOf(idS, "w1:p1")
+				return ok && hp.Agent == "agy"
+			})
+
+			// 1) Client sends staleDig16 after scrollback grew -> 200 OK using freshDig16 gate!
+			resOK := adminS.do("POST", "/api/sessions/"+idS+"/conversation/agy-dismiss-survey", map[string]any{
+				"pane": "w1:p1", "pid": 501, "start": 601, "survey_digest": staleDig16, "choice": "1",
+			})
+			if resOK.Status != http.StatusOK {
+				t.Fatalf("scrollback growth dismiss: status=%d body=%s, want 200", resOK.Status, string(resOK.Body))
+			}
+			hdS.mu.Lock()
+			gotGates := append([]string(nil), seenGates...)
+			seenGates = nil
+			hdS.mu.Unlock()
+			if len(gotGates) != 1 || gotGates[0] != "fresh" {
+				t.Fatalf("expected runGated to receive fresh asurvey digest, got %v", gotGates)
+			}
+
+			// 2) Replaced by an approval prompt -> 409 screen_changed + 0 keys!
+			approvalScr := "Run this command?\n  rm -rf /tmp/x\n› 1. Allow once\n  2. Deny\nEnter confirm · Esc cancel\n"
+			hdS.setScreen(approvalScr)
+			hdS.setRecent(approvalScr)
+			resAppr := adminS.do("POST", "/api/sessions/"+idS+"/conversation/agy-dismiss-survey", map[string]any{
+				"pane": "w1:p1", "pid": 501, "start": 601, "survey_digest": freshDig16, "choice": "0",
+			})
+			if resAppr.Status != http.StatusConflict || resAppr.code() != "screen_changed" {
+				t.Fatalf("replaced by approval: status=%d code=%q body=%s, want 409 screen_changed", resAppr.Status, resAppr.code(), string(resAppr.Body))
+			}
+			hdS.mu.Lock()
+			nAppr := len(seenGates)
+			hdS.mu.Unlock()
+			if nAppr != 0 {
+				t.Fatalf("replaced by approval must send 0 keys, got %d", nAppr)
+			}
+
+			// 3) Replaced by normal '>' input box -> 409 screen_changed + 0 keys!
+			r80 := strings.Repeat("─", 80)
+			normalBoxScr := r80 + "\n> \n" + r80 + "\n? for shortcuts   auto · Gemini Carbon · high\n"
+			hdS.setScreen(normalBoxScr)
+			hdS.setRecent(normalBoxScr)
+			resBox := adminS.do("POST", "/api/sessions/"+idS+"/conversation/agy-dismiss-survey", map[string]any{
+				"pane": "w1:p1", "pid": 501, "start": 601, "survey_digest": freshDig16, "choice": "0",
+			})
+			if resBox.Status != http.StatusConflict || resBox.code() != "screen_changed" {
+				t.Fatalf("replaced by normal input box: status=%d code=%q body=%s, want 409 screen_changed", resBox.Status, resBox.code(), string(resBox.Body))
+			}
+			hdS.mu.Lock()
+			nBox := len(seenGates)
+			hdS.mu.Unlock()
+			if nBox != 0 {
+				t.Fatalf("replaced by normal input box must send 0 keys, got %d", nBox)
+			}
+		})
 	})
 
 	t.Run("convoHerdrPanelKey_rejects_subagent_approval_and_pid_mismatch", func(t *testing.T) {
@@ -912,6 +1195,384 @@ func TestConvoGatedSSHMaxArgStrlenAllGates(t *testing.T) {
 			if out, err := exec.Command("sh", "-n", "-c", cmd).CombinedOutput(); err != nil {
 				t.Fatalf("mode=%s gate=%s sh -n syntax failed: %v\n%s", mode, tc.name, err, out)
 			}
+			if tc.name == "look_digest" && !strings.Contains(cmd, `if [ "$kind" = agy ] || [ -n "$agy" ]; then sleep 0.12`) {
+				t.Fatalf("mode=%s gate=%s missing fast 0.12s agy screen() sleep", mode, tc.name)
+			}
 		}
 	}
+}
+
+func TestAgySuggestionCursorBroadenedFooterAndAutoSkipSurvey(t *testing.T) {
+	origPoll := autoSkipAgySurveyPollInterval
+	autoSkipAgySurveyPollInterval = time.Millisecond
+	t.Cleanup(func() { autoSkipAgySurveyPollInterval = origPoll })
+
+	r80 := strings.Repeat("─", 80)
+	idleBox := r80 + "\n> \n" + r80 + "\n? for shortcuts   auto · Gemini Neon · high\n"
+
+	t.Run("suggestion_model_col0_cursor_and_broadened_footer_go_and_ssh_awk_parity", func(t *testing.T) {
+		runBoxPipe := func(scr string) string {
+			t.Helper()
+			cmd := exec.Command("sh", "-c", agyBoxPipe)
+			cmd.Env = append(cmd.Environ(), "pcols=80")
+			cmd.Stdin = strings.NewReader(scr)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("agyBoxPipe err=%v\n%s", err, string(out))
+			}
+			return string(out)
+		}
+		runGuard := func(scr string, boxed bool) string {
+			t.Helper()
+			awkExpr := strings.ReplaceAll(agyScreenGuardPipe, `awk "$@"`, "awk")
+			if boxed {
+				awkExpr = strings.ReplaceAll(agyScreenGuardPipe, `awk "$@"`, "awk -v boxed=1")
+			}
+			cmd := exec.Command("sh", "-c", awkExpr)
+			cmd.Stdin = strings.NewReader(scr)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("agyScreenGuardPipe err=%v\n%s", err, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+
+		// Live agy 1.6.7 SuggestionModel after pasting /model gemini-4-carbon-high:
+		acScreen := strings.Join([]string{
+			r80,
+			"> /model gemini-4-carbon-high",
+			r80,
+			"> Gemini Carbon (High)  gemini-4-carbon-high",
+			"",
+			"  ↑/↓ navigate · enter select · tab complete",
+			"esc to cancel                                     auto · Gemini Neon · high",
+		}, "\n") + "\n"
+		if box, ok := agyBoxWithCols([]byte(acScreen), 80); !ok || len(box) < 3 || !strings.Contains(box[1], "/model gemini-4-carbon-high") {
+			t.Fatalf("Go agyBoxWithCols(SuggestionModel) = (%v, %v), want valid box", box, ok)
+		}
+		if agyHasSubagentApprovalOrUnboundApproval([]byte(acScreen), 80) {
+			t.Fatal("Go agyHasSubagentApprovalOrUnboundApproval(SuggestionModel) = true, want false")
+		}
+		if got := runBoxPipe(acScreen); !strings.Contains(got, "> /model gemini-4-carbon-high") {
+			t.Fatalf("AWK agyBoxPipe(SuggestionModel) = %q, want box with /model draft", got)
+		}
+		if got := runGuard(acScreen, true); got != "dialog" {
+			t.Fatalf("AWK agyScreenGuardPipe(boxed=1, SuggestionModel) = %q, want dialog (not waiting)", got)
+		}
+
+		// Negative col-0 chevron cases in footer MUST be rejected by BOTH Go and AWK.
+		badAC := []struct {
+			name string
+			scr  string
+		}{
+			{"numbered_option", r80 + "\n> /model x\n" + r80 + "\n> 1. Yes, allow\n  ↑/↓ navigate · enter select · tab complete\n"},
+			{"bang_chevron", r80 + "\n> /model x\n" + r80 + "\n! bash\n  ↑/↓ navigate · enter select · tab complete\n"},
+			{"colon_chevron", r80 + "\n> /model x\n" + r80 + "\n: search\n  ↑/↓ navigate · enter select · tab complete\n"},
+			{"bare_gt", r80 + "\n> /model x\n" + r80 + "\n> \n  ↑/↓ navigate · enter select · tab complete\n"},
+			{"no_tab_complete", r80 + "\n> /model x\n" + r80 + "\n> Gemini Carbon (High)\n? for shortcuts\n"},
+			{"empty_box_draft", r80 + "\n> \n" + r80 + "\n> Gemini Carbon (High)\n  ↑/↓ navigate · enter select · tab complete\n"},
+		}
+		for _, bc := range badAC {
+			if _, ok := agyBoxWithCols([]byte(bc.scr), 80); ok {
+				t.Fatalf("Go agyBoxWithCols(%s) = true, want false", bc.name)
+			}
+			if out := strings.TrimSpace(runBoxPipe(bc.scr)); out != "" {
+				t.Fatalf("AWK agyBoxPipe(%s) = %q, want empty", bc.name, out)
+			}
+		}
+
+		// Broadened active-item footer rows (braille/star spinners & clipped rows) MUST match in Go + AWK.
+		goodRows := []string{
+			"  ⠋ Running tests...",
+			"  ⠙ Bash(go test ./internal/web",
+			"  ✽ Agent(self: Codebase Resea",
+			"  ✻ Run(gh pr list --state open",
+			"  ● Task(indexing workspace",
+			"  ○ Timer(4m countdown",
+			"  ◐ Tool(read_file",
+			"  ▸ MCP(notion-search",
+			"  ● Skill(zgcai-knowledge",
+			"  ● Command(npm run build",
+			"  ● Analyzing repository…",
+		}
+		for _, row := range goodRows {
+			scr := r80 + "\n> \n" + r80 + "\n" + row + "\n? for shortcuts   auto · Gemini Neon · high\n"
+			if _, ok := agyBoxWithCols([]byte(scr), 80); !ok {
+				t.Fatalf("Go agyBoxWithCols rejected active footer row %q", row)
+			}
+			if out := strings.TrimSpace(runBoxPipe(scr)); out == "" {
+				t.Fatalf("AWK agyBoxPipe rejected active footer row %q", row)
+			}
+		}
+
+		// Strict modal/prose precedence MUST still reject these in Go + AWK.
+		badRows := []string{
+			"  1. Yes, continue...",
+			"  Question 1/2...",
+			"  ⠋ Allow sandbox bypass...",
+			"  ✽ esc to close...",
+			"● Assistant prose ending in...",
+		}
+		for _, row := range badRows {
+			scr := r80 + "\n> \n" + r80 + "\n" + row + "\n? for shortcuts   auto · Gemini Neon · high\n"
+			if _, ok := agyBoxWithCols([]byte(scr), 80); ok {
+				t.Fatalf("Go agyBoxWithCols MUST reject modal/prose footer row %q", row)
+			}
+			if out := strings.TrimSpace(runBoxPipe(scr)); out != "" {
+				t.Fatalf("AWK agyBoxPipe MUST reject modal/prose footer row %q, got %q", row, out)
+			}
+		}
+	})
+
+	t.Run("zero_bounce_auto_skip_survey_send_mode_model_effort_and_anti_echo", func(t *testing.T) {
+		const realSID = "11111111-1111-4111-8111-111111111111"
+		const logPath = "/home/user/.gemini/antigravity-cli/brain/" + realSID + "/.system_generated/logs/transcript_full.jsonl"
+		surveyScr := strings.Join([]string{
+			"● Done! All tests pass.",
+			"",
+			"How's the CLI experience so far? Help us improve:",
+			"[1] Good  [2] Fine  [3] Bad  [0] Skip",
+			"",
+			"? for shortcuts   auto · Gemini Neon · high",
+		}, "\n") + "\n"
+		surveyDig16 := agyScreenDigest16([]byte(surveyScr))
+		idleDig64, okIdle := agyBoxDigestWithCols([]byte(idleBox), 80)
+		if !okIdle {
+			t.Fatal("expected idleBox digest")
+		}
+		planBox := strings.Replace(idleBox, "auto · Gemini Neon · high", "plan · Gemini Neon · high", 1)
+		carbonBox := strings.Replace(idleBox, "auto · Gemini Neon · high", "auto · Gemini Carbon · high", 1)
+		mediumBox := strings.Replace(idleBox, "auto · Gemini Neon · high", "auto · Gemini Neon · medium", 1)
+
+		cleanTail := []byte(`{"type":"PLANNER_RESPONSE","text":"Done! All tests pass."}` + "\n")
+		echoTail := []byte(`{"type":"PLANNER_RESPONSE","text":"How's the CLI experience so far? Help us improve:\n[1] Good  [2] Fine  [3] Bad  [0] Skip"}` + "\n")
+
+		var curTail []byte
+		agyTranscriptHookMu.Lock()
+		origTailHook := agyTranscriptTailHook
+		agyTranscriptTailHook = func(_ context.Context, _ *term.Session, _ string) ([]byte, bool) {
+			return curTail, len(curTail) > 0
+		}
+		agyTranscriptHookMu.Unlock()
+		t.Cleanup(func() {
+			agyTranscriptHookMu.Lock()
+			agyTranscriptTailHook = origTailHook
+			agyTranscriptHookMu.Unlock()
+		})
+
+		h := newHarness(t)
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.setScreen(surveyScr)
+		hd.setRecent(surveyScr)
+		hd.mu.Lock()
+		hd.paneCols = 80
+		hd.panes = []any{map[string]any{"pane_id": "w1:p1", "tab_id": "t1", "workspace_id": "w1", "agent": "agy", "agent_status": "idle", "agent_session": map[string]any{"agent": "agy", "value": realSID}, "cwd": "/repo"}}
+		hd.agents = hd.panes
+		hd.procInfo = map[string]herdr.PaneProcessInfoResult{
+			"w1:p1": {
+				PaneID:              "w1:p1",
+				ShellPID:            50,
+				ForegroundProcesses: []herdr.ProcessEntry{{PID: 501, Name: "agy", Cmdline: "agy"}},
+			},
+		}
+		hd.mu.Unlock()
+
+		locateOut := convoRec(
+			"pid=501", "start=601", "fg=1", "procstart=601", "sid="+realSID, "log="+logPath,
+			"anc=50:zsh,40:herdr,", "agent=agy",
+			"HERDR_PANE_ID=w1:p1", "HERDR_SOCKET_PATH="+hd.path,
+		)
+		var ops []string
+		var modelExit int
+		id := herdrExecEnv(t, h, admin, hd, t.TempDir(), func(cmd string) func(ssh.Channel) {
+			if strings.Contains(cmd, "'tree:50:501'") || strings.HasSuffix(cmd, ` corral 'herdr' '' '' '' ''`) {
+				return sshExecReply(locateOut, 0)
+			}
+			if strings.Contains(cmd, "agy models") {
+				return sshExecReply("gemini-4-neon-high\tGemini Neon (High)\ngemini-4-neon-medium\tGemini Neon (Medium)\ngemini-4-carbon-high\tGemini Carbon (High)\n", 0)
+			}
+			if strings.Contains(cmd, "settings.json") {
+				return sshExecReply(`{"model":"gemini-4-neon-high"}`+"\n", 0)
+			}
+			if strings.Contains(cmd, "'asurvey:"+surveyDig16+"'") {
+				return func(ch ssh.Channel) {
+					hd.mu.Lock()
+					ops = append(ops, "asurvey:0")
+					hd.mu.Unlock()
+					hd.setScreen(idleBox)
+					hd.setRecent(idleBox)
+					_ = ch.CloseWrite()
+					_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+				}
+			}
+			if strings.Contains(cmd, "'afree:"+idleDig64+"'") {
+				return func(ch ssh.Channel) {
+					body, _ := io.ReadAll(ch)
+					hd.mu.Lock()
+					ops = append(ops, "afree:"+strings.TrimSpace(string(body)))
+					ex := modelExit
+					hd.mu.Unlock()
+					if ex == 0 {
+						switch strings.TrimSpace(string(body)) {
+						case "/model gemini-4-carbon-high":
+							hd.setScreen(carbonBox)
+							hd.setRecent(carbonBox)
+						case "/effort medium":
+							hd.setScreen(mediumBox)
+							hd.setRecent(mediumBox)
+						}
+					}
+					_ = ch.CloseWrite()
+					_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, byte(ex)})
+				}
+			}
+			if strings.Contains(cmd, "'amode:"+idleDig64+"'") {
+				return func(ch ssh.Channel) {
+					hd.mu.Lock()
+					ops = append(ops, "amode")
+					hd.mu.Unlock()
+					hd.setScreen(planBox)
+					hd.setRecent(planBox)
+					_ = ch.CloseWrite()
+					_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+				}
+			}
+			if strings.Contains(cmd, "capture-pane") || strings.Contains(cmd, "herdr pane read") {
+				hd.mu.Lock()
+				cur := hd.recent
+				hd.mu.Unlock()
+				return sshExecReply("CORRAL_PCOLS=80\n"+cur, 0)
+			}
+			return nil
+		})
+		eventually(t, "herdr agy auto-skip pane discovered", func() bool {
+			hp, ok := h.srv.herdrSocks.paneOf(id, "w1:p1")
+			return ok && hp.Agent == "agy"
+		})
+		reset := func(tail []byte) {
+			curTail = tail
+			hd.setScreen(surveyScr)
+			hd.setRecent(surveyScr)
+			hd.mu.Lock()
+			ops = nil
+			modelExit = 0
+			hd.mu.Unlock()
+		}
+		getOps := func() []string {
+			hd.mu.Lock()
+			defer hd.mu.Unlock()
+			return append([]string(nil), ops...)
+		}
+
+		// 1. Clean transcript + /conversation/send -> auto-skips with '0' and sends message (200 OK).
+		reset(cleanTail)
+		resSend := admin.do("POST", "/api/sessions/"+id+"/conversation/send", map[string]any{
+			"pane": "w1:p1", "pid": 501, "start": 601, "session": realSID, "text": "hello world",
+		})
+		if resSend.Status != http.StatusOK {
+			t.Fatalf("send auto-skip: status=%d body=%s, want 200", resSend.Status, string(resSend.Body))
+		}
+		if got := getOps(); len(got) != 2 || got[0] != "asurvey:0" || got[1] != "afree:hello world" {
+			t.Fatalf("send auto-skip ops=%v, want [asurvey:0 afree:hello world]", got)
+		}
+
+		// 2. Echoed transcript + /conversation/send -> refuses auto-skip (0 keys) -> 409 proactive_feedback.
+		reset(echoTail)
+		resSendEcho := admin.do("POST", "/api/sessions/"+id+"/conversation/send", map[string]any{
+			"pane": "w1:p1", "pid": 501, "start": 601, "session": realSID, "text": "hello world",
+		})
+		if resSendEcho.Status != http.StatusConflict || resSendEcho.code() != "proactive_feedback" {
+			t.Fatalf("send echoed survey: status=%d code=%q body=%s, want 409 proactive_feedback", resSendEcho.Status, resSendEcho.code(), string(resSendEcho.Body))
+		}
+		if got := getOps(); len(got) != 0 {
+			t.Fatalf("send echoed survey must send 0 keys, got %v", got)
+		}
+
+		// 3. /conversation/interrupt on clean survey -> STILL 409 proactive_feedback (0 keys).
+		reset(cleanTail)
+		resInt := admin.do("POST", "/api/sessions/"+id+"/conversation/interrupt", map[string]any{
+			"pane": "w1:p1", "pid": 501, "start": 601, "session": realSID,
+		})
+		if resInt.Status != http.StatusConflict || resInt.code() != "proactive_feedback" {
+			t.Fatalf("interrupt on survey: status=%d code=%q body=%s, want 409 proactive_feedback", resInt.Status, resInt.code(), string(resInt.Body))
+		}
+		if got := getOps(); len(got) != 0 {
+			t.Fatalf("interrupt on survey must send 0 keys, got %v", got)
+		}
+
+		// 4. Clean transcript + /conversation/mode -> auto-skips with '0' and switches to plan (200 OK).
+		reset(cleanTail)
+		resMode := admin.do("POST", "/api/sessions/"+id+"/conversation/mode", map[string]any{
+			"pane": "w1:p1", "pid": 501, "start": 601, "session": realSID, "mode": "plan",
+		})
+		if resMode.Status != http.StatusOK {
+			t.Fatalf("mode auto-skip: status=%d body=%s, want 200", resMode.Status, string(resMode.Body))
+		}
+		if got := getOps(); len(got) != 2 || got[0] != "asurvey:0" || got[1] != "amode" {
+			t.Fatalf("mode auto-skip ops=%v, want [asurvey:0 amode]", got)
+		}
+
+		// 5. Echoed transcript + /conversation/mode -> 409 proactive_feedback (0 keys).
+		reset(echoTail)
+		resModeEcho := admin.do("POST", "/api/sessions/"+id+"/conversation/mode", map[string]any{
+			"pane": "w1:p1", "pid": 501, "start": 601, "session": realSID, "mode": "plan",
+		})
+		if resModeEcho.Status != http.StatusConflict || resModeEcho.code() != "proactive_feedback" {
+			t.Fatalf("mode echoed survey: status=%d code=%q body=%s, want 409 proactive_feedback", resModeEcho.Status, resModeEcho.code(), string(resModeEcho.Body))
+		}
+		if got := getOps(); len(got) != 0 {
+			t.Fatalf("mode echoed survey must send 0 keys, got %v", got)
+		}
+
+		// 6. Clean transcript + /conversation/model -> auto-skips with '0' and switches model (200 OK).
+		reset(cleanTail)
+		resModel := admin.do("POST", "/api/sessions/"+id+"/conversation/model", map[string]any{
+			"pane": "w1:p1", "pid": 501, "start": 601, "session": realSID, "model": "gemini-4-carbon-high",
+		})
+		if resModel.Status != http.StatusOK {
+			t.Fatalf("model auto-skip: status=%d body=%s, want 200", resModel.Status, string(resModel.Body))
+		}
+		if got := getOps(); len(got) != 2 || got[0] != "asurvey:0" || got[1] != "afree:/model gemini-4-carbon-high" {
+			t.Fatalf("model auto-skip ops=%v, want [asurvey:0 afree:/model gemini-4-carbon-high]", got)
+		}
+
+		// 7. Echoed transcript + /conversation/model -> 409 proactive_feedback (0 keys).
+		reset(echoTail)
+		resModelEcho := admin.do("POST", "/api/sessions/"+id+"/conversation/model", map[string]any{
+			"pane": "w1:p1", "pid": 501, "start": 601, "session": realSID, "model": "gemini-4-carbon-high",
+		})
+		if resModelEcho.Status != http.StatusConflict || resModelEcho.code() != "proactive_feedback" {
+			t.Fatalf("model echoed survey: status=%d code=%q body=%s, want 409 proactive_feedback", resModelEcho.Status, resModelEcho.code(), string(resModelEcho.Body))
+		}
+		if got := getOps(); len(got) != 0 {
+			t.Fatalf("model echoed survey must send 0 keys, got %v", got)
+		}
+
+		// 8. Clean transcript + /conversation/effort -> auto-skips with '0' and switches effort (200 OK).
+		reset(cleanTail)
+		resEffort := admin.do("POST", "/api/sessions/"+id+"/conversation/effort", map[string]any{
+			"pane": "w1:p1", "pid": 501, "start": 601, "session": realSID, "effort": "medium",
+		})
+		if resEffort.Status != http.StatusOK {
+			t.Fatalf("effort auto-skip: status=%d body=%s, want 200", resEffort.Status, string(resEffort.Body))
+		}
+		if got := getOps(); len(got) != 2 || got[0] != "asurvey:0" || got[1] != "afree:/effort medium" {
+			t.Fatalf("effort auto-skip ops=%v, want [asurvey:0 afree:/effort medium]", got)
+		}
+
+		// 9. runAgySlashSwitch exit 5 maps to 409 typed_check_failed (NOT 502 send_failed).
+		reset(cleanTail)
+		hd.setScreen(idleBox)
+		hd.setRecent(idleBox)
+		hd.mu.Lock()
+		modelExit = 5
+		hd.mu.Unlock()
+		resExit5 := admin.do("POST", "/api/sessions/"+id+"/conversation/model", map[string]any{
+			"pane": "w1:p1", "pid": 501, "start": 601, "session": realSID, "model": "gemini-4-carbon-high",
+		})
+		if resExit5.Status != http.StatusConflict || resExit5.code() != "typed_check_failed" {
+			t.Fatalf("runAgySlashSwitch exit 5: status=%d code=%q body=%s, want 409 typed_check_failed", resExit5.Status, resExit5.code(), string(resExit5.Body))
+		}
+	})
 }

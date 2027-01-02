@@ -292,3 +292,136 @@ export function pairClaudeShells(
 
   return { entries, bangByEntry, consumed }
 }
+
+export const FAILURE_DRAFT_MAX_LINES = 25
+export const FAILURE_DRAFT_MAX_CHARS = 1800
+
+const SECRET_TRIVIAL_LITERALS = new Set(['', 'null', 'true', 'false', 'undefined', '***'])
+
+function maskQuotedOrBareSecret(
+  full: string,
+  prefix: string,
+  rawVal: string,
+  escDqVal?: string,
+  dqVal?: string,
+  sqVal?: string,
+  bareVal?: string,
+): string {
+  const inner = escDqVal ?? dqVal ?? sqVal ?? bareVal ?? ''
+  const lower = inner.trim().toLowerCase()
+  if (SECRET_TRIVIAL_LITERALS.has(lower)) return full
+  if (bareVal !== undefined && (lower === 'bearer' || lower === 'basic')) return full
+  if (rawVal.startsWith('\\"') && rawVal.endsWith('\\"')) return `${prefix}\\"***\\"`
+  if (rawVal.startsWith('"')) return `${prefix}"***"`
+  if (rawVal.startsWith("'")) return `${prefix}'***'`
+  return `${prefix}***`
+}
+
+// Masks common credential/token shapes before placing shell command output into
+// a troubleshooting draft so secrets are never pasted verbatim into chat.
+export function maskFailureSecrets(text: string): string {
+  if (!text) return ''
+  return text
+    .replace(/\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/g, 'sk-***')
+    .replace(/\b(gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}\b/g, '$1***')
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, 'AKIA***')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, 'eyJ***')
+    .replace(/\b((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1***')
+    .replace(
+      /((?:^|\s)(?:-u\s+|--user(?:\s+|=)))(?:(\\"[^:"\\]*:)(?:\\.|[^"\\])*(\\")|("[^:"\\]*:)(?:\\.|[^"\\])*(")|('[^:'\\]*:)(?:\\.|[^'\\])*(')|([^:\s"'`]+:)([^\s"'`]+))/g,
+      (full, flag: string, eUser?: string, eEnd?: string, dqUser?: string, dqEnd?: string, sqUser?: string, sqEnd?: string, bareUser?: string) => {
+        if (eUser && eEnd) return `${flag}${eUser}***${eEnd}`
+        if (dqUser && dqEnd) return `${flag}${dqUser}***${dqEnd}`
+        if (sqUser && sqEnd) return `${flag}${sqUser}***${sqEnd}`
+        if (bareUser) return `${flag}${bareUser}***`
+        return full
+      },
+    )
+    .replace(
+      /([?&](?:access_token|refresh_token|id_token|token|api_key|apikey|secret|password|client_secret|sig|signature)=)[^&\s"'`<>]+/gi,
+      '$1***',
+    )
+    .replace(
+      /((?:^|\s)--(?:access-token|refresh-token|id-token|auth-token|token|api-key|apikey|password|passwd|client-secret|secret|access-key|private-key|auth-key)\s+)(\\"((?:\\.|[^"\\])*)\\"|"(?:((?:\\.|[^"\\])*))"|'(?:((?:\\.|[^'\\])*))'|(?!-)([^\s"'`;,)]+))/gi,
+      maskQuotedOrBareSecret,
+    )
+    .replace(
+      /((?:\\?["'])?[A-Za-z0-9_-]*?(?:token|password|passwd|secret|api[-_]?key|private[-_]?key|access[-_]?key|client[-_]?secret|auth[-_]?key|session[-_]?id|cookie|authorization)(?:\\?["'])?\s*[=:]\s*)(\\"((?:\\.|[^"\\])*)\\"|"(?:((?:\\.|[^"\\])*))"|'(?:((?:\\.|[^'\\])*))'|([^\s"'`,}\];)&\\]+))/gi,
+      maskQuotedOrBareSecret,
+    )
+    .replace(/(https?:\/\/[^/\s:@]+:)([^/\s@]+)(@)/g, '$1***$3')
+}
+
+function collapseConsecutiveLines(rawLines: readonly string[]): string[] {
+  const out: string[] = []
+  let i = 0
+  while (i < rawLines.length) {
+    const line = rawLines[i]
+    let run = 1
+    while (i + run < rawLines.length && rawLines[i + run] === line) {
+      run++
+    }
+    out.push(line)
+    if (run >= 3) {
+      out.push(`… (repeated ${run - 1} more times)`)
+    } else if (run === 2) {
+      out.push(line)
+    }
+    i += run
+  }
+  return out
+}
+
+export interface FailureFixDraftInput {
+  cmd: string
+  exitCode: number
+  stdout?: string
+  stderr?: string
+}
+
+// Builds a structured, secret-masked troubleshooting draft for a failed shell
+// command (non-zero exit code). Prioritizes stderr tail, deduplicates repeated
+// lines, and caps excerpt size to ~25 lines / 1800 chars.
+export function buildFailureFixDraft(opts: FailureFixDraftInput): string {
+  const safeCmd = maskFailureSecrets((opts.cmd ?? '').trim())
+  const exitCode = Number.isFinite(opts.exitCode) ? Math.trunc(opts.exitCode) : 1
+  const errClean = (opts.stderr ?? '').replace(/\r\n?/g, '\n').trim()
+  const outClean = (opts.stdout ?? '').replace(/\r\n?/g, '\n').trim()
+  const rawCombined =
+    errClean && outClean
+      ? `${outClean}\n${errClean}`
+      : errClean || outClean
+
+  let excerpt = ''
+  let truncated = false
+  if (rawCombined) {
+    const masked = maskFailureSecrets(rawCombined)
+    const collapsed = collapseConsecutiveLines(masked.split('\n'))
+    let tailLines = collapsed
+    if (tailLines.length > FAILURE_DRAFT_MAX_LINES) {
+      tailLines = tailLines.slice(-FAILURE_DRAFT_MAX_LINES)
+      truncated = true
+    }
+    excerpt = tailLines.join('\n')
+    if (excerpt.length > FAILURE_DRAFT_MAX_CHARS) {
+      excerpt = excerpt.slice(-FAILURE_DRAFT_MAX_CHARS)
+      const firstNl = excerpt.indexOf('\n')
+      if (firstNl > 0 && firstNl < 160) {
+        excerpt = excerpt.slice(firstNl + 1)
+      }
+      truncated = true
+    }
+  }
+
+  const parts: string[] = [
+    `请帮我排查这条失败的命令（退出码 ${exitCode}）：`,
+    '',
+    '```bash',
+    safeCmd || '(command unavailable)',
+    '```',
+  ]
+  if (excerpt) {
+    parts.push('', truncated ? '报错输出尾部（已截断，仅保留最后片段）：' : '报错输出：', '```text', excerpt, '```')
+  }
+  return parts.join('\n')
+}

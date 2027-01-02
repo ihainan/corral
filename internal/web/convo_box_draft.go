@@ -241,6 +241,12 @@ func inspectScreenBlockerWithCols(agent, ansiScreen string, waiting bool, paneCo
 		}
 
 	case "codex":
+		if _, ok := convo.ParseWorkspaceTrust("codex", norm); ok {
+			return screenBlocker{Code: "agent_waiting"}
+		}
+		if _, ok := convo.ParseStartupUpdatePrompt("codex", norm); ok {
+			return screenBlocker{Code: "agent_waiting"}
+		}
 		if codexHasDraft(norm) {
 			if d, ok := codexDraftText(norm); ok {
 				_, dig, _ := screenOf([]byte(plain))

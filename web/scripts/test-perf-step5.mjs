@@ -1038,6 +1038,7 @@ export const {
   const termViewKeepUrl = transpileFile('src/terminal/termViewKeep.ts')
   const paneStubs = {
     react: reactStubUrl,
+    'lucide-react': transpileToDataUrl(`export const ClipboardPaste = () => null; export const Copy = () => null; export const SquareTerminal = () => null`),
     '@xterm/xterm': transpileToDataUrl(`export const Terminal = globalThis.__STEP5_PANE_STUBS__.Terminal`),
     '@xterm/addon-fit': transpileToDataUrl(`export const FitAddon = globalThis.__STEP5_PANE_STUBS__.FitAddon`),
     '@xterm/addon-unicode11': transpileToDataUrl(`export const Unicode11Addon = globalThis.__STEP5_PANE_STUBS__.DummyAddon`),
@@ -1048,16 +1049,25 @@ export const {
     '@xterm/xterm/css/xterm.css': transpileToDataUrl(`export {}`),
     '../leaveGuard': transpileToDataUrl(`export const isActiveTerminalStatus = () => false; export const setLeaveGuardTerminal = () => {}`),
     '../prefs': transpileToDataUrl(`export const usePrefs = () => ({ fontSize: 13, optionIsMeta: false, webgl: false }); export const termScheme = () => ({ id: 'dark', dark: true, theme: { background: '#14161a' } })`),
-    '../components/ui': transpileToDataUrl(`export const copyText = async () => true; export const isCoarse = () => false; export const useToast = () => () => {}`),
+    '../components/ui': transpileToDataUrl(`export const MenuLayer = () => null; export const copyText = async () => true; export const isCoarse = () => false; export const useToast = () => () => {}`),
     '../shown': transpileToDataUrl(`export const modalShown = () => false`),
     './themes': transpileToDataUrl(`export const chromeVars = () => ({}); export const darkTheme = { background: '#14161a' }`),
     './panelTouchKeys': transpileToDataUrl(`export const PanelTouchKeys = () => null`),
     './paneWsMsg': transpileToDataUrl(`export const classifyPaneWsMessage = () => ({ kind: 'other' })`),
+    './paneLeasePolicy': transpileToDataUrl(`
+      export const initialPaneLease = (tabActive = true) => ({ lease: 'control', lastEffectiveLease: 'control', hasActiveController: true, historyReplaying: false, tabActive });
+      export const applyPaneLeaseEvent = (prev) => prev;
+      export const canTransmitPaneAction = () => true;
+      export const describePaneLeaseBanner = () => ({ tone: 'ok', labelKey: 'paneLease.control', action: null, actionKey: null });
+      export const isTerminalAutoReplyPayload = () => false;
+      export const shouldRequestReadonlyOnConnect = () => false;
+    `),
     './copyShortcut': transpileToDataUrl(`export const handleTerminalCopyShortcut = () => false`),
     './fit': transpileToDataUrl(`export const fitToEdge = () => {}`),
     './sendNowKeys': transpileToDataUrl(`export const terminalCtrlEnterBytes = () => null`),
     './termFont': transpileToDataUrl(`export const remeasureTerminalOnFontLoad = () => () => {}`),
     './termViewKeep': termViewKeepUrl,
+    './wheelPolicy': transpileFile('src/terminal/wheelPolicy.ts'),
   }
 
   const paneMod = await import(transpileFile('src/terminal/PaneTerminal.tsx', paneStubs, true))

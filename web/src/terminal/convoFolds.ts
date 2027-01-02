@@ -24,7 +24,8 @@ const WAKE_SAID_ICONS = new Set(['monitor', 'bg', 'agent', 'goal'])
  * Whether a `note` item is an external wake-up notification that prompts the
  * model to speak again within the same user turn (subagent/peer hand-back,
  * background command/agent/monitor task completion, monitor stream event,
- * scheduled task firing, or goal check-in/judgement).
+ * scheduled task firing, goal check-in/judgement, or notice-level wake-up
+ * notifications such as AGY background command / timer notices).
  */
 export function isWakeNote(it: Item): boolean {
   if (it.kind !== 'note') return false
@@ -33,6 +34,7 @@ export function isWakeNote(it: Item): boolean {
     const ev = p.event
     if (WAKE_EVENT_KINDS.has(ev.kind)) return true
     if (ev.kind === 'goal' && !ev.set) return true
+    if (ev.kind === 'notice' && (!ev.level || ev.level === 'notice')) return true
     if (ev.kind === 'said' && !!ev.ic && WAKE_SAID_ICONS.has(ev.ic)) return true
   }
   return false

@@ -336,11 +336,20 @@ function memoryStore(initial = {}) {
   )
   assert.equal(
     hostExperienceLevel({ auth: 'ask', capabilities: { tmux: 'installed', herdr: 'installed' }, corrald_running: true }),
-    'basic',
+    'full',
   )
   assert.equal(
     hostExperienceLevel({ auth: 'password', credential_unreadable: true, capabilities: { tmux: 'installed', herdr: 'installed' }, corrald_running: true }),
-    'basic',
+    'full',
+  )
+  // Decoupled tierMissingItems still surfaces missing credential/ask guidance even when environment level is full or unknown.
+  assert.deepEqual(
+    tierMissingItems({ level: 'full', auth: 'password', credential_unreadable: true }).map((x) => x.id),
+    ['unreadable'],
+  )
+  assert.deepEqual(
+    tierMissingItems({ level: 'full', auth: 'ask' }).map((x) => x.id),
+    ['ask'],
   )
   assert.equal(
     hostExperienceLevel({ auth: 'key', capabilities: { tmux: 'missing', herdr: 'missing' }, corrald_running: true }),

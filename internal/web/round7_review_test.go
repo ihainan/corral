@@ -31,7 +31,7 @@ func TestRound7Item4_CorraldGatedForwardsVerbatimCallIDBySwitch(t *testing.T) {
 		})
 		env.srv.approvalReceiptsEnabled = receiptsOn
 		env.srv.screenMatchV2Enabled = screenV2On
-		env.sess.Persistence = store.PersistTmux
+		env.sess.SetPersistence(store.PersistTmux)
 		env.sess.TmuxSession = "work"
 		env.sess.SetTmuxIdentity("$1", "99", "/tmp/tmux-1000/default")
 

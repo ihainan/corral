@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -633,6 +634,26 @@ func pruneSubscriptionHostTx(ctx context.Context, tx *sql.Tx, ownerID int64, pro
 		changed = true
 	}
 	return maxUpdatedAt, changed, nil
+}
+
+// PruneAgyHostPlaceholder removes only legacy "host:<hostID>" Antigravity
+// placeholder snapshots for (ownerID, hostID), deliberately preserving all
+// email-keyed "acct:<email>" snapshots so logged-out accounts keep their
+// historical quota windows and reset times.
+func (s *Store) PruneAgyHostPlaceholder(ctx context.Context, ownerID, hostID int64) (bool, error) {
+	if ownerID <= 0 || hostID <= 0 {
+		return false, nil
+	}
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM subscription_snapshots
+		 WHERE owner_id = ? AND provider = 'agy' AND account_key = ?`,
+		ownerID, "host:"+strconv.FormatInt(hostID, 10),
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // PruneSubscriptionHost removes hostID from all subscription_snapshots rows for

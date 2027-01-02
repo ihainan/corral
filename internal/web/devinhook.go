@@ -231,8 +231,8 @@ func (s *Server) buildDevinHookInfo(ctx context.Context, h *store.Host, fr *devi
 		OSUser: h.Username,
 		Seen:   "none",
 	}
-	if s.corrald != nil {
-		if tgt, ok := s.corrald.PermissionHookTargetForHost(h.OwnerID, h.ID); ok && tgt.SupportsDevin {
+	if mgr := s.CorraldManager(); mgr != nil {
+		if tgt, ok := mgr.PermissionHookTargetForHost(h.OwnerID, h.ID); ok && tgt.SupportsDevin {
 			info.CorraldSupported = true
 			info.BinPath = tgt.BinPath
 		}
@@ -465,11 +465,12 @@ func (s *Server) apiSetDevinHook(w http.ResponseWriter, r *http.Request) {
 
 	var binPath string
 	if wantOn {
-		if s.corrald == nil {
+		mgr := s.CorraldManager()
+		if mgr == nil {
 			writeError(w, http.StatusConflict, "corrald_required", "install and start corrald on this host first")
 			return
 		}
-		tgt, tok := s.corrald.PermissionHookTargetForHost(h.OwnerID, h.ID)
+		tgt, tok := mgr.PermissionHookTargetForHost(h.OwnerID, h.ID)
 		if !tok || !tgt.SupportsDevin || tgt.BinPath == "" {
 			writeError(w, http.StatusConflict, "corrald_required", "corrald with Devin approval support must be running on this host")
 			return
@@ -614,10 +615,11 @@ func (s *Server) apiSetDevinHook(w http.ResponseWriter, r *http.Request) {
 // the same corrald connection as (ownerID, hostID) still has Devin approval
 // enabled in the database (Round 3 §5).
 func (s *Server) hasOtherEnabledSharedDevinHost(ctx context.Context, ownerID, hostID int64) bool {
-	if s == nil || s.store == nil || s.corrald == nil || ownerID <= 0 || hostID <= 0 {
+	mgr := s.CorraldManager()
+	if s == nil || s.store == nil || mgr == nil || ownerID <= 0 || hostID <= 0 {
 		return false
 	}
-	for _, ref := range s.corrald.SharedHostRefsForHost(ownerID, hostID) {
+	for _, ref := range mgr.SharedHostRefsForHost(ownerID, hostID) {
 		if ref.UserID == ownerID && ref.HostID == hostID {
 			continue
 		}
@@ -670,10 +672,11 @@ func (s *Server) probeLiveDevinForLaunch(ctx context.Context, ownerID, hostID in
 	if derr != nil {
 		return false, fr.devinVersion, "", ""
 	}
+	corraldMgr := s.CorraldManager()
 	adm := devinhook.EvaluateAdmission(devinhook.AdmissionInput{
 		HostEnabled:      st.Enabled,
 		HookInstalled:    hookInstalled,
-		CorraldSupported: s.corrald != nil && s.corrald.SupportsDevinPermission(ownerID, hostID),
+		CorraldSupported: corraldMgr != nil && corraldMgr.SupportsDevinPermission(ownerID, hostID),
 		DevinVersion:     fr.devinVersion,
 		DisabledCaps:     disabledCaps,
 		OtherPermHooks:   otherHooks,

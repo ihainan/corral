@@ -397,6 +397,38 @@ func (s *Server) convoScreenWithLocate(w http.ResponseWriter, ctx context.Contex
 			s.recordV2ScreenFallback(sess.OwnerID, sess.HostID, sess.HostName, agent, roReason, string(shown))
 		}
 		if normalizeRealSID(sid) == "" || strings.TrimSpace(logPath) == "" {
+			if pid > 0 && start > 0 {
+				if trustInfo, ok := convo.ParseWorkspaceTrust(agent, string(shown)); ok {
+					if agent == "codex" {
+						s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
+					}
+					resp["waiting"] = true
+					resp["prompt_kind"] = "agy_workspace_trust"
+					resp["workspace_path"] = trustInfo.WorkspacePath
+					resp["trust_digest"] = trustInfo.Digest
+					resp["pid"] = pid
+					resp["start"] = start
+					resp["approval_readonly"] = false
+					w.Header().Set("Cache-Control", "no-store")
+					writeJSON(w, http.StatusOK, resp)
+					return
+				}
+				if updInfo, ok := convo.ParseStartupUpdatePrompt(agent, string(shown)); ok {
+					if agent == "codex" {
+						s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
+					}
+					resp["waiting"] = true
+					resp["prompt_kind"] = "startup_update"
+					resp["update_title"] = updInfo.Title
+					resp["update_digest"] = updInfo.Digest
+					resp["pid"] = pid
+					resp["start"] = start
+					resp["approval_readonly"] = false
+					w.Header().Set("Cache-Control", "no-store")
+					writeJSON(w, http.StatusOK, resp)
+					return
+				}
+			}
 			if agent == "codex" {
 				s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
 			}
@@ -1085,12 +1117,30 @@ func (s *Server) waitAgyTurn1Rebind(ctx context.Context, sess *term.Session, pan
 // resolveAgyCallV2WithFlushRetry reads transcript_full.jsonl tail and binds to
 // a ready agy dialog, retrying briefly (150ms + 300ms + 550ms) ONLY when the
 // screen is already ready but PLANNER_RESPONSE has not yet flushed to disk.
+// On multi-call turns where transcript-only resolution is ambiguous/not-found
+// (or could suffer blind FIFO mis-ordering), consults read-only SQLite step
+// statuses from conversations/<sid>.db.
 func (s *Server) resolveAgyCallV2WithFlushRetry(ctx context.Context, sess *term.Session, sid, logPath, rawScreen string) (convo.AgyInstanceMatch, []byte) {
 	scope := convo.AgyCallScope(sid, logPath)
+	lastDBPlannerIdx := 0
+	var cachedDBSteps *convo.AgyDBTurnSteps
+	resolveWithOptionalDB := func(raw []byte) convo.AgyInstanceMatch {
+		if plannerIdx, callCount := convo.LatestAgyPlannerStepIndex(raw); plannerIdx > 0 && callCount > 1 {
+			if plannerIdx != lastDBPlannerIdx {
+				cachedDBSteps = s.readAgyDBTurnSteps(ctx, sess, logPath, sid, plannerIdx)
+				lastDBPlannerIdx = plannerIdx
+			}
+			match, _ := convo.ResolveAgyCallV2WithDB(raw, scope, rawScreen, cachedDBSteps)
+			return match
+		}
+		match, _ := convo.ResolveAgyCallV2Scoped(raw, scope, rawScreen)
+		return match
+	}
+
 	raw, ok := s.readAgyTranscriptTailBytes(ctx, sess, logPath)
 	var match convo.AgyInstanceMatch
 	if ok {
-		match, _ = convo.ResolveAgyCallV2Scoped(raw, scope, rawScreen)
+		match = resolveWithOptionalDB(raw)
 		if match.Status != convo.InstanceNotFound {
 			return match, raw
 		}
@@ -1110,12 +1160,22 @@ func (s *Server) resolveAgyCallV2WithFlushRetry(ctx context.Context, sess *term.
 			continue
 		}
 		raw = raw2
-		match, _ = convo.ResolveAgyCallV2Scoped(raw, scope, rawScreen)
+		match = resolveWithOptionalDB(raw)
 		if match.Status != convo.InstanceNotFound {
 			return match, raw
 		}
 	}
 	return match, raw
+}
+
+func (s *Server) verifyAgyCallPendingV2(ctx context.Context, sess *term.Session, sid, logPath, wantCallID, rawScreen string, rawAgy []byte) (convo.AgyInstanceMatch, convo.DialogReadiness) {
+	scope := convo.AgyCallScope(sid, logPath)
+	if plannerIdx, callCount := convo.LatestAgyPlannerStepIndex(rawAgy); plannerIdx > 0 && callCount > 1 {
+		if dbSteps := s.readAgyDBTurnSteps(ctx, sess, logPath, sid, plannerIdx); dbSteps != nil {
+			return convo.VerifyAgyCallPendingV2WithDB(rawAgy, scope, wantCallID, rawScreen, dbSteps)
+		}
+	}
+	return convo.VerifyAgyCallPendingV2Scoped(rawAgy, scope, wantCallID, rawScreen)
 }
 
 func agyLogCommandKind(toolName string) string {
@@ -1132,6 +1192,30 @@ func agyLogCommandKind(toolName string) string {
 func setAgyLogCommandFields(resp map[string]any, match convo.AgyInstanceMatch) {
 	if match.ToolName != "" {
 		resp["log_tool_name"] = match.ToolName
+	}
+	if match.CWD != "" {
+		resp["log_cwd"] = match.CWD
+	}
+	if match.Description != "" {
+		resp["log_description"] = match.Description
+	}
+	if match.BypassSandbox {
+		resp["log_bypass_sandbox"] = true
+	}
+	if len(match.ToolInput) > 0 {
+		resp["log_tool_input"] = match.ToolInput
+	}
+	if match.ToolInputTruncated {
+		resp["log_tool_input_truncated"] = true
+	}
+	if len(match.Asks) > 0 {
+		resp["log_asks"] = match.Asks
+	}
+	if match.QuestionCur > 0 {
+		resp["log_question_cur"] = match.QuestionCur
+	}
+	if match.QuestionTotal > 0 {
+		resp["log_question_total"] = match.QuestionTotal
 	}
 	if isQuestionToolName(match.ToolName) {
 		return
@@ -1375,7 +1459,8 @@ function is_footer_or_decor(s,   t, tl) {
   if (t ~ /^(\||│|╭|╮|╰|╯|─|━|┌|┐|└|┘|├|┤|═|-)+$/) return 1
   if (t ~ /^(─)+[ \t]+[0-9]+%.*(─)+$/) return 1
   tl = tolower(t)
-  if (t ~ /^(●|◐|○|◌|▸|►|▶)[ \t]+(\[[0-9:]+\]|.*(running|working|queued|in progress))/) return 1
+  if (t ~ /^(●|◐|◑|◒|◓|○|◌|▸|►|▶)[ \t]+(\[[0-9:]+\]|.*(running|working|queued|in progress))/) return 1
+  if (tolower(s) ~ /^([ \t]+●|[ \t]*(◐|◑|◒|◓|○|◌|▸|►|▶))[ \t]+agent\(([^)]+\)|[^)]*(\.\.\.|…)[ \t]*$)/) return 1
   if (tl ~ /^(·[ \t]*)?[0-9]+[ \t]+(background[ \t]+tasks?|task\(s\))/) return 1
   if (tl ~ /(^|[ \t]{2,})(auto|plan|default|accept-edits)[ \t]+·/) return 1
   if (tl ~ /(press up to edit queued messages|alt\+m to send immediately)/) return 1

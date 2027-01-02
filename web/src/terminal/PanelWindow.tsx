@@ -6,6 +6,7 @@ import { t, type I18nKey } from '../i18n'
 import { isCoarse } from '../components/ui'
 import { AppLink } from '../components/AppLink'
 import { ansiLines, trimAnsiLines, uniformAnsiBg, type AnsiRun } from './ansi'
+import { readAgyQuotaLimitDialog } from './agyQuotaDialog'
 import { readNoticeDialog, type NoticeAction } from './noticeDialog'
 import type { PaneTerminal as PaneTerminalComponent } from './PaneTerminal'
 import { rememberPanelScreen, sendPanelKeySteadily } from './panelSteady'
@@ -64,6 +65,28 @@ const noticeLabel = (a: NoticeAction) => {
   const k = Object.hasOwn(NOTICE_LABELS, lower) ? NOTICE_LABELS[lower] : undefined
   return k ? t(k) : a.hint.charAt(0).toUpperCase() + a.hint.slice(1)
 }
+const AGY_QUOTA_LABELS: Record<string, I18nKey> = {
+  'add ai credits': 'agyQuota.opt.addCredits',
+  'switch model': 'agyQuota.opt.switchModel',
+  'not now': 'agyQuota.opt.notNow',
+  'upgrade plan': 'agyQuota.opt.upgrade',
+  upgrade: 'agyQuota.opt.upgrade',
+}
+const AGY_QUOTA_DESCS: Record<string, I18nKey> = {
+  'purchase top-up credits in your browser': 'agyQuota.desc.addCredits',
+  'continue with another available model (/model)': 'agyQuota.desc.switchModel',
+}
+const agyQuotaOptLabel = (raw: string) => {
+  const lower = raw.trim().toLowerCase()
+  const k = Object.hasOwn(AGY_QUOTA_LABELS, lower) ? AGY_QUOTA_LABELS[lower] : undefined
+  return k ? t(k) : raw
+}
+const agyQuotaOptDesc = (raw: string) => {
+  const lower = raw.trim().toLowerCase()
+  const k = Object.hasOwn(AGY_QUOTA_DESCS, lower) ? AGY_QUOTA_DESCS[lower] : undefined
+  return k ? t(k) : raw
+}
+const plainLinesOf = (text: string) => ansiLines(text).map((runs) => runs.map((x) => x.text).join(''))
 const URL_PART = /(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g
 function renderLinked(text: string) {
   const parts = text.split(URL_PART)
@@ -151,6 +174,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
   const [said, setSaid] = useState('')
   const [ptyFailed, setPtyFailed] = useState(false)
   const [paneComp, setPaneComp] = useState<PaneTerminalComp | null>(() => getLoadedPaneTerminal())
+  const [ptyChunkSlow, setPtyChunkSlow] = useState(false)
   const [initialWaitExpired, setInitialWaitExpired] = useState(false)
   const allowNotice = !live || !!live.canNotice
   // (Wherever a notice may be shown as a card, the screen is read once before the live terminal takes over: the
@@ -172,6 +196,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
   const retry = useRef<ReturnType<typeof setTimeout>>(undefined)
   useEffect(() => {
     setPtyFailed(false)
+    setPtyChunkSlow(false)
     setLookGaveUp(false)
     setInitialWaitExpired(false)
     tries.current = 0
@@ -200,7 +225,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
   const [taking, setTaking] = useState(false)
   const box = useRef<HTMLPreElement>(null)
   const screenId = useId()
-  const at = useRef({ shown: '', shownLook: '', stale: true, reading: false, pumping: false, queue: [] as Pressed[], fails: 0, escDone: 0, escGoing: false, alive: true, looks: 0, look: null as AbortController | null, readAt: 0 }) // (looks: which run of the looking is the current)
+  const at = useRef({ shown: '', shownLook: '', stale: true, reading: false, pumping: false, quotaActing: false, queue: [] as Pressed[], fails: 0, escDone: 0, escGoing: false, alive: true, looks: 0, look: null as AbortController | null, readAt: 0 }) // (looks: which run of the looking is the current)
   const isLive = useRef(!!live)
   const kept = useWhenGone()
   const letters = useRef(!!live?.letters)
@@ -213,6 +238,9 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
   const rawViewNow = useRef(rawView)
   rawViewNow.current = rawView
   const hasNoticeNow = useRef(false)
+  const hasAgyQuotaNow = useRef(false)
+  const screenNow = useRef(screen)
+  screenNow.current = screen
   const onNoticeSentNow = useRef(live?.onNoticeSent)
   onNoticeSentNow.current = live?.onNoticeSent
   const onInputNow = useRef(onInput)
@@ -280,6 +308,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
         }
         const { k, digest } = a.queue.shift()!
         const fromNotice = allowNoticeNow.current && !rawViewNow.current && hasNoticeNow.current
+        const fromAgyQuota = allowNoticeNow.current && !rawViewNow.current && hasAgyQuotaNow.current
         if (k === 'esc') {
           if (Date.now() - a.escDone < ESC_AGAIN) continue // (the last may have shut it, however long that took to go)
           a.escGoing = true
@@ -289,7 +318,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
           // (What the key left comes back with it: another round trip for it would be
           // most of what a key takes on a far-off host.)
           const sendOnce = (dig: string) =>
-            api<{ text?: string; digest?: string; look?: string }>(
+            api<{ text?: string; digest?: string; look?: string; blocker?: ScreenBlocker }>(
               'POST',
               `/api/sessions/${sid}/conversation/panel`,
               { ...pressNow.current(), keys: [k], ...(settlesHere(k) || agyEscNeedsDigest(k) ? { digest: dig } : {}), ...(isLive.current ? { live: true } : {}) },
@@ -337,11 +366,17 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
             setLoaded(true)
             setLost(false)
             setScreen({ text: r.text, digest: nextDigest, look: nextLook })
+            if (r.blocker !== undefined) onBlockerNow.current?.(r.blocker)
             if (fromNotice) {
-              const nextPlain = ansiLines(r.text).map((runs) => runs.map((x) => x.text).join(''))
+              const nextPlain = plainLinesOf(r.text)
               if (!readNoticeDialog(nextPlain)) {
                 setNoticeDismissed(true)
                 onNoticeSentNow.current?.()
+                onSettledNow.current()
+              }
+            } else if (fromAgyQuota) {
+              const nextPlain = plainLinesOf(r.text)
+              if (!readAgyQuotaLimitDialog(nextPlain)) {
                 onSettledNow.current()
               }
             }
@@ -381,6 +416,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
   const send = useCallback(
     (k: string) => {
       const a = at.current
+      if (a.quotaActing) return
       if (k === 'esc' && (a.escGoing || a.queue.some((x) => x.k === 'esc'))) return
       const keyDigest = agyEscNeedsDigest(k) ? a.shownLook : a.shown
       if ((settlesHere(k) || agyEscNeedsDigest(k)) && !keyDigest) return // (nothing on show yet)
@@ -393,24 +429,196 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
     [pump, sayKey],
   )
 
+  const selectAgyQuotaOption = useCallback(
+    async (targetIdx: number, targetLabel: string) => {
+      const a = at.current
+      if (a.pumping || a.quotaActing || a.queue.length > 0) return
+      let curText = screenNow.current.text
+      let curDigest = (isLive.current ? screenNow.current.look : screenNow.current.digest) || screenNow.current.digest
+      if (!curDigest) return
+      const startDialog = readAgyQuotaLimitDialog(plainLinesOf(curText))
+      if (!startDialog) return
+
+      a.quotaActing = true
+      a.pumping = true
+      setPumping(true)
+      a.look?.abort()
+      onInputNow.current?.()
+
+      try {
+        const delta = targetIdx - startDialog.selectedIdx
+        const stepKey = delta > 0 ? 'down' : 'up'
+        for (let step = 0; step < Math.abs(delta); step++) {
+          if (!a.alive) return
+          sayKey(t('panel.sending', { key: keyWord(stepKey) }), false)
+          const r = await api<{ text?: string; digest?: string; look?: string; blocker?: ScreenBlocker }>(
+            'POST',
+            `/api/sessions/${sid}/conversation/panel`,
+            { ...pressNow.current(), keys: [stepKey], ...(isLive.current ? { live: true } : {}) },
+            { timeoutMs: 15000 },
+          )
+          if (!a.alive) return
+          if (typeof r?.text === 'string' && typeof r.digest === 'string') {
+            const nextDigest = (isLive.current ? r.look : r.digest) ?? r.digest
+            const nextLook = r.look ?? r.digest
+            curText = r.text
+            curDigest = nextDigest
+            rememberPanelScreen(r.text, nextDigest)
+            a.stale = false
+            a.readAt = Date.now()
+            a.shown = nextDigest
+            a.shownLook = nextLook
+            setLoaded(true)
+            setLost(false)
+            setScreen({ text: r.text, digest: nextDigest, look: nextLook })
+            if (r.blocker !== undefined) onBlockerNow.current?.(r.blocker)
+          } else {
+            const s = await api<{ text: string; digest: string; look?: string; blocker?: ScreenBlocker }>(
+              'POST',
+              `/api/sessions/${sid}/conversation/panel-screen`,
+              pressNow.current(),
+              { timeoutMs: 12000 },
+            )
+            if (!a.alive) return
+            const nextDigest = (isLive.current ? s.look : s.digest) ?? s.digest
+            const nextLook = s.look ?? s.digest
+            curText = s.text
+            curDigest = nextDigest
+            rememberPanelScreen(s.text, nextDigest)
+            a.stale = false
+            a.readAt = Date.now()
+            a.shown = nextDigest
+            a.shownLook = nextLook
+            setLoaded(true)
+            setLost(false)
+            setScreen({ text: s.text, digest: nextDigest, look: nextLook })
+            if (s.blocker !== undefined) onBlockerNow.current?.(s.blocker)
+          }
+        }
+
+        const verified = readAgyQuotaLimitDialog(plainLinesOf(curText))
+        const verifiedOpt = verified?.options[verified.selectedIdx]
+        if (!verified || !verifiedOpt || verifiedOpt.label !== targetLabel) {
+          if (a.alive) sayKey(t('panel.changed'), true)
+          return
+        }
+
+        if (a.alive) sayKey(t('panel.sending', { key: keyWord('enter') }), false)
+        const r = await sendPanelKeySteadily({
+          send: ({ digest: dig }) =>
+            api<{ text?: string; digest?: string; look?: string; blocker?: ScreenBlocker }>(
+              'POST',
+              `/api/sessions/${sid}/conversation/panel`,
+              { ...pressNow.current(), keys: ['enter'], digest: dig, ...(isLive.current ? { live: true } : {}) },
+              { timeoutMs: 15000 },
+            ),
+          look: async () => {
+            const s = await api<{ text: string; digest: string; look?: string; blocker?: ScreenBlocker }>(
+              'POST',
+              `/api/sessions/${sid}/conversation/panel-screen`,
+              pressNow.current(),
+              { timeoutMs: 12000 },
+            )
+            const nextDigest = (isLive.current ? s.look : s.digest) ?? s.digest
+            const nextLook = s.look ?? s.digest
+            if (a.alive) {
+              a.readAt = Date.now()
+              a.shown = nextDigest
+              a.shownLook = nextLook
+              setLoaded(true)
+              setLost(false)
+              setScreen({ text: s.text, digest: nextDigest, look: nextLook })
+              if (s.blocker !== undefined) onBlockerNow.current?.(s.blocker)
+            }
+            return { text: s.text, digest: nextDigest }
+          },
+          digest: curDigest,
+          retry: false,
+          alive: () => a.alive,
+        })
+        a.stale = true
+        if (a.alive) {
+          setSaid('')
+          sayKey(t('panel.sent', { key: keyWord('enter') }), false, true)
+        }
+        if (a.alive && typeof r?.text === 'string' && typeof r.digest === 'string') {
+          const nextDigest = (isLive.current ? r.look : r.digest) ?? r.digest
+          const nextLook = r.look ?? r.digest
+          rememberPanelScreen(r.text, nextDigest)
+          a.stale = false
+          a.readAt = Date.now()
+          a.shown = nextDigest
+          a.shownLook = nextLook
+          setLoaded(true)
+          setLost(false)
+          setScreen({ text: r.text, digest: nextDigest, look: nextLook })
+          if (r.blocker !== undefined) onBlockerNow.current?.(r.blocker)
+          if (!readAgyQuotaLimitDialog(plainLinesOf(r.text))) {
+            onSettledNow.current()
+          }
+        }
+        setTimeout(() => a.alive && onSettledNow.current(), 700)
+      } catch (e) {
+        a.stale = true
+        if (!a.alive) {
+          /* unmounted */
+        } else if (e instanceof ApiError && e.code === 'screen_changed') sayKey(t('panel.changed'), true)
+        else if (e instanceof ApiError && e.code === 'no_dialog') {
+          sayKey('', false)
+          onSettledNow.current()
+        } else {
+          const why = e instanceof ApiError ? errorText(e) : t('panel.failed')
+          sayKey(why, true)
+          if (!isLive.current) toastNow.current(why, true)
+        }
+      } finally {
+        a.quotaActing = false
+        a.pumping = false
+        if (a.queue.length > 0) a.queue.length = 0
+        setPumping(false)
+      }
+    },
+    [sid, sayKey],
+  )
+
   const lines = useMemo(() => ansiLines(screen.text), [screen.text])
+  const plainLines = useMemo(() => lines.map((runs) => runs.map((r) => r.text).join('')), [lines])
   const displayLines = useMemo(() => trimAnsiLines(lines), [lines])
   const screenBg = useMemo(() => uniformAnsiBg(displayLines), [displayLines])
   const notice = useMemo(
-    () => (allowNotice && loaded ? readNoticeDialog(lines.map((runs) => runs.map((r) => r.text).join(''))) : null),
-    [allowNotice, loaded, lines],
+    () => (allowNotice && loaded ? readNoticeDialog(plainLines) : null),
+    [allowNotice, loaded, plainLines],
+  )
+  const agyQuota = useMemo(
+    () => (allowNotice && loaded && agent === 'agy' ? readAgyQuotaLimitDialog(plainLines) : null),
+    [allowNotice, loaded, agent, plainLines],
   )
   // Keep inline chat-mode / ReplyDialog agy panels on server-gated ANSI panel
   // mode so keystrokes never bypass /conversation/panel approval gates; only
   // standalone full Terminal Mode (live.main) mounts raw /pane-ws PTY for agy.
   const canPty = allowPty && !!paneId && (!!live?.main || agent !== 'agy')
   const loadedPane = paneComp ?? getLoadedPaneTerminal()
-  const wantPty = canPty && !ptyFailed && (!needNoticeCheck || rawView || (loaded && !notice) || (lookGaveUp && !loaded))
+  const wantPty = canPty && !ptyFailed && (!needNoticeCheck || rawView || (loaded && !notice && !agyQuota) || (lookGaveUp && !loaded))
   const hasPendingKeys = pumping || at.current.pumping || at.current.queue.length > 0
   // Wait for any in-flight ANSI key press queue to drain before handing over to
   // PaneTerminal so queued keys are never dropped and cannot strand ANSI polling
   // if the live PTY later falls back.
   const usePty = wantPty && !!loadedPane && !hasPendingKeys
+  const waitingPtyChunk = !!live?.main && wantPty && !loadedPane
+  useEffect(() => {
+    if (!waitingPtyChunk) {
+      setPtyChunkSlow(false)
+      return
+    }
+    const timer = setTimeout(() => setPtyChunkSlow(true), 3000)
+    return () => clearTimeout(timer)
+  }, [waitingPtyChunk])
+  // In standalone full Terminal Mode (live.main), avoid firing a wasted SSH
+  // `panel-screen` exec while the PaneTerminal JS chunk is loading — it would
+  // contend with `/pane-ws` for SSH session channels. If the chunk fails to
+  // load (`ptyFailed = true`) or stalls for >3s (`ptyChunkSlow = true`), ANSI
+  // polling resumes automatically as fallback.
+  const skipAnsiPoll = usePty || (!!live?.main && wantPty && !ptyChunkSlow && !hasPendingKeys)
   useEffect(() => {
     if (!canPty || ptyFailed || loadedPane) return
     let live = true
@@ -433,7 +641,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
     const timer = setTimeout(() => setLookGaveUp(true), NOTICE_LOOK_MS)
     return () => clearTimeout(timer)
   }, [waitingLook])
-  const waitingFirstScreen = active && !usePty && !loaded && !lost && !initialWaitExpired
+  const waitingFirstScreen = active && !skipAnsiPoll && !loaded && !lost && !initialWaitExpired
   useEffect(() => {
     if (!waitingFirstScreen) return
     const timer = setTimeout(() => setInitialWaitExpired(true), INITIAL_LOAD_TIMEOUT_MS)
@@ -441,9 +649,10 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
   }, [waitingFirstScreen])
 
   // Read over and over while it is open and seen; skipped whenever the live
-  // WebSocket PTY (PaneTerminal) is handling the terminal directly.
+  // WebSocket PTY (PaneTerminal) is handling the terminal directly (or loading
+  // its JS chunk for standalone full Terminal Mode).
   useEffect(() => {
-    if (usePty) return
+    if (skipAnsiPoll) return
     const a = at.current
     a.alive = true
     if (!a.pumping && a.queue.length > 0) {
@@ -468,7 +677,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
       kept.gone(() => void (a.alive = false))
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [read, usePty])
+  }, [read, skipAnsiPoll])
   useEffect(() => {
     // (A panel opened on purpose takes the keys. The terminal shown by itself
     // does not: what is being typed in the box goes on going there, a key in
@@ -507,13 +716,16 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
   const old = !!live && active && !lost && !busy && !!readAt && !document.hidden && oldFor > STALE ? Math.round((now - readAt) / 1000) : 0
 
   hasNoticeNow.current = !!notice
+  hasAgyQuotaNow.current = !!agyQuota
   const noticeTitle = notice?.title ?? ''
+  const agyQuotaTitle = agyQuota?.title ?? ''
+  const cardTitle = noticeTitle || agyQuotaTitle
   useEffect(() => {
-    if (noticeTitle) {
+    if (cardTitle) {
       setRawView(false)
       setNoticeDismissed(false)
     }
-  }, [noticeTitle])
+  }, [cardTitle])
   // (A screen wider than its room: a fade on the side more of it is on.)
   const view = useRef<HTMLDivElement>(null)
   const [more, setMore] = useState({ left: false, right: false })
@@ -556,7 +768,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
         visible={visible ?? active}
         live={live}
         fullAction={fullAction}
-        backToCard={allowNotice && notice && rawView ? () => setRawView(false) : undefined}
+        backToCard={allowNotice && (notice || agyQuota) && rawView ? () => setRawView(false) : undefined}
         onSettled={onSettled}
         onFallback={ptyFellBack}
         onInput={onInput}
@@ -564,7 +776,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
     )
   }
 
-  if (allowNotice && noticeDismissed && !notice) {
+  if (allowNotice && noticeDismissed && !notice && !agyQuota) {
     return (
       <div className="convo-notice" role="status">
         <p className="convo-notice-clip">{t('notice.sent')}</p>
@@ -578,6 +790,63 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
       </div>
     )
   }
+  if (allowNotice && agyQuota && !rawView) {
+    return (
+      <div className="convo-ask convo-agy-quota" role="group" aria-label={agyQuota.title} aria-busy={busy || undefined}>
+        <div className="convo-notice-head">
+          <span className="convo-notice-tag">{t('agyQuota.tag')}</span>
+          <div className="convo-notice-links">
+            <button type="button" className="link-btn convo-notice-link" disabled={pumping} onClick={() => setRawView(true)}>
+              {t('notice.showTerminal')}
+            </button>
+            {fullAction && (
+              <button type="button" className="link-btn convo-notice-link" onClick={fullAction}>
+                {t('panel.full')}
+              </button>
+            )}
+          </div>
+        </div>
+        <div className="convo-agy-card-head">
+          <h3 className="convo-notice-title">{agyQuota.title}</h3>
+          {agyQuota.subtitle && <p className="convo-agy-quota-sub">{agyQuota.subtitle}</p>}
+        </div>
+        <div className="convo-ask-opts">
+          {agyQuota.options.map((opt, i) => (
+            <button
+              key={`${i}-${opt.label}`}
+              type="button"
+              className={'convo-ask-opt' + (opt.selected ? ' is-ticked' : '')}
+              disabled={busy || !screen.digest}
+              onClick={() => void selectAgyQuotaOption(i, opt.label)}
+            >
+              <span className="convo-ask-key" aria-hidden="true">
+                {i + 1}
+              </span>
+              <span className="convo-ask-what">
+                <span className="convo-ask-label">{agyQuotaOptLabel(opt.label)}</span>
+                {opt.description && <span className="convo-ask-desc">{agyQuotaOptDesc(opt.description)}</span>}
+              </span>
+            </button>
+          ))}
+        </div>
+        <div className="convo-agy-quota-foot">
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            disabled={busy || !(screen.look || screen.digest)}
+            onClick={() => send('esc')}
+          >
+            {t('agyQuota.closeEsc')}
+          </button>
+          {(lost || keySaid?.text) && (
+            <span className={'convo-notice-stat' + (keySaid?.bad ? ' is-bad' : '')} role="status">
+              {lost ? t('panel.lost') : keySaid?.text}
+            </span>
+          )}
+        </div>
+      </div>
+    )
+  }
   if (allowNotice && notice && !rawView) {
     const primaryIdx = notice.actions.findIndex((a) => a.key !== 'esc' && !a.disabled)
     return (
@@ -585,7 +854,7 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
         <div className="convo-notice-head">
           <span className="convo-notice-tag">{t('notice.tag')}</span>
           <div className="convo-notice-links">
-            <button type="button" className="link-btn convo-notice-link" onClick={() => setRawView(true)}>
+            <button type="button" className="link-btn convo-notice-link" disabled={pumping} onClick={() => setRawView(true)}>
               {t('notice.showTerminal')}
             </button>
             {fullAction && (
@@ -632,9 +901,9 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
   }
 
   const who = live?.who || t('panel.whoTerminal')
-  // (The keys as buttons: on a touch screen, and by a live screen everywhere — an
-  // approval answered without the screen focused, nor its keys learnt.)
-  const keyBar = isCoarse() || !!live
+  // (The keys as buttons: on a touch screen, and by an inline live screen — never
+  // on a desktop fine-pointer Right Dock bare terminal where a physical keyboard is used.)
+  const keyBar = isCoarse() || (!!live && !live.bare)
   const keyStatus = (
     <span className={'convo-panelwin-stat' + (keySaid?.bad ? ' is-bad' : '')} role="status">
       {keySaid?.text ?? ''}
@@ -643,13 +912,13 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
   return (
     <div className={'convo-panelwin' + (live?.main ? ' is-main' : '')} role="group" aria-label={t(live ? 'panel.liveTitle' : 'panel.title')}>
       {/* (Bare — the dock's tab: no line over it, its whole-terminal button in the tab row; one only to go back to a card.) */}
-      {(!live?.bare || (allowNotice && notice && rawView)) && (
+      {(!live?.bare || (allowNotice && (notice || agyQuota) && rawView)) && (
       <div className={'convo-panelwin-head' + (live ? ' is-live' : '')}>
         {/* (Live: one short line — what a click does, and where words go; the rest said once its keys are taken.) */}
         {!live && <span className="convo-panelwin-title">{t('panel.title')}</span>}
         {!isCoarse() && !live?.bare && <span className="convo-panelwin-hint">{t(live ? 'panel.liveHint' : 'panel.hint')}</span>}
         <div className="convo-panelwin-head-acts">
-          {allowNotice && notice && rawView && (
+          {allowNotice && (notice || agyQuota) && rawView && (
             <button type="button" className="link-btn convo-panelwin-close" onClick={() => setRawView(false)}>
               {t('notice.backToCard')}
             </button>
@@ -761,8 +1030,10 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
           onPress={(k) => send(k)}
           status={keyStatus}
         />
-      ) : (
+      ) : keySaid?.text ? (
         <p className="convo-panelwin-note convo-panelwin-statline">{keyStatus}</p>
+      ) : (
+        <span className="sr-only" role="status" />
       )}
     </div>
   )

@@ -69,7 +69,7 @@ assert.match(convoSrc, /else if \(list\.length === 0 && !convo\.older && pending
 assert.match(convoSrc, /\(convo\.entries\.length > 0 \|\| pending\.length > 0\) && \(/, 'top convo-older marker must render for pending-only stream to prevent layout jump')
 assert.match(convoSrc, /:scope > \.convo-state:not\(\.has-pending\)/, 'existing pin() selector compatibility must remain intact')
 assert.match(convoSrc, /convo-state-pending/, 'ConvoEmptyState pending DOM must remain intact for compatibility')
-assert.match(agentsChatSrc, /const isFirstMessage = convo\.status !== 'ready' \|\| convo\.entries\.length === 0[\s\S]*?firstMsgRefreshTimerRef\.current = setTimeout\([\s\S]*?650\)/)
+assert.match(agentsChatSrc, /const isFirstMessage = convo\.status !== 'ready' \|\| convo\.entries\.length === 0[\s\S]*?firstMsgRefreshTimersRef\.current = FIRST_MSG_REFRESH_DELAYS_MS\.map/)
 
 // ---------------------------------------------------------------------------
 // #1.2 Eliminate starting / NO_SESSION canvas vs composer copy contradiction
@@ -141,7 +141,8 @@ assert.equal(shouldShowToolbarTerminalButton({ canTermView: false, splitShown: f
 assert.equal(shouldShowToolbarTerminalButton({ canTermView: true, splitShown: false, hasOnFull: true }), false)
 assert.equal(shouldShowToolbarTerminalButton({ canTermView: true, splitShown: true, hasOnFull: true }), true)
 assert.equal(shouldShowToolbarTerminalButton({ canTermView: true, splitShown: true, hasOnFull: false }), false)
-assert.match(convoSrc, /\{?\(!canTermView \|\| splitShown\) && dockTerminal\?\.onFull && \(/)
+assert.match(convoSrc, /\{canTermView && \(!splitShown \|\| termShown\) && \(/)
+assert.match(convoSrc, /\{!isAcpConvo && \(!canTermView \|\| \(splitShown && !termShown\)\) && dockTerminal\?\.onFull && \(/)
 
 // ---------------------------------------------------------------------------
 // #2 Auto-clear sendErr and modelSwitchErr on recovery
@@ -223,7 +224,7 @@ assert.equal(
   false,
 )
 
-assert.match(paneTerminalSrc, /\(s\.length === 1 && \/\^\[1-9yYnN \]\$\/\.test\(s\)\)\) scheduleSettle\(\)/)
+assert.match(paneTerminalSrc, /\(s\.length === 1 && \/\^\[1-9yYnN \]\$\/\.test\(s\)\)\)+ scheduleSettle\(\)/)
 assert.match(convoSrc, /onReturnFromTerminal\?: \(\) => void/)
 assert.match(agentsChatSrc, /onReturnFromTerminal=\{stableReturnFromTerminal\}/)
 assert.match(agentsChatSrc, /const returnedToActive = !prevActiveForBlockerRef\.current && active[\s\S]*?if \(returnedToActive && !document\.hidden\) \{\s*check\(\)\s*\}/)

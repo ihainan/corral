@@ -487,9 +487,14 @@ const devinPermCardUrl = transpileFile(join(srcDir, 'terminal', 'devinPermCard.t
   "'./showTerminal'": `'${showTerminalUrl}'`,
   "'./structuredPermLogic'": `'${structuredPermLogicUrl}'`,
 })
+const agyAcpPermStubUrl = `data:text/javascript;base64,${Buffer.from(
+  'export const AgyAcpPermissionCard = () => null;\nexport const isAgyAcpPermissionRequest = () => false;\n',
+).toString('base64')}`
 const structuredPermCardUrl = transpileFile(join(srcDir, 'terminal', 'structuredPermCard.tsx'), {
   "'../api'": `'${apiStubUrl}'`,
   "'../i18n'": `'${i18nUrl}'`,
+  "'./agyAcpPermCard'": `'${agyAcpPermStubUrl}'`,
+  "'./agyAcpPermLogic'": `'${agyAcpPermStubUrl}'`,
   "'./approvalReceiptLogic'": `'${approvalReceiptLogicUrl}'`,
   "'./askText'": `'${askTextUrl}'`,
   "'./pushEventsLogic'": `'${pushEventsLogicUrl}'`,

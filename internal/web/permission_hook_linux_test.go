@@ -178,7 +178,7 @@ func TestConversationPermissionTmuxTwoWebSessionsEitherCanAnswer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sess.Persistence = store.PersistTmux
+		sess.SetPersistence(store.PersistTmux)
 		sess.TmuxSession = name
 		sess.TmuxSocket = sock
 		sess.SetTmuxSessionID(tmuxID)
@@ -231,7 +231,7 @@ func TestConversationPermissionTmuxTwoWebSessionsEitherCanAnswer(t *testing.T) {
 		h.srv.permHooks.currentSeq,
 		h.srv.onCorraldPermissionSync,
 	)
-	h.srv.corrald = mgr
+	h.srv.setCorraldManager(mgr)
 	mgr.OnHostConnected(ctx, aliceID, hostID, "alice", fp, "alice", sshClient)
 
 	// Wait until gw.Manager finishes connecting to corrald.
@@ -466,7 +466,7 @@ func TestConversationPermissionSubagentEndToEndReleaseAuditAndPushQuickReply(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	s1.Persistence = store.PersistTmux
+	s1.SetPersistence(store.PersistTmux)
 	s1.TmuxSession = "claude-sub"
 	s1.TmuxSocket = "/tmp/tmux.sock"
 	s1.SetTmuxSessionID("$9")
@@ -508,7 +508,7 @@ func TestConversationPermissionSubagentEndToEndReleaseAuditAndPushQuickReply(t *
 		h.srv.permHooks.currentSeq,
 		h.srv.onCorraldPermissionSync,
 	)
-	h.srv.corrald = mgr
+	h.srv.setCorraldManager(mgr)
 	mgr.OnHostConnected(ctx, aliceID, hostID, "alice", fp, "alice", sshClient)
 
 	var hookTarget gw.PermissionHookTarget
@@ -869,7 +869,7 @@ func TestCodexPermissionWriteDisconnectReturns409Disconnected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = store.PersistTmux
+	sess.SetPersistence(store.PersistTmux)
 	sess.TmuxSession = "codex-work"
 	sess.TmuxSocket = "/tmp/tmux-1000/default"
 	sess.SetTmuxSessionID("$7")
@@ -910,7 +910,7 @@ func TestCodexPermissionWriteDisconnectReturns409Disconnected(t *testing.T) {
 		h.srv.permHooks.currentSeq,
 		h.srv.onCorraldPermissionSync,
 	)
-	h.srv.corrald = mgr
+	h.srv.setCorraldManager(mgr)
 	mgr.OnHostConnected(ctx, aliceID, hostID, "alice", fp, "alice", sess.Client())
 	connDL := time.Now().Add(5 * time.Second)
 	for time.Now().Before(connDL) {

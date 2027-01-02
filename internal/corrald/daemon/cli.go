@@ -38,7 +38,7 @@ func Main(args []string, build proto.BuildInfo, stdout, stderr io.Writer) int {
 		build.Version = "dev"
 	}
 	if len(args) == 0 {
-		writeErr(stdout, "usage", "subcommand required: version|manifest|changelog|selftest|install|clean-stage|serve|status|stop|uninstall|hook")
+		writeErr(stdout, "usage", "subcommand required: version|manifest|changelog|selftest|install|clean-stage|serve|status|stop|uninstall|hook|agy-acp-worker")
 		return 2
 	}
 
@@ -68,6 +68,8 @@ func Main(args []string, build proto.BuildInfo, stdout, stderr io.Writer) int {
 		return cmdUninstall(rest, stdout)
 	case "hook":
 		return cmdHook(rest, os.Stdin, stdout)
+	case "agy-acp-worker":
+		return cmdAgyACPWorker(rest, build, stdout)
 	default:
 		writeErr(stdout, "unknown_command", fmt.Sprintf("unknown subcommand %q", sub))
 		return 2
@@ -2158,6 +2160,12 @@ func cmdUninstall(args []string, stdout io.Writer) int {
 			}
 			defer lifeLock.Release()
 		}
+	}
+
+	// Stop any detached Antigravity ACP workers belonging to this machine's
+	// StateDir before cleaning sockets and owned ACP state entries.
+	if stateDirExists {
+		stopOwnedACPWorkersForUninstall(layout)
 	}
 
 	type leftover struct {

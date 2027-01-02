@@ -1,21 +1,24 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { forgetConversations } from './terminal/conversation'
-import { appBadge, applySessionStatePush, forgetSessions, knownSession, setExitedAgentsEnabled, setPageLocationTitle, setRouteLocationTitle, useWaitingCount, useWaitingTitle } from './terminal/agents'
+import { appBadge, applyHostAgentsDeltaPush, applySessionStatePush, forgetSessions, knownSession, setExitedAgentsEnabled, setPageLocationTitle, setRouteLocationTitle, useWaitingCount, useWaitingTitle } from './terminal/agents'
 import { clearPlainHintMemory } from './terminal/accessHint'
-import { AUTH_EVENT, clearUserStorage, readLastStoredUserId, setStorageUser, storageUser } from './storage'
-import { onPushSessionState, setPushEventsActive } from './terminal/pushEvents'
+import { AUTH_EVENT, clearTabUserSessionStorage, clearUserStorage, readLastStoredUserId, setStorageUser, storageUser } from './storage'
+import { onPushHostAgentsDelta, onPushSessionState, setPushEventsActive } from './terminal/pushEvents'
 import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
 import { corralChangelogUrl } from './lib/docLinks'
-import { Bot, Film, KeyRound, LogOut, Server, Settings, SquareTerminal } from 'lucide-react'
-import { api, ApiError, authGen, bumpAuthGen, clearEarly, errorText, hasActiveUploads, onAuthChange, setMFARequiredHandler, setUnauthorizedHandler, syncGatewayVersion, VERSION_EVENT, type Bootstrap, type Me } from './api'
+import { Bot, Film, LogOut, Server, Settings, SquareTerminal } from 'lucide-react'
+import { api, ApiError, authGen, bumpAuthGen, bumpSameUserAuthGen, clearEarly, errorText, hasActiveUploads, onAuthChange, setMFARequiredHandler, setUnauthorizedHandler, syncGatewayVersion, VERSION_EVENT, type Bootstrap, type Me } from './api'
 import { BOOT_TIMEOUT_MS, createBootRetryRunner, type BootErrorState } from './bootRetry'
 import { applyDefaultLanguage, getLang, joinClause, subscribeLang, t } from './i18n'
 import { activeReloadBlocker, allowLeave, hasTrackedDrafts, installLeaveGuard, reloadPage } from './leaveGuard'
 import { hasActiveDownloads } from './saveFile'
-import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, setPrefsErrorHandler, syncPrefsFromServer } from './prefs'
+import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, setPrefsErrorHandler, syncPrefsFromServer, usePrefs } from './prefs'
+import { isAgentsWorkbenchPath, isHostsListPath, primaryNavHref, resolveRootTarget, type DefaultHome } from './routePolicy'
 import { isRouterTraversalPending, isServerRoute, match, navigate, onNavigate, safeNextPath, useHash, usePath } from './router'
-import { BackButton, BrandMark, clearAllToasts, Confirm, onClearToasts, ToastProvider, useToast } from './components/ui'
+import { BackButton, BrandMark, clearAllToasts, Confirm, Dialog, onClearToasts, ToastProvider, useToast } from './components/ui'
+import { LazyDialogSlot, lazyRetry } from './components/lazyDialog'
+import { OPEN_AGY_ACCOUNT_SWITCH, type AgyAccountSwitchRequest } from './terminal/agyAccountSwitchModal'
 import { CorraldUpdateNotices } from './components/CorraldUpdateNotices'
 import { APP_CHANGELOG_OPEN_EVENT, ChangelogDialog, openAppChangelog, type AppChangelogOpenDetail } from './components/ChangelogDialog'
 import { InPageAlerts } from './components/InPageAlerts'
@@ -23,6 +26,8 @@ import { AppLink, openInNewTab } from './components/AppLink'
 import { isPlainPrimaryClick } from './linkPolicy'
 import { disablePush, syncPush } from './push'
 import { AgentsChat } from './pages/AgentsChat'
+import { AgentsChatGate } from './pages/agentTabs'
+import { ensureAgentWindowOwnership, releaseAgentWindowOwnership } from './terminal/agentWindow'
 import { isDesktopSettings, OPEN_SETTINGS, openSettingsModal, type SettingsCatId, type SettingsSubId } from './pages/settingsModal'
 import { buildSettingsPath, parseLegacyAdminSettingsTarget } from './pages/settingsNav'
 import {
@@ -33,8 +38,8 @@ import {
   HostEditPage,
   HostsPage,
   InvitePage,
-  KeysPage,
   LoginPage,
+  MobileTerminalsPage,
   NewPasswordPage,
   preloadHosts,
   preloadSettings,
@@ -49,7 +54,8 @@ import {
   TerminalPage,
 } from './pages/lazyPages'
 import { preloadPaneTerminal } from './terminal/PanelWindow'
-import { TERMINALS, TerminalTabs, useTabsMode } from './pages/TerminalTabs'
+import { INBOX, TERMINALS, TerminalTabs, useTabsMode } from './pages/TerminalTabs'
+import { writeMobileAgentsView } from './terminal/mobileRoundTripPolicy'
 import { draftsFor } from './terminal/drafts'
 import { Rail, SkipToMain, StatusBar, useWorkbench } from './workbench'
 import { PaletteHost } from './palette'
@@ -57,7 +63,7 @@ import { clearPendingPaletteAction } from './paletteLogic'
 import { modalShown } from './shown'
 import { onMac, SUBS_OPEN_KEY, subsOpenKey, takenFromTerminal, terminalHasKeys } from './terminal/pageKeys'
 import { buildTerminalNewAgentAsk, decideNewAgentKey } from './terminal/newAgentPolicy'
-import { askNewAgent, clearNewAgentAsk } from './terminal/newAgent'
+import { askNewAgent, clearNewAgentAsk } from './terminal/newAgentIntent'
 import { AUTO_RELOAD_RETURN_WINDOW_MS, consumeAutoReloadRecord, createUpdateNoticeController, saveAutoReloadRecord, type UpdateNoticeController } from './updateNotice'
 
 interface Session {
@@ -111,7 +117,7 @@ export function App() {
       draftsFor(nextId) // (the account's composer drafts end with it, a lapsed sign-in too; this tab keeps the user's own)
       alertsFor(nextId)
       try {
-        if (booted.current) localStorage.setItem(AUTH_EVENT, String(Date.now()))
+        if (booted.current) localStorage.setItem(AUTH_EVENT, nextId !== null ? `${Date.now()}:${nextId}` : String(Date.now()))
       } catch {
         /* ignore */
       }
@@ -137,6 +143,17 @@ export function App() {
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
       if (e.key === AUTH_EVENT) {
+        const raw = e.newValue ?? ''
+        const colon = raw.indexOf(':')
+        const authUid = colon >= 0 ? Number(raw.slice(colon + 1)) : NaN
+        const curUid = storageUser()
+        if (Number.isInteger(authUid) && authUid > 0 && curUid !== null && authUid === curUid) {
+          bumpSameUserAuthGen()
+          return
+        }
+        bumpAuthGen()
+        releaseAgentWindowOwnership()
+        clearTabUserSessionStorage()
         draftsFor(null)
         setStorageUser(null)
         reloadPage()
@@ -150,6 +167,7 @@ export function App() {
   const bootRetryRef = useRef<(() => void) | null>(null)
   const path = usePath()
   const tabs = useTabsMode()
+  const prefs = usePrefs()
   const bootUser = useRef('') // (who the start-up answer was for: not asked again for them)
 
   useEffect(() => {
@@ -308,10 +326,13 @@ export function App() {
       setPushEventsActive(false)
       return
     }
+    void ensureAgentWindowOwnership(me.id, authGen())
     setPushEventsActive(false)
     setPushEventsActive(true)
     const offSessionState = onPushSessionState(applySessionStatePush)
+    const offHostAgentsDelta = onPushHostAgentsDelta(applyHostAgentsDeltaPush)
     return () => {
+      offHostAgentsDelta()
       offSessionState()
       setPushEventsActive(false)
     }
@@ -369,9 +390,10 @@ export function App() {
         <PageTitleSync path={path} signedIn={Boolean(activeUserId)} />
         {activeUserId && <WaitingTitleSync />}
         {activeUserId && <SettingsModalHost />}
+        {activeUserId && <AgyAccountSwitchHost />}
         {activeUserId && <PaletteHost />}
         {activeUserId && <NewAgentShortcutHost />}
-        {route(path, boot, me, tabs)}
+        {route(path, boot, me, tabs, prefs.defaultHome)}
       </ToastProvider>
     </SessionCtx.Provider>
   )
@@ -401,13 +423,16 @@ export function resolveRouteTitle(
   search: string,
   signedIn: boolean,
   tr: (k: Parameters<typeof t>[0]) => string = t,
+  defaultHome: DefaultHome = 'agents',
 ): { scope: string | null; title: string | null } {
   if (!signedIn) return { scope: null, title: null }
-  if (pathname === '/agents') return { scope: 'agents', title: tr('nav.agents') }
+  const home = defaultHome
+  if (pathname === '/inbox') return { scope: 'inbox', title: tr('nav.inbox') }
+  if (isAgentsWorkbenchPath(pathname, home)) return { scope: 'agents', title: tr('nav.agents') }
   if (pathname === '/t' || match('/t/:id', pathname) || match('/w/:id', pathname)) {
     return { scope: 'terminal', title: tr('nav.terminals') }
   }
-  if (pathname === '/' || pathname === '/hosts' || match('/hosts/:id/edit', pathname) || match('/hosts/:id/diagnostics', pathname)) {
+  if (isHostsListPath(pathname, home) || match('/hosts/:id/edit', pathname) || match('/hosts/:id/diagnostics', pathname)) {
     return { scope: 'hosts', title: tr('nav.hosts') }
   }
   if (pathname === '/hosts/new') return { scope: 'hosts', title: tr('hosts.add') }
@@ -442,6 +467,7 @@ export function resolveRouteTitle(
 }
 
 function PageTitleSync({ path, signedIn }: { path: string; signedIn: boolean }) {
+  const prefs = usePrefs()
   const [search, setSearch] = useState(() => (typeof location !== 'undefined' ? location.search : ''))
   const [langTick, setLangTick] = useState(0)
   useEffect(() => {
@@ -462,9 +488,9 @@ function PageTitleSync({ path, signedIn }: { path: string; signedIn: boolean }) 
       setPageLocationTitle(null)
       return
     }
-    const { scope, title } = resolveRouteTitle(path, search, true, t)
+    const { scope, title } = resolveRouteTitle(path, search, true, t, prefs.defaultHome)
     setRouteLocationTitle(scope, title)
-  }, [path, search, signedIn, langTick])
+  }, [path, search, signedIn, langTick, prefs.defaultHome])
   return null
 }
 
@@ -489,7 +515,7 @@ function NewAgentShortcutHost() {
   const toast = useToast()
 
   useEffect(() => {
-    if (path !== '/agents') clearNewAgentAsk()
+    if (!isAgentsWorkbenchPath(path, getPrefs().defaultHome)) clearNewAgentAsk()
   }, [path])
 
   useEffect(() => {
@@ -506,8 +532,10 @@ function NewAgentShortcutHost() {
         openSettingsModal('subscriptions')
         return
       }
+      const draftPane = document.querySelector('.new-agent-draft-pane')
+      const draftPaneVisible = Boolean(draftPane && draftPane.getBoundingClientRect().width > 0)
       const decision = decideNewAgentKey(e, {
-        modalOpen: modalShown(),
+        modalOpen: modalShown() || draftPaneVisible,
         mac: onMac(),
         standalone: isStandalonePWA(),
         inTextField: isTextFieldTarget(e.target),
@@ -521,19 +549,20 @@ function NewAgentShortcutHost() {
         takenFromTerminal(e, decision.shortcutLabel, (m) => toast(m), (key) => t('keys.taken', { key }))
       }
       const curPath = pathRef.current
-      if (curPath === '/agents') {
+      const home = getPrefs().defaultHome
+      if (isAgentsWorkbenchPath(curPath, home)) {
         askNewAgent()
         return
       }
       const termMatch = match('/t/:id', curPath)
       const termAsk = termMatch ? buildTerminalNewAgentAsk(knownSession(termMatch.id), termMatch.id) : undefined
-      navigate('/agents', false, null, false, () => askNewAgent(termAsk))
+      navigate(primaryNavHref('agents', home), false, null, false, () => askNewAgent(termAsk))
     }
     const offAuth = onAuthChange(() => {
       clearNewAgentAsk()
     })
     const offNav = onNavigate(() => {
-      if (location.pathname !== '/agents') clearNewAgentAsk()
+      if (!isAgentsWorkbenchPath(location.pathname, getPrefs().defaultHome)) clearNewAgentAsk()
     })
     window.addEventListener('keydown', onKey, true)
     return () => {
@@ -544,6 +573,42 @@ function NewAgentShortcutHost() {
   }, [toast])
 
   return null
+}
+
+const LazyAgyAccountSwitchDialog = lazyRetry(() =>
+  import('./terminal/AgyAccountSwitchDialog').then((m) => ({ default: m.AgyAccountSwitchDialog })),
+)
+
+function AgyAccountSwitchHost() {
+  const [req, setReq] = useState<(AgyAccountSwitchRequest & { nonce: number }) | null>(null)
+  useEffect(() => {
+    const onOpen = (e: Event) => {
+      const detail = (e as CustomEvent<AgyAccountSwitchRequest>).detail
+      if (!detail || !Number.isFinite(detail.hostId) || detail.hostId <= 0) return
+      setReq((prev) => ({ ...detail, nonce: (prev?.nonce ?? 0) + 1 }))
+    }
+    const offAuth = onAuthChange(() => setReq(null))
+    window.addEventListener(OPEN_AGY_ACCOUNT_SWITCH, onOpen)
+    return () => {
+      window.removeEventListener(OPEN_AGY_ACCOUNT_SWITCH, onOpen)
+      offAuth()
+    }
+  }, [])
+  if (!req) return null
+  return (
+    <LazyDialogSlot
+      key={req.nonce}
+      reset={LazyAgyAccountSwitchDialog.reset}
+      onError={() => setReq(null)}
+      fallback={
+        <Dialog title={t('agySwitch.title')} onClose={() => setReq(null)}>
+          <p className="loading">{t('common.loading')}</p>
+        </Dialog>
+      }
+    >
+      <LazyAgyAccountSwitchDialog request={req} onClose={() => setReq(null)} />
+    </LazyDialogSlot>
+  )
 }
 
 function SettingsModalHost() {
@@ -563,7 +628,7 @@ function SettingsModalHost() {
   openRef.current = openTarget !== null
   const defaultCatForPath = (): SettingsCatId => {
     const curPath = location.pathname || pathRef.current
-    return curPath === '/agents'
+    return curPath === '/inbox' || isAgentsWorkbenchPath(curPath, getPrefs().defaultHome)
       ? 'chat'
       : curPath.startsWith('/t/') || curPath === '/t'
         ? 'terminal'
@@ -604,7 +669,7 @@ function SettingsModalHost() {
           }))
         } else {
           const cat =
-            pathRef.current === '/agents'
+            isAgentsWorkbenchPath(pathRef.current, getPrefs().defaultHome)
               ? 'chat'
               : pathRef.current.startsWith('/t/') || pathRef.current === '/t'
                 ? 'terminal'
@@ -695,6 +760,14 @@ function Booting() {
   ) : null
 }
 
+function MobileInboxRedirect({ userId }: { userId: number }) {
+  useEffect(() => {
+    writeMobileAgentsView(userId, 'inbox')
+    navigate('/agents', true)
+  }, [userId])
+  return null
+}
+
 function Redirect({ to }: { to: string }) {
   useEffect(() => {
     if (isServerRoute(to)) {
@@ -707,7 +780,7 @@ function Redirect({ to }: { to: string }) {
   return null
 }
 
-function route(path: string, boot: Bootstrap, me: Me | null, tabs: boolean): ReactNode {
+function route(path: string, boot: Bootstrap, me: Me | null, tabs: boolean, defaultHome: DefaultHome): ReactNode {
   if (path === '/setup') return boot.setup_needed ? <SetupPage /> : <Redirect to="/login" />
   // A password an administrator set: the user's own first, wherever they were going.
   if (me?.must_change_password) return <NewPasswordPage />
@@ -722,18 +795,23 @@ function route(path: string, boot: Bootstrap, me: Me | null, tabs: boolean): Rea
   if (isServerRoute(path)) return <Redirect to={path + location.search} />
 
   if ((m = match('/t/:id', path))) return tabs ? <TerminalTabs current={m.id} /> : <TerminalPage key={m.id} id={m.id} />
-  // (The terminals' page, a terminal's tab in front or none running; a phone has no such page: its hosts list has them.)
-  if (path === '/t') return tabs ? <TerminalTabs current={TERMINALS} /> : <Redirect to="/" />
+  // Desktop/tablet uses TerminalTabs; narrow phones get the dedicated MobileTerminalsPage list.
+  if (path === '/t') return tabs ? <TerminalTabs current={TERMINALS} /> : <Shell active="terminals"><MobileTerminalsPage /></Shell>
   if ((m = match('/w/:id', path))) return <TerminalPage key={'w' + m.id} id={m.id} watch />
   if ((m = match('/recordings/:id', path))) return <RecordingPlayerPage key={m.id} id={m.id} />
   if (path === '/recordings') return <Shell active="recordings"><RecordingsPage /></Shell>
   // (With tabs, in the frame the terminals' page has too: they stay open behind it.)
-  if (path === '/agents') return tabs ? <TerminalTabs current="agents" /> : <AgentsChat />
-  if (path === '/' || path === '/hosts') return <Shell active="hosts"><HostsPage /></Shell>
+  if (path === '/inbox') return tabs ? <TerminalTabs current={INBOX} /> : <MobileInboxRedirect userId={me.id} />
+  if (path === '/agents') return tabs ? <TerminalTabs current="agents" /> : <AgentsChatGate userId={me.id}><AgentsChat /></AgentsChatGate>
+  if (path === '/') {
+    if (resolveRootTarget(defaultHome) === 'hosts') return <Shell active="hosts"><HostsPage /></Shell>
+    return tabs ? <TerminalTabs current="agents" /> : <AgentsChatGate userId={me.id}><AgentsChat /></AgentsChatGate>
+  }
+  if (path === '/hosts') return <Shell active="hosts"><HostsPage /></Shell>
   if (path === '/hosts/new') return <Shell active="hosts"><HostEditPage /></Shell>
   if ((m = match('/hosts/:id/edit', path))) return <Shell active="hosts"><HostEditPage id={Number(m.id)} /></Shell>
   if ((m = match('/hosts/:id/diagnostics', path))) return <Shell active="hosts"><HostDiagnosticsPage id={Number(m.id)} /></Shell>
-  if (path === '/keys') return <Shell active="keys"><KeysPage /></Shell>
+  if (path === '/keys') return <Shell active="hosts"><HostsPage initialTab="keys" /></Shell>
   if (path === '/settings' || match('/settings/:cat', path) || match('/settings/:cat/:sub', path)) return <Shell active="settings"><SettingsPage /></Shell>
   if (path === '/subscriptions') return <Shell active="settings"><SubscriptionsPage /></Shell>
   if (me.role === 'admin') {
@@ -745,7 +823,7 @@ function route(path: string, boot: Bootstrap, me: Me | null, tabs: boolean): Rea
   return <Redirect to="/" />
 }
 
-type NavKey = 'hosts' | 'agents' | 'terminals' | 'keys' | 'settings' | 'recordings'
+type NavKey = 'hosts' | 'agents' | 'inbox' | 'terminals' | 'keys' | 'settings' | 'recordings'
 
 // signOut ends the browser session. The push subscription of this device is
 // removed first, so the next person signing in here does not get the previous
@@ -797,15 +875,15 @@ async function signOutOnce(setMe: (m: Me | null) => void, toast: (m: string, e?:
 function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
   const { me, setMe, boot } = useSession()
   const toast = useToast()
+  const prefs = usePrefs()
+  const agentsHref = primaryNavHref('agents', prefs.defaultHome)
   const main: { key: NavKey; href: string; label: string; icon: ReactNode }[] = [
-    { key: 'hosts', href: '/', label: t('nav.hosts'), icon: <Server size={17} strokeWidth={1.75} /> },
-    { key: 'agents', href: '/agents', label: t('nav.agents'), icon: <Bot size={17} strokeWidth={1.75} /> },
-    { key: 'keys', href: '/keys', label: t('nav.keys'), icon: <KeyRound size={17} strokeWidth={1.75} /> },
+    { key: 'agents', href: agentsHref, label: t('nav.agents'), icon: <Bot size={17} strokeWidth={1.75} /> },
+    { key: 'terminals', href: '/t', label: t('nav.terminals'), icon: <SquareTerminal size={17} strokeWidth={1.75} /> },
+    { key: 'hosts', href: '/hosts', label: t('nav.hosts'), icon: <Server size={17} strokeWidth={1.75} /> },
     { key: 'settings', href: '/settings', label: t('nav.settings'), icon: <Settings size={17} strokeWidth={1.75} /> },
   ]
-  // The terminals' page: where there are tabs (700 and up); a phone's terminals are its hosts list's.
-  const tabsMode = useTabsMode()
-  const side: typeof main = tabsMode ? [...main.slice(0, 2), { key: 'terminals', href: '/t', label: t('nav.terminals'), icon: <SquareTerminal size={17} strokeWidth={1.75} /> }, ...main.slice(2)] : main
+  const side: typeof main = main
   // Recordings: only where sessions are recorded; on phones under Settings.
   const extra: typeof main = boot.recordings
     ? [{ key: 'recordings', href: '/recordings', label: t('nav.recordings'), icon: <Film size={17} strokeWidth={1.75} /> }]
@@ -815,7 +893,7 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
   // hosts list reads it itself: no second poll there (its forms do not).
   const path = usePath()
   const isAdminPath = path === '/admin' || path.startsWith('/admin/')
-  const waiting = useWaitingCount(path !== '/' && path !== '/hosts')
+  const waiting = useWaitingCount(!isHostsListPath(path, prefs.defaultHome))
   const badge = (key: NavKey, cls: string) =>
     key === 'agents' && waiting.n ? (
       <span className={cls + (waiting.stale ? ' is-stale' : '')} title={waiting.stale ? t('nav.waitingStale') : undefined} aria-hidden="true">
@@ -907,10 +985,11 @@ function Shell({ active, children }: { active: NavKey; children: ReactNode }) {
 // <Shell> (such as the phone Agents list) keep the exact same bottom navigation.
 export function PhoneTabBar({ active }: { active: NavKey }) {
   const waiting = useWaitingCount(false)
+  const prefs = usePrefs()
   const items: { key: NavKey; href: string; label: string; icon: ReactNode }[] = [
-    { key: 'hosts', href: '/', label: t('nav.hosts'), icon: <Server size={17} strokeWidth={1.75} /> },
-    { key: 'agents', href: '/agents', label: t('nav.agents'), icon: <Bot size={17} strokeWidth={1.75} /> },
-    { key: 'keys', href: '/keys', label: t('nav.keys'), icon: <KeyRound size={17} strokeWidth={1.75} /> },
+    { key: 'agents', href: primaryNavHref('agents', prefs.defaultHome), label: t('nav.agents'), icon: <Bot size={17} strokeWidth={1.75} /> },
+    { key: 'terminals', href: '/t', label: t('nav.terminals'), icon: <SquareTerminal size={17} strokeWidth={1.75} /> },
+    { key: 'hosts', href: '/hosts', label: t('nav.hosts'), icon: <Server size={17} strokeWidth={1.75} /> },
     { key: 'settings', href: '/settings', label: t('nav.settings'), icon: <Settings size={17} strokeWidth={1.75} /> },
   ]
   const path = usePath()

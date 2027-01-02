@@ -8,7 +8,7 @@ import { Dialog, isCoarse, LoadError, useToast } from '../components/ui'
 import { getReplyDraft, keepReplyDraft } from './drafts'
 import { asksQuestion, choices, codexAsk, codexMenu, codexOptions, codexQuestionKey, dashedRule, devinAsk, escActionOf, isNonToolStartupMenu, promptBlock, promptRegion, question, splitAskedBlock, terminalOnlyStartupReason, textCols, type EscAction } from './menu'
 import { isSolidPureRule } from './screenDecor'
-import { agentName, choiceText, lasting, questionText } from './askText'
+import { agentName, choiceText, lasting, questionText, securityWarningText } from './askText'
 import { askLead, readAskScreen, reviewAsDrawn } from './askScreen'
 import { readNoticeDialog } from './noticeDialog'
 import { reportScreenFallback } from './screenFallback'
@@ -17,20 +17,19 @@ import { ShowTerminal } from './showTerminal'
 import { AmendBox, appendRefusalRecorded, askOn, AskPanel, askRefusalText, isRefusalRecorded, planOn, PlanPanel, ReviewPanel, screenCall, useDrive, type AskSubmitGuard } from './askCard'
 import { classifyNotWaitingScreen, isAskCooldownActive, resolveAskAnswerKey } from './askGuard'
 import { Filled, MaybeSent, NotAsShown, ownWords, permissionAmend } from './ownWords'
-import { clearKeptScreen, noteKeptScreen, type ConvoTool } from './conversation'
+import { clearKeptScreen, noteKeptScreen, type ConvoAsk, type ConvoTool } from './conversation'
 import { readSessionsNow } from './agents'
 import { isPaneOwnershipErrorCode } from './busyCode'
-import { AskHookHint, asksFromScreen } from './askHook'
 import { keepShown, steadily } from './steadyReply'
 import { normalizeInlineText } from './sendText'
 import { codexAnswerWith, MaybeAnswered, NotAsShown as CodexNotAsShown } from './codexAnswer'
-import { formatScreenSubagentHeading, isLocalResolvedStatusActive, PERM_OUTCOME_TTL_MS } from './structuredPermLogic'
+import { enrichAgyAskOptions, formatScreenSubagentHeading, isLocalResolvedStatusActive, PERM_OUTCOME_TTL_MS, resolveAgyStructuredState, type ToolApprovalField, type ToolApprovalView } from './structuredPermLogic'
 import { ApprovalStatusRow } from './structuredPermCard'
 import { trimPlainLines } from './ansi'
 import { foldCommandLines, formatReceiptText, receiptMatchesActivePrompt, resolveAuthoritativeCommand } from './approvalReceiptLogic'
 import { ReadonlyApprovalCard } from './ReadonlyApprovalCard'
 import { shouldShowReadonlyApproval, type ReadonlyApprovalSummary } from './readonlyApprovalLogic'
-import { AgyProactiveFeedbackCard, AgyWorkspaceTrustCard } from './AgyNativeCards'
+import { AgyProactiveFeedbackCard, AgyWorkspaceTrustCard, StartupUpdateSkipCard, type AgySurveyChoice } from './AgyNativeCards'
 import { extractAgySecurityWarning, isAgyIntermediateReply, isAgySteerChoice, isAgyWriteInOpen } from './agySlash'
 import type { PushApprovalReceipt } from './pushEventsLogic'
 import { relTime } from '../i18n'
@@ -57,6 +56,92 @@ export function escActionLabel(action: EscAction, fallbackRejectKey: 'reply.esc'
   }
   if (action === 'reject') return t(fallbackRejectKey)
   return t(escLabelKey(action))
+}
+
+function renderAgyStructuredToolBlock({
+  screen,
+  agyToolView,
+  agyVisibleFields,
+  agyExpandedFields,
+  setAgyExpandedFields,
+  block,
+  onOpenTerminal,
+}: {
+  screen: Screen | null
+  agyToolView: ToolApprovalView | null
+  agyVisibleFields: ToolApprovalField[]
+  agyExpandedFields: Set<string>
+  setAgyExpandedFields: (updater: (prev: Set<string>) => Set<string>) => void
+  block: ReturnType<typeof promptBlock>
+  onOpenTerminal?: () => void
+}) {
+  return (
+    <div className="convo-ask-asked convo-ask-agy-structured" data-agy-structured="tool">
+      {(screen?.log_tool_name || screen?.log_bypass_sandbox) && (
+        <div className="convo-ask-agy-head">
+          {screen?.log_tool_name && (
+            <code className="convo-ask-ro-code convo-ask-agy-tool" data-agy-tool-name={screen.log_tool_name}>
+              {screen.log_tool_name}
+            </code>
+          )}
+          {screen?.log_bypass_sandbox && (
+            <span className="convo-ask-bypass-badge" role="note" data-bypass-sandbox="true">
+              {t('permHook.field.bypass_sandbox')}
+            </span>
+          )}
+        </div>
+      )}
+      {(agyToolView?.description || screen?.log_description) && (
+        <p className="convo-ask-desc">{agyToolView?.description || screen?.log_description}</p>
+      )}
+      {agyVisibleFields.length > 0 && (
+        <div className="convo-ask-fields">
+          {agyVisibleFields.map((field, idx) => {
+            const fieldKey = `${screen?.instance_id ?? screen?.digest ?? ''}:${idx}`
+            const expanded = agyExpandedFields.has(fieldKey)
+            const shownText = field.collapsible && !expanded ? field.preview : field.value
+            return (
+              <div key={idx} className="convo-ask-field">
+                <div className="convo-ask-field-head">
+                  <span className={'convo-ask-field-label' + (field.isRawLabel ? ' is-raw' : '')}>{field.label}</span>
+                  {field.collapsible && (
+                    <button
+                      type="button"
+                      className="link-btn convo-ask-expand-btn"
+                      aria-expanded={expanded}
+                      onClick={() =>
+                        setAgyExpandedFields((prev) => {
+                          const next = new Set(prev)
+                          if (next.has(fieldKey)) next.delete(fieldKey)
+                          else next.add(fieldKey)
+                          return next
+                        })
+                      }
+                    >
+                      {expanded ? t('permHook.collapse') : t('permHook.showFull', { n: field.totalChars })}
+                    </button>
+                  )}
+                </div>
+                {field.code ? (
+                  <pre className={'convo-pre convo-ask-block' + (expanded ? ' is-expanded' : '')}>{shownText}</pre>
+                ) : (
+                  <p className="convo-ask-desc">{shownText}</p>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      )}
+      {screen?.log_tool_input_truncated && block && block.lines.length > 0 && (
+        <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={onOpenTerminal} />
+      )}
+      {screen?.log_tool_input_truncated && (
+        <p className="convo-ask-note" role="note" data-tool-input-truncated="true">
+          {t('convo.agyToolInputTruncated')}
+        </p>
+      )}
+    </div>
+  )
 }
 
 function AgySpecialReadonlyCard({
@@ -179,6 +264,8 @@ interface Screen {
   prompt_kind?: string
   workspace_path?: string
   trust_digest?: string
+  update_title?: string
+  update_digest?: string
   proactive_feedback?: boolean
   survey_digest?: string
   screen_digest?: string
@@ -186,6 +273,13 @@ interface Screen {
   log_command_kind?: string
   log_command?: string
   log_description?: string
+  log_cwd?: string
+  log_bypass_sandbox?: boolean
+  log_tool_input?: Record<string, unknown>
+  log_tool_input_truncated?: boolean
+  log_asks?: ConvoAsk[]
+  log_question_cur?: number
+  log_question_total?: number
   content_mismatch?: boolean
   own_draft_corrald_outdated?: boolean
   own_draft_corrald_sem_outdated?: boolean
@@ -245,6 +339,13 @@ function ScreenText({ lines }: { lines: string[] }) {
 // conversation shows (tmux too: the gateway checks on the host that it
 // still waits, on the screen shown). key: what it is known by (drafts,
 // and what is read anew when it changes).
+function screenProc(s?: { pid?: number; start?: number } | null): { pid?: number; start?: number } {
+  return {
+    ...(typeof s?.pid === 'number' && s.pid > 0 ? { pid: s.pid } : {}),
+    ...(typeof s?.start === 'number' && s.start > 0 ? { start: s.start } : {}),
+  }
+}
+
 export interface ReplyTarget {
   key: string
   agent?: string // (whose: claude, codex…)
@@ -258,9 +359,10 @@ export interface ReplyTarget {
   fill?: (body: { digest: string; text: string; instance_id?: string }) => Promise<unknown>
   hasProc?: boolean
   agyTrust?: (body: { workspace_path: string; trust_digest: string; action: 'trust' | 'exit'; pid?: number; start?: number }) => Promise<{ ok?: boolean; action?: 'trust' | 'exit' }>
-  agyDismissSurvey?: (body: { survey_digest: string; pid?: number; start?: number }) => Promise<{ ok?: boolean }>
+  agyDismissSurvey?: (body: { survey_digest: string; choice?: AgySurveyChoice; pid?: number; start?: number }) => Promise<{ ok?: boolean }>
   agyCloseDialog?: (body: { screen_digest: string; pid?: number; start?: number }) => Promise<unknown>
-  host?: { id: number; name: string } // (the host it runs on, where known: for AskHookHint)
+  skipUpdate?: (body: { update_digest: string; pid?: number; start?: number }) => Promise<{ ok?: boolean }>
+  host?: { id: number; name: string } // (the host it runs on, where known)
   live?: { sid: string; allowPty?: boolean; press: () => Record<string, unknown> } // (Claude Code's / OpenCode's in the conversation: its terminal can be shown here: PanelWindow)
 }
 
@@ -305,6 +407,7 @@ export function herdrTarget(sessionId: string, agent: HerdrAgent): ReplyTarget {
     agyTrust: (b) => api<{ ok?: boolean; action?: 'trust' | 'exit' }>('POST', convoBase + '/agy-trust', withProc(b)),
     agyDismissSurvey: (b) => api<{ ok?: boolean }>('POST', convoBase + '/agy-dismiss-survey', withProc(b)),
     agyCloseDialog: (b) => api('POST', convoBase + '/close-dialog', withProc(b)),
+    skipUpdate: (b) => api<{ ok?: boolean }>('POST', convoBase + '/skip-update', withProc(b)),
   }
 }
 
@@ -345,6 +448,7 @@ export function convoTarget(sessionId: string, bind: { pane: string; pid: number
     agyTrust: (b) => api<{ ok?: boolean; action?: 'trust' | 'exit' }>('POST', base + '/agy-trust', withWho(b)),
     agyDismissSurvey: (b) => api<{ ok?: boolean }>('POST', base + '/agy-dismiss-survey', withWho(b)),
     agyCloseDialog: (b) => api('POST', base + '/close-dialog', withWho(b)),
+    skipUpdate: (b) => api<{ ok?: boolean }>('POST', base + '/skip-update', withWho(b)),
     live: (bind.agent ?? 'claude') === 'claude' ? { sid: sessionId, press: () => who } : undefined,
   }
 }
@@ -724,6 +828,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
   const confirm = useConfirm(screen, activeOpts, (keys, choice) => void send(choice ? { keys, choice } : { keys }), undefined, () => !isDialogBusyRef.current() && submitGuard.canSubmit())
   const pre = useRef<HTMLPreElement>(null)
   const [screenOpen, setScreenOpen] = useState(false) // (a menu read off it: the screen behind a button)
+  const [agyExpandedFields, setAgyExpandedFields] = useState<Set<string>>(() => new Set())
   // The end of the screen is where the question is; where the screen is
   // all that says what is asked, its start is where that begins.
   useLayoutEffect(() => {
@@ -733,13 +838,22 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
   const asked = screen && agent.agent === 'codex' ? codexAsk(screen.text) : null
   const askedMenu = screen && agent.agent === 'codex' ? codexMenu(screen.text) : null
   const codexPartial = !!(asked?.scrolled || askedMenu?.scrolled)
+  // (Only a question of Claude Code's is all its choices: anything else, what
+  // it asks to be allowed shows first, as read, else the screen.)
+  const block = screen ? promptBlock(screen.text) : null
   // (What is asked not read off it, all of it: a long patch's start is above its last lines.)
-  const whole = !!screen && !promptBlock(screen.text) && !asked && !folds(screen)
+  const whole = !!screen && !block && !asked && !folds(screen)
   // (Only the prompt as the terminal draws it, without the input box and status bar under it.)
   // (The whole prompt, however long: the box scrolls. Only a screen with no
   // prompt found on it is cut to its last lines.)
   const region = screen ? promptRegion(screen.text) : { lines: [], found: false }
   const dialogLines = trimPlainLines(whole || region.found ? region.lines : region.lines.slice(-shownLines))
+  const { agyAskInfo, agyHasToolPayload, agyToolView, agyVisibleFields, agyTruncatedTargetless, hasAgyStructured } =
+    typeof resolveAgyStructuredState === 'function'
+      ? resolveAgyStructuredState(agent.agent, screen, region.lines, Boolean(block && block.lines.length > 0), (k) => t(k))
+      : { agyAskInfo: null, agyHasToolPayload: false, agyToolView: null, agyVisibleFields: [], agyTruncatedTargetless: false, hasAgyStructured: false }
+  const dialogOpts =
+    typeof enrichAgyAskOptions === 'function' ? enrichAgyAskOptions(activeOpts, agyAskInfo) : activeOpts
   const title = agent.agent || t('reply.terminal')
   const agyProactiveSurvey =
     agent.agent === 'agy' &&
@@ -748,7 +862,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
     typeof screen.survey_digest === 'string' &&
     screen.survey_digest.trim().length > 0
   const agyWorkspaceTrustReady =
-    agent.agent === 'agy' &&
+    (agent.agent === 'agy' || agent.agent === 'claude' || agent.agent === 'codex') &&
     !!screen &&
     screen.prompt_kind === 'agy_workspace_trust' &&
     !screen.approval_readonly &&
@@ -756,6 +870,12 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
     screen.workspace_path.trim().length > 0 &&
     typeof screen.trust_digest === 'string' &&
     screen.trust_digest.trim().length > 0
+  const startupUpdateReady =
+    !!screen &&
+    screen.prompt_kind === 'startup_update' &&
+    !screen.approval_readonly &&
+    typeof screen.update_digest === 'string' &&
+    screen.update_digest.trim().length > 0
   const readonlyReason = screen?.approval_readonly_reason
   const agySpecialReadonlyReason =
     readonlyReason === 'subagent_view' || readonlyReason === 'workspace_trust'
@@ -766,11 +886,20 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
   const readonlyApproval =
     !agyProactiveSurvey &&
     !agyWorkspaceTrustReady &&
+    !startupUpdateReady &&
     (forcedReadonly ||
       refusalCode === 'approval_terminal_only' ||
       agySpecialReadonlyReason !== null ||
+      agyTruncatedTargetless ||
       shouldShowReadonlyApproval(agent.agent, screen))
-  const serverScreenNotReady = !agyProactiveSurvey && !agyWorkspaceTrustReady && !readonlyApproval && !!screen && screen.screen_not_ready === true && !failed
+  const serverScreenNotReady =
+    !agyProactiveSurvey &&
+    !agyWorkspaceTrustReady &&
+    !startupUpdateReady &&
+    !readonlyApproval &&
+    !!screen &&
+    screen.screen_not_ready === true &&
+    !failed
   const loadModalNow = useRef(load)
   loadModalNow.current = load
   useEffect(() => {
@@ -805,9 +934,6 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
   const securityWarning =
     (typeof screen?.security_warning === 'string' && screen.security_warning.trim()) ||
     (agent.agent === 'agy' ? extractAgySecurityWarning(screen?.text) : '')
-  // (Only a question of Claude Code's is all its choices: anything else, what
-  // it asks to be allowed shows first, as read, else the screen.)
-  const block = screen ? promptBlock(screen.text) : null
   const q = asked ? asked.question : dv ? dv.title : (screen ? question(screen.text) : '') || block?.question || ''
   const nonToolStartup = !!screen && isNonToolStartupMenu(screen.text, agent.agent)
   const termOnlyReason = !!screen && opts.length === 0 ? terminalOnlyStartupReason(screen.text) : null
@@ -873,48 +999,51 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
         void load()
       })
   }
+  const refreshDialog = () => {
+    readSessionsNow()
+    void load()
+  }
   return (
     <Dialog title={t('reply.title', { agent: title })} onClose={onClose} className="reply-dialog" icon={<MessageCircleReply size={18} />} dialogProps={{ 'aria-busy': busy }}>
       {agent.title && <p className="hint reply-sub">{agent.title}</p>}
       {agyProactiveSurvey && screen?.survey_digest ? (
         <AgyProactiveFeedbackCard
           surveyDigest={screen.survey_digest}
-          onDismiss={async () => {
-            await target.agyDismissSurvey?.({
-              survey_digest: screen.survey_digest!,
-              ...(typeof screen.pid === 'number' && screen.pid > 0 ? { pid: screen.pid } : {}),
-              ...(typeof screen.start === 'number' && screen.start > 0 ? { start: screen.start } : {}),
-            })
+          onSubmitChoice={async (choice) => {
+            await target.agyDismissSurvey?.({ survey_digest: screen.survey_digest!, ...(choice && choice !== '0' ? { choice } : {}), ...screenProc(screen) })
             readSessionsNow()
             await load()
           }}
           onOpenTerminal={openTerminal}
-          onRefresh={() => {
-            readSessionsNow()
-            void load()
-          }}
+          onRefresh={refreshDialog}
           inDialog
         />
       ) : agyWorkspaceTrustReady && screen?.workspace_path && screen?.trust_digest ? (
         <AgyWorkspaceTrustCard
+          agent={agent.agent}
           workspacePath={screen.workspace_path}
           trustDigest={screen.trust_digest}
           onSubmit={async (action) => {
-            await target.agyTrust?.({
-              workspace_path: screen.workspace_path!,
-              trust_digest: screen.trust_digest!,
-              action,
-              ...(typeof screen.pid === 'number' && screen.pid > 0 ? { pid: screen.pid } : {}),
-              ...(typeof screen.start === 'number' && screen.start > 0 ? { start: screen.start } : {}),
-            })
+            await target.agyTrust?.({ workspace_path: screen.workspace_path!, trust_digest: screen.trust_digest!, action, ...screenProc(screen) })
             readSessionsNow()
             onClose()
           }}
           onOpenTerminal={openTerminal}
-          onRefresh={() => {
+          onRefresh={refreshDialog}
+          inDialog
+        />
+      ) : startupUpdateReady && screen?.update_digest ? (
+        <StartupUpdateSkipCard
+          agent={agent.agent}
+          updateTitle={screen.update_title}
+          updateDigest={screen.update_digest}
+          onSkip={async () => {
+            await target.skipUpdate?.({ update_digest: screen.update_digest!, ...screenProc(screen) })
             readSessionsNow()
-            void load()
+            onClose()
           }}
+          onOpenTerminal={openTerminal}
+          onRefresh={refreshDialog}
           inDialog
         />
       ) : readonlyApproval ? (
@@ -976,24 +1105,49 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
           {/* (A menu read off it: its question and choices first, the screen
               behind a button; else the screen, to answer from.) */}
           {screen?.cut && <p className="reply-changed" role="alert">{t('reply.cut')}</p>}
-          {opts.length > 0 && (q || block?.agent) && (
+          {opts.length > 0 && (agyAskInfo?.ask.question || q || block?.agent || (agyHasToolPayload && screen?.log_tool_name)) && (
             <p className="reply-q">
-              {block?.agent
-                ? formatScreenSubagentHeading(block, t)
-                : block && /^Bash command$/i.test(block.head) && /^Do you want to proceed\?$/i.test(q)
-                  ? t('convo.askRun')
-                  : questionText(q)}
+              {agyAskInfo?.ask.question
+                ? agyAskInfo.ask.question
+                : block?.agent
+                  ? formatScreenSubagentHeading(block, t)
+                  : block && /^Bash command$/i.test(block.head) && /^Do you want to proceed\?$/i.test(q)
+                    ? t('convo.askRun')
+                    : q
+                      ? questionText(q)
+                      : t('permHook.toolApproval', { tool: screen?.log_tool_name || 'tool' })}
             </p>
+          )}
+          {agyAskInfo && (agyAskInfo.ask.header || agyAskInfo.total > 1 || agyAskInfo.ask.multi) && (
+            <div className="convo-ask-agy-meta" data-agy-structured="ask">
+              {agyAskInfo.ask.header && <span className="convo-ask-agy-pill">{agyAskInfo.ask.header}</span>}
+              {agyAskInfo.total > 1 && <span className="convo-ask-of">{t('convo.askQuestionOf', { i: agyAskInfo.index + 1, n: agyAskInfo.total })}</span>}
+              {agyAskInfo.ask.multi && <span className="convo-ask-agy-pill">{t('convo.agyMultiSelectHint')}</span>}
+            </div>
           )}
           {/* (What a permission asks to be allowed, before its choices.) */}
           {securityWarning && (
             <div className="convo-ask-security-warn" role="note">
               <ShieldAlert size={15} className="convo-ask-security-warn-ic" aria-hidden="true" />
-              <p className="convo-ask-security-warn-text">{securityWarning}</p>
+              <p className="convo-ask-security-warn-text">{typeof securityWarningText === 'function' ? securityWarningText(securityWarning) : securityWarning}</p>
             </div>
           )}
-          {opts.length > 0 && block && <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={openTerminal} />}
-          {opts.length > 0 && !block && asked && asked.kind !== 'question' && (asked.lines.length > 0 || !!asked.reason) && <Asked lines={asked.lines} reason={asked.reason} commandClipped={asked.commandClipped} onOpenTerminal={openTerminal} />}
+          {agyHasToolPayload ? (
+            renderAgyStructuredToolBlock({
+              screen,
+              agyToolView,
+              agyVisibleFields,
+              agyExpandedFields,
+              setAgyExpandedFields,
+              block,
+              onOpenTerminal: openTerminal,
+            })
+          ) : (
+            <>
+              {opts.length > 0 && block && <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={openTerminal} />}
+              {opts.length > 0 && !block && asked && asked.kind !== 'question' && (asked.lines.length > 0 || !!asked.reason) && <Asked lines={asked.lines} reason={asked.reason} commandClipped={asked.commandClipped} onOpenTerminal={openTerminal} />}
+            </>
+          )}
           {opts.length > 0 && codexPartial && (
             <div className="convo-ask-conflict" role="note">
               <p className="convo-ask-conflict-text">{t('convo.askMenuPartial')}</p>
@@ -1019,7 +1173,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
               )}
             </div>
           )}
-          {(opts.length === 0 || screenOpen || (!block && !asked && !dv && !questionOnly)) && (
+          {(opts.length === 0 || screenOpen || (!hasAgyStructured && !block && !asked && !dv && !questionOnly)) && (
             <div className="reply-screen-wrap">
               <pre className="reply-screen" ref={pre} tabIndex={0} aria-label={t('reply.screen')} aria-busy={reading} style={{ '--cols': screenColsOf(dialogLines) } as CSSProperties}>
                 {screen ? (dialogLines.length ? <ScreenText lines={dialogLines} /> : t('reply.blank')) : t('common.loading')}
@@ -1092,9 +1246,9 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
                 {own.error || error}
               </p>
             ))}
-          {activeOpts.length > 0 && (
+          {dialogOpts.length > 0 && (
             <div className="reply-choices" role="group" aria-label={t('reply.choices')}>
-              {activeOpts.map((o) => {
+              {dialogOpts.map((o) => {
                 const c = choiceText(o.label)
                 const lasts = lasting(o.label)
                 const danger = lasts === 'danger'
@@ -1193,7 +1347,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
                 {agyWriteInOpen ? t('convo.pressEscBack') : escActionLabel(escAction, 'reply.esc')}
               </button>
             )}
-            {opts.length > 0 && (block || asked || questionOnly) && (
+            {opts.length > 0 && (hasAgyStructured || block || asked || questionOnly) && (
               <button type="button" className="btn btn-ghost btn-sm reply-show" aria-expanded={screenOpen} onClick={() => setScreenOpen((v) => !v)}>
                 {t(screenOpen ? 'reply.hideScreen' : 'reply.showScreen')}
               </button>
@@ -1505,7 +1659,6 @@ export function InlineReply({
   onTyped,
   onAct,
   waitSince,
-  agentVersion,
 }: {
   target: ReplyTarget
   externalReceipt?: PushApprovalReceipt | null
@@ -1886,10 +2039,6 @@ export function InlineReply({
   const asking = onScreen ?? call
   const askAt = onScreen ? 0 : askOn(call, state)
   const lead = onScreen && screen ? askLead(screen.text) : undefined
-  // (Claude Code's question drawn from its screen, its log not having it: on
-  // the host, the hook that has it written at once may be offered — askHook.tsx.)
-  const hookHint =
-    target.host && asksFromScreen({ agent: target.agent, logAsks, screen: screen?.text, drawn: !!fromScreen || !!reviewId, version: agentVersion }) ? <AskHookHint hostId={target.host.id} hostName={target.host.name} /> : null
   const ocLiveOnly = target.agent === 'opencode' && !!target.live && !screen?.instance_id
   const ocV2BoundReady = target.agent === 'opencode' && Boolean(screen?.instance_id) && opts.length > 0
   const structured =
@@ -1929,7 +2078,7 @@ export function InlineReply({
     typeof screen.survey_digest === 'string' &&
     screen.survey_digest.trim().length > 0
   const agyWorkspaceTrustReady =
-    target.agent === 'agy' &&
+    (target.agent === 'agy' || target.agent === 'claude' || target.agent === 'codex') &&
     !!screen &&
     screen.prompt_kind === 'agy_workspace_trust' &&
     !screen.approval_readonly &&
@@ -1937,6 +2086,18 @@ export function InlineReply({
     screen.workspace_path.trim().length > 0 &&
     typeof screen.trust_digest === 'string' &&
     screen.trust_digest.trim().length > 0
+  const startupUpdateReady =
+    !!screen &&
+    screen.prompt_kind === 'startup_update' &&
+    !screen.approval_readonly &&
+    typeof screen.update_digest === 'string' &&
+    screen.update_digest.trim().length > 0
+  const block = screen ? promptBlock(screen.text) : null
+  const screenRegion = screen ? promptRegion(screen.text) : { lines: [], found: false }
+  const { agyAskInfo, agyHasToolPayload, agyToolView, agyVisibleFields, agyTruncatedTargetless, hasAgyStructured } =
+    typeof resolveAgyStructuredState === 'function'
+      ? resolveAgyStructuredState(target.agent, screen, screenRegion.lines, Boolean(block && block.lines.length > 0), (k) => t(k))
+      : { agyAskInfo: null, agyHasToolPayload: false, agyToolView: null, agyVisibleFields: [], agyTruncatedTargetless: false, hasAgyStructured: false }
   const inlineReadonlyReason = screen?.approval_readonly_reason
   const inlineAgySpecialReadonlyReason =
     inlineReadonlyReason === 'subagent_view' || inlineReadonlyReason === 'workspace_trust'
@@ -1947,14 +2108,17 @@ export function InlineReply({
   const readonlyApproval =
     !agyProactiveSurvey &&
     !agyWorkspaceTrustReady &&
+    !startupUpdateReady &&
     (Boolean(forcedReadonly) ||
       sendRefusalCode === 'approval_terminal_only' ||
       driven.refusalCode === 'approval_terminal_only' ||
       inlineAgySpecialReadonlyReason !== null ||
+      agyTruncatedTargetless ||
       shouldShowReadonlyApproval(target.agent, screen))
   const serverScreenNotReady =
     !agyProactiveSurvey &&
     !agyWorkspaceTrustReady &&
+    !startupUpdateReady &&
     !readonlyApproval &&
     !!screen &&
     screen.screen_not_ready === true &&
@@ -2116,13 +2280,13 @@ export function InlineReply({
     !!screen &&
     !agyProactiveSurvey &&
     !agyWorkspaceTrustReady &&
+    !startupUpdateReady &&
     !readonlyApproval &&
     !serverScreenNotReady &&
     opts.length === 0 &&
     !agyWriteInOpen &&
     isAgyMovedOnText(screen.text)
   const pre = useRef<HTMLPreElement>(null)
-  const block = screen ? promptBlock(screen.text) : null
   // (Codex's: its approval's words, or its question, as its screen draws them.)
   const cx = screen && target.agent === 'codex' ? codexAsk(screen.text) : null
   const cxMenu = screen && target.agent === 'codex' ? codexMenu(screen.text) : null
@@ -2196,10 +2360,10 @@ export function InlineReply({
         pending,
       })
     : { lines: null, fromLog: false }
-  const needScreen = !!screen && (ocLiveOnly || (!authCmd.lines && !block && !cx && !dv && !folds(screen)))
+  const [agyExpandedFields, setAgyExpandedFields] = useState<Set<string>>(() => new Set())
+  const needScreen = !!screen && (ocLiveOnly || (!hasAgyStructured && !authCmd.lines && !block && !cx && !dv && !folds(screen)))
   // (Not told apart, the whole screen, before the choices; else behind its button.)
   // (Only the prompt, as the terminal draws it: not the conversation above it, nor the input box and status bar.)
-  const screenRegion = screen ? promptRegion(screen.text) : { lines: [], found: false }
   const linesShown = trimPlainLines(needScreen || screenRegion.found ? screenRegion.lines : screenRegion.lines.slice(-shownLines))
   // (Its widest line, rules drawn as lines not counted: the text is sized to fit it where it can, else it scrolls sideways.)
   const screenCols = screenColsOf(linesShown)
@@ -2247,12 +2411,14 @@ export function InlineReply({
   const waitingPaint =
     !agyProactiveSurvey &&
     !agyWorkspaceTrustReady &&
+    !startupUpdateReady &&
     !readonlyApproval &&
     !!screen &&
     !failed &&
     sent === null &&
     (serverScreenNotReady ||
       (!structured &&
+        !hasAgyStructured &&
         !block &&
         !cx &&
         !dv &&
@@ -2264,7 +2430,7 @@ export function InlineReply({
   useEffect(() => {
     setPaintGaveUp(false)
   }, [paintKey])
-  const settlingAsk = !agyProactiveSurvey && !agyWorkspaceTrustReady && !readonlyApproval && waitingPaint && !paintGaveUp
+  const settlingAsk = !agyProactiveSurvey && !agyWorkspaceTrustReady && !startupUpdateReady && !readonlyApproval && waitingPaint && !paintGaveUp
   const loadNow = useRef(load)
   loadNow.current = load
   useEffect(() => {
@@ -2288,6 +2454,7 @@ export function InlineReply({
   const liveNow =
     !agyProactiveSurvey &&
     !agyWorkspaceTrustReady &&
+    !startupUpdateReady &&
     !readonlyApproval &&
     !ocV2BoundReady &&
     !agyV2BoundReady &&
@@ -2333,7 +2500,7 @@ export function InlineReply({
   const cardRef = useRef<HTMLDivElement>(null)
   // (Not while the terminal itself is shown for it: its keys are the terminal's
   // — taken here first, a digit or Esc pressed there went nowhere.)
-  const shownLive = !agyProactiveSurvey && !agyWorkspaceTrustReady && !readonlyApproval && !serverScreenNotReady && !ocV2BoundReady && !agyV2BoundReady && !agyMovedOn && needScreen && !!target.live && !failed && !structured && !settlingAsk
+  const shownLive = !agyProactiveSurvey && !agyWorkspaceTrustReady && !startupUpdateReady && !readonlyApproval && !serverScreenNotReady && !ocV2BoundReady && !agyV2BoundReady && !agyMovedOn && needScreen && !!target.live && !failed && !structured && !settlingAsk
   // Record structural shape telemetry (never raw text) when falling back to the
   // live terminal view (`panel.waiting`) for an unrecognized waiting screen.
   useEffect(() => {
@@ -2348,7 +2515,7 @@ export function InlineReply({
     refreshStatusRef.current?.()
   }, [agyMovedOn, active, screen?.digest])
   useAnswerKeys(
-    active && !agyProactiveSurvey && !agyWorkspaceTrustReady && !readonlyApproval && !serverScreenNotReady && !structured && !shownLive && !settlingAsk,
+    active && !agyProactiveSurvey && !agyWorkspaceTrustReady && !startupUpdateReady && !readonlyApproval && !serverScreenNotReady && !structured && !shownLive && !settlingAsk,
     ready,
     opts.filter((o) => !o.truncated).map((o) => o.key),
     held,
@@ -2381,17 +2548,18 @@ export function InlineReply({
     }
     return <ApprovalStatusRow text={t('convo.answeredHere')} />
   }
+  const refreshInline = () => {
+    onRefreshStatus?.()
+    onRefreshConvo?.()
+    void load()
+  }
   if (agyProactiveSurvey && screen?.survey_digest) {
     return (
       <AgyProactiveFeedbackCard
         surveyDigest={screen.survey_digest}
-        onDismiss={async () => {
+        onSubmitChoice={async (choice) => {
           act?.()
-          await target.agyDismissSurvey?.({
-            survey_digest: screen.survey_digest!,
-            ...(typeof screen.pid === 'number' && screen.pid > 0 ? { pid: screen.pid } : {}),
-            ...(typeof screen.start === 'number' && screen.start > 0 ? { start: screen.start } : {}),
-          })
+          await target.agyDismissSurvey?.({ survey_digest: screen.survey_digest!, ...(choice && choice !== '0' ? { choice } : {}), ...screenProc(screen) })
           onRefreshStatus?.()
           onRefreshConvo?.()
           await load()
@@ -2401,11 +2569,7 @@ export function InlineReply({
           }, 350)
         }}
         onOpenTerminal={showTerminal}
-        onRefresh={() => {
-          onRefreshStatus?.()
-          onRefreshConvo?.()
-          void load()
-        }}
+        onRefresh={refreshInline}
         fresh={fresh}
       />
     )
@@ -2413,28 +2577,39 @@ export function InlineReply({
   if (agyWorkspaceTrustReady && screen?.workspace_path && screen?.trust_digest) {
     return (
       <AgyWorkspaceTrustCard
+        agent={target.agent}
         workspacePath={screen.workspace_path}
         trustDigest={screen.trust_digest}
         onSubmit={async (action) => {
           act?.()
-          await target.agyTrust?.({
-            workspace_path: screen.workspace_path!,
-            trust_digest: screen.trust_digest!,
-            action,
-            ...(typeof screen.pid === 'number' && screen.pid > 0 ? { pid: screen.pid } : {}),
-            ...(typeof screen.start === 'number' && screen.start > 0 ? { start: screen.start } : {}),
-          })
+          await target.agyTrust?.({ workspace_path: screen.workspace_path!, trust_digest: screen.trust_digest!, action, ...screenProc(screen) })
           onRefreshStatus?.()
           onRefreshConvo?.()
           onNotWaiting?.()
           void load()
         }}
         onOpenTerminal={showTerminal}
-        onRefresh={() => {
+        onRefresh={refreshInline}
+        fresh={fresh}
+      />
+    )
+  }
+  if (startupUpdateReady && screen?.update_digest) {
+    return (
+      <StartupUpdateSkipCard
+        agent={target.agent}
+        updateTitle={screen.update_title}
+        updateDigest={screen.update_digest}
+        onSkip={async () => {
+          act?.()
+          await target.skipUpdate?.({ update_digest: screen.update_digest!, ...screenProc(screen) })
           onRefreshStatus?.()
           onRefreshConvo?.()
+          onNotWaiting?.()
           void load()
         }}
+        onOpenTerminal={showTerminal}
+        onRefresh={refreshInline}
         fresh={fresh}
       />
     )
@@ -2563,7 +2738,6 @@ export function InlineReply({
   if (shownLive && target.live) {
     return (
       <div className="convo-ask-live">
-        {hookHint}
         <PanelWindow
           key={target.key}
           sid={target.live.sid}
@@ -2620,7 +2794,6 @@ export function InlineReply({
           <PlanPanel call={call} shown={state} digest={screen.digest} target={target} drive={driven.drive} busy={busy} onScreen={() => setShown(true)} alive={stillHere} onTyped={onTyped} onAct={act} />
         ) : null}
         {shown && screenBox}
-        {hookHint}
         <div className="convo-ask-more">
           <button type="button" className="btn btn-ghost btn-sm convo-ask-act" aria-expanded={shown} onClick={() => setShown(!shown)}>
             {t(shown ? 'convo.hideScreen' : 'convo.showScreen')}
@@ -2636,15 +2809,19 @@ export function InlineReply({
   const nonToolStartup = !!screen && isNonToolStartupMenu(screen.text, target.agent)
   const termOnlyReason = !!screen && opts.length === 0 ? terminalOnlyStartupReason(screen.text) : null
   const escAction = screen ? escActionOf(screen.text, target.agent) : 'reject'
-  const shownQ = block?.agent
-    ? formatScreenSubagentHeading(block, t)
-    : (block && /^Bash command$/i.test(block.head)) || (!block && authCmd.fromLog && !!authCmd.lines)
-      ? /^Do you want to proceed\?$/i.test(q) || (!block && authCmd.fromLog)
-        ? t('convo.askRun')
-        : questionText(q)
-      : !block && authCmd.filePathTitle
-        ? t('convo.askEdit')
-        : questionText(q)
+  const shownQ = agyAskInfo?.ask.question
+    ? agyAskInfo.ask.question
+    : block?.agent
+      ? formatScreenSubagentHeading(block, t)
+      : (block && /^Bash command$/i.test(block.head)) || (!block && authCmd.fromLog && !!authCmd.lines)
+        ? /^Do you want to proceed\?$/i.test(q) || (!block && authCmd.fromLog)
+          ? t('convo.askRun')
+          : questionText(q)
+        : !block && authCmd.filePathTitle
+          ? t('convo.askEdit')
+          : !q && agyHasToolPayload && screen?.log_tool_name
+            ? t('permHook.toolApproval', { tool: screen.log_tool_name })
+            : questionText(q)
   // (A question of Codex's: each choice's label and description apart.)
   // (A Codex question: its "None of the above", which takes the person's
   // own words; the words, where none, a note to the choice clicked.)
@@ -2661,20 +2838,40 @@ export function InlineReply({
   const shownOpts =
     cx?.kind === 'question'
       ? codexOptions(activeOpts.map((o) => o.label)).map((c, i) => ({ ...activeOpts[i], ...c, ...(/^None of the above$/i.test(c.label) ? { desc: t('convo.askNotes') } : {}) }))
-      : activeOpts
+      : typeof enrichAgyAskOptions === 'function'
+        ? enrichAgyAskOptions(activeOpts, agyAskInfo)
+        : activeOpts
   return (
     <div className={'convo-ask' + (fresh ? ' is-new' : '')} role="group" aria-label={waiting} ref={cardRef} aria-busy={busy} onPointerDown={arm} onFocus={arm}>
       {errorBanner}
       <div className="convo-ask-q">{shownQ || waiting}</div>
       {cx?.kind === 'question' && cx.total > 1 && <p className="convo-ask-of">{t('convo.askQuestionOf', { i: cx.index, n: cx.total })}</p>}
+      {agyAskInfo && (agyAskInfo.ask.header || agyAskInfo.total > 1 || agyAskInfo.ask.multi) && (
+        <div className="convo-ask-agy-meta" data-agy-structured="ask">
+          {agyAskInfo.ask.header && <span className="convo-ask-agy-pill">{agyAskInfo.ask.header}</span>}
+          {agyAskInfo.total > 1 && <span className="convo-ask-of">{t('convo.askQuestionOf', { i: agyAskInfo.index + 1, n: agyAskInfo.total })}</span>}
+          {agyAskInfo.ask.multi && <span className="convo-ask-agy-pill">{t('convo.agyMultiSelectHint')}</span>}
+        </div>
+      )}
       {driven.unsure && <p className="reply-changed" role="alert">{t('ask.unsure')}</p>}
       {securityWarning && (
         <div className="convo-ask-security-warn" role="note">
           <ShieldAlert size={15} className="convo-ask-security-warn-ic" aria-hidden="true" />
-          <p className="convo-ask-security-warn-text">{securityWarning}</p>
+          <p className="convo-ask-security-warn-text">{typeof securityWarningText === 'function' ? securityWarningText(securityWarning) : securityWarning}</p>
         </div>
       )}
       {(() => {
+        if (agyHasToolPayload) {
+          return renderAgyStructuredToolBlock({
+            screen,
+            agyToolView,
+            agyVisibleFields,
+            agyExpandedFields,
+            setAgyExpandedFields,
+            block,
+            onOpenTerminal: showTerminal,
+          })
+        }
         if (authCmd.lines && authCmd.lines.length > 0) {
           const descList = authCmd.desc ? [authCmd.desc] : block?.desc
           return <Asked lines={authCmd.lines} desc={descList} notes={block?.notes} rawLines onOpenTerminal={showTerminal} />
@@ -2717,7 +2914,6 @@ export function InlineReply({
       )}
       {/* (Not where its choices were read, as an arrow list's rows: the screen is there for what the question is about, not as a warning — 11-15.) */}
       {!termOnlyReason && ((!agyWriteInOpen && !agyV2BoundReady && needScreen && !(opts.length > 0 && opts.every((o) => o.keys))) || !!screen?.cut) && !failed && <p className="convo-ask-unread">{t(screen?.cut ? 'reply.cut' : 'convo.askUnread')}</p>}
-      {!failed && hookHint}
       {failed ? (
         <LoadError onRetry={() => void load()} />
       ) : (

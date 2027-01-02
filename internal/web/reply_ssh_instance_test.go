@@ -92,7 +92,7 @@ func newSSHFallbackReplyFixtureWithFeatures(t *testing.T, withCorrald bool, feat
 		}
 	})
 	if !withCorrald {
-		f.env.srv.corrald = nil
+		f.env.srv.setCorraldManager(nil)
 	}
 	f.env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
 		return func(ch ssh.Channel) {
@@ -125,7 +125,7 @@ func newSSHFallbackReplyFixtureWithFeatures(t *testing.T, withCorrald bool, feat
 	})
 
 	sess := f.env.sess
-	sess.Persistence = "tmux"
+	sess.SetPersistence("tmux")
 	sess.TmuxSession = "s1"
 	sess.SetTmuxIdentity("$0", "99", "")
 	f.env.srv.cfg = &config.Config{}

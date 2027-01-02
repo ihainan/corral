@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { modalShown } from '../shown'
-import { ArrowLeftToLine, ArrowRightToLine, Bot, ChevronLeft, CircleHelp, ExternalLink, Link2, Plus, Power, Server, SquareTerminal, TextCursorInput, TriangleAlert, X } from 'lucide-react'
+import { ArrowLeftToLine, ArrowRightToLine, Bot, ChevronLeft, ChevronRight, CircleHelp, ExternalLink, Link2, Plus, Power, Server, SquareTerminal, TextCursorInput, TriangleAlert, X } from 'lucide-react'
 import { AgentsChat } from './AgentsChat'
-import { api, authGen, choiceOf, errorText, isActiveSessionState, onAuthChange, probeBootstrap, type OpenChoice, type SessionInfo } from '../api'
+import { AgentsChatGate } from './agentTabs'
+import { useSession } from '../app'
+import { api, authGen, choiceOf, errorText, isActiveSessionState, onAuthChange, probeBootstrap, type DiscoveredShell, type Host, type OpenChoice, type SessionInfo } from '../api'
 import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRetry'
 import { canEndRemoteSession, endRemoteSessionKeys, sessionClosePolicy } from '../terminal/endSessionPolicy'
 import { batchClosePolicy, nextRouteAfterBatchClose, nextRouteAfterClosingTab, partitionBatchCloseResults, type BatchCloseFailure } from '../terminal/tabClosePolicy'
@@ -13,7 +15,7 @@ import { matchesRenamedTmuxSession, renameOrderEntries, SESSION_RENAMED_EVENT, t
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
 import { currentSessionsReqSeq, isExplicitlyClosedSession, markRead, readSessionsNow, sessionAgents, setScopedLocationTitle, useSessionsFeed, useWaitingCount, type SessionsFeedSnapshot } from '../terminal/agents'
 import { usefulSessionTitle } from '../terminal/tmuxRow'
-import { formatList, joinClause, relTime, t } from '../i18n'
+import { formatList, getLang, joinClause, relTime, t } from '../i18n'
 import { local, onClearUserStorage } from '../storage'
 import { navigate } from '../router'
 import { agentsAddress, takeTabs } from '../notifyopen'
@@ -33,8 +35,9 @@ import { selectMountedTerminalTabs } from '../terminal/convoPerf'
 
 // Tabs where there is room for them: desktops and tablets (an iPad with a
 // keyboard switches with Ctrl+Tab too). Phones keep the session switcher.
-const TABS_QUERY = '(min-width: 700px)'
+const TABS_QUERY = '(min-width: 760px)'
 export const AGENTS = 'agents' // (TerminalTabs' current for the agents page)
+export const INBOX = 'inbox' // (TerminalTabs' current for the dedicated Inbox v2 workspace)
 // (TerminalTabs' current for the terminals' page itself, /t: the terminal last in
 // front there, else the first; none running, a page that says so.)
 export const TERMINALS = 'terminals'
@@ -210,14 +213,17 @@ function moveTab(list: SessionInfo[], id: string, to: number) {
 // terminals connected and its conversation as it was, as the tabs did.
 // current: the session in front, "agents" (the agents page) or "terminals" (/t).
 export function TerminalTabs({ current }: { current: string }) {
+  const { me } = useSession()
   const agents = current === AGENTS
-  const termId = agents || current === TERMINALS ? null : current // (the terminal in front, if one is)
+  const inbox = current === INBOX
+  const agentsShellActive = agents || inbox
+  const termId = agentsShellActive || current === TERMINALS ? null : current // (the terminal in front, if one is)
   const [sessions, setSessions] = useState<SessionInfo[] | null>(null)
   const sessionsLoadedRef = useRef(false)
   const [initialError, setInitialError] = useState('')
   const [mounted, setMounted] = useState<string[]>(termId ? [termId] : [])
-  const [agentsSeen, setAgentsSeen] = useState(agents)
-  if (agents && !agentsSeen) setAgentsSeen(true)
+  const [agentsSeen, setAgentsSeen] = useState(agentsShellActive)
+  if (agentsShellActive && !agentsSeen) setAgentsSeen(true)
   const [infos, setInfos] = useState<Record<string, TabInfo>>({})
   const [newOpen, setNewOpen] = useState(false)
   const toast = useToast()
@@ -340,8 +346,8 @@ export function TerminalTabs({ current }: { current: string }) {
     }
     if (authGen() !== snap.signedIn) return
     const at = snap.fetchedAt || Date.now()
-    const running = snap.raw.filter((x) => isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
-    const serverRunning = (snap.serverRaw ?? snap.raw).filter((x) => isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
+    const running = snap.raw.filter((x) => !x.observed && !x.id.startsWith('obs_') && isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
+    const serverRunning = (snap.serverRaw ?? snap.raw).filter((x) => !x.observed && !x.id.startsWith('obs_') && isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
     const next = inPlace(running)
     markRead(next, snap.readAtGw)
     sessionsLoadedRef.current = true
@@ -365,7 +371,7 @@ export function TerminalTabs({ current }: { current: string }) {
       return
     }
     const cur = currentRef.current
-    if (cur && cur !== AGENTS && cur !== TERMINALS) {
+    if (cur && cur !== AGENTS && cur !== INBOX && cur !== TERMINALS) {
       if (feed.raw.some((x) => x.id === cur && isActiveSessionState(x.state))) {
         if (prePushTabsRef.current?.id === cur) prePushTabsRef.current = null
       } else if (prePushTabsRef.current?.id !== cur && tabsRef.current.some((s) => s.id === cur && s.host_id !== 0)) {
@@ -382,7 +388,7 @@ export function TerminalTabs({ current }: { current: string }) {
       lastRawSeqRef.current = feed.rawSeq
       if (authGen() !== feed.signedIn) return
       const at = feed.fetchedAt || Date.now()
-      const running = feed.raw.filter((x) => isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
+      const running = feed.raw.filter((x) => !x.observed && !x.id.startsWith('obs_') && isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
       setSessions(inPlace(running))
     }
   }, [feed])
@@ -509,7 +515,7 @@ export function TerminalTabs({ current }: { current: string }) {
       // (In an installed app only, as the rest: in a browser's tab the
       // browser has Ctrl+Tab; where it did not, the program would lose it.)
       // (The terminals' keys on their page; the agents' page has one tab yet, and keeps them as a page does.)
-      const terms = current !== AGENTS
+      const terms = current !== AGENTS && current !== INBOX
       if (standalone && terms && e.key === 'Tab' && e.ctrlKey && !e.metaKey) {
         if (termId) act = () => go(e.shiftKey ? -1 : 1) // (one tab only: still not the program's)
       } else if (standalone && terms && e.ctrlKey && e.shiftKey && !e.metaKey && (e.key === 'PageUp' || e.key === 'PageDown')) {
@@ -578,9 +584,9 @@ export function TerminalTabs({ current }: { current: string }) {
     ? `${activeTermSession.host_name} · ${sessionWhich(activeTermSession, tabs)}`
     : null
   useEffect(() => {
-    if (agents) return
+    if (agentsShellActive) return
     setScopedLocationTitle('terminal', activeTerminalTitle)
-  }, [agents, activeTerminalTitle])
+  }, [agentsShellActive, activeTerminalTitle])
   useEffect(() => () => setScopedLocationTitle('terminal', null), [])
   const currentRef = useRef(current)
   currentRef.current = current
@@ -613,12 +619,23 @@ export function TerminalTabs({ current }: { current: string }) {
   const [closingMany, setClosingMany] = useState<{ keep: SessionInfo; list: SessionInfo[] } | null>(null)
   const [renaming, setRenaming] = useState<SessionInfo | null>(null)
   const [hasHosts, setHasHosts] = useState<boolean | null>(null)
+  const [savedHosts, setSavedHosts] = useState<Host[]>([])
   const hasHostsRef = useRef<boolean | null>(null)
+  const [discoveredShells, setDiscoveredShells] = useState<DiscoveredShell[]>([])
+  const [attachingShellKey, setAttachingShellKey] = useState<string | null>(null)
   const homeState = terminalsHomeViewState(sessions, !!initialError)
   useEffect(() => {
     if (current !== TERMINALS || homeState !== 'empty') return
-    const ctl = createLoadRetryController<unknown[]>({
-      load: (signal) => api<unknown[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+    let cancelled = false
+    void api<{ shells: DiscoveredShell[] }>('GET', '/api/discovered-shells')
+      .then((res) => {
+        if (!cancelled && Array.isArray(res?.shells)) {
+          setDiscoveredShells(res.shells)
+        }
+      })
+      .catch(() => {})
+    const ctl = createLoadRetryController<Host[]>({
+      load: (signal) => api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
       hasData: () => hasHostsRef.current !== null,
       isHidden: () => document.hidden,
       getAuthGen: authGen,
@@ -627,13 +644,46 @@ export function TerminalTabs({ current }: { current: string }) {
         const val = list.length > 0
         hasHostsRef.current = val
         setHasHosts(val)
+        setSavedHosts(list)
       },
       onError: () => {},
     })
     const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
     ctl.trigger()
-    return () => unbind()
+    return () => {
+      cancelled = true
+      unbind()
+    }
   }, [current, homeState])
+
+  const attachDiscoveredShell = useCallback(
+    async (sh: DiscoveredShell) => {
+      if (sh.attached_session_id) {
+        navigate('/t/' + sh.attached_session_id)
+        return
+      }
+      const key = `${sh.host_id}|${sh.mux_kind}|${sh.socket_path ?? ''}|${sh.session_id ?? sh.session_name}`
+      setAttachingShellKey(key)
+      try {
+        const h = await api<Host>('GET', `/api/hosts/${sh.host_id}`)
+        const open: OpenChoice =
+          sh.mux_kind === 'herdr'
+            ? { kind: 'herdr', name: sh.session_name === 'default' ? '' : sh.session_name }
+            : {
+                kind: 'tmux',
+                name: sh.session_name,
+                ...(sh.session_id ? { session_id: sh.session_id } : {}),
+                ...(sh.socket_path ? { tmux_socket: sh.socket_path } : {}),
+              }
+        connect(h, open)
+      } catch (e) {
+        toast(errorText(e), true)
+      } finally {
+        setAttachingShellKey((cur) => (cur === key ? null : cur))
+      }
+    },
+    [connect, toast],
+  )
 
   // Keep tab order, lastTerminal, and displayed names in sync immediately when
   // any terminal session is renamed (from the tab menu or the terminal menu).
@@ -675,7 +725,7 @@ export function TerminalTabs({ current }: { current: string }) {
   }, [])
 
   // (The agents' page draws its own tabs, its conversations': from here only the way to the terminals' page.)
-  const bar = agents ? <PageSwitch agentsPage /> : <TabBar tabs={tabs} current={current} infos={infos} onNew={() => setNewOpen(true)} onMove={move} onRename={setRenaming} onClose={setClosing} onCloseMany={(keep, list) => setClosingMany({ keep, list })} onEnd={setEnding} />
+  const bar = agentsShellActive ? <PageSwitch agentsPage /> : <TabBar tabs={tabs} current={current} infos={infos} onNew={() => setNewOpen(true)} onMove={move} onRename={setRenaming} onClose={setClosing} onCloseMany={(keep, list) => setClosingMany({ keep, list })} onEnd={setEnding} />
   // (The tab shown is drawn in the same frame as the one left goes: not a
   // frame later, once the effect above has mounted it — a frame of neither,
   // the page's own background, flashed between them.)
@@ -690,6 +740,12 @@ export function TerminalTabs({ current }: { current: string }) {
           bar={bar}
           state={homeState}
           hasHosts={hasHosts}
+          hosts={savedHosts}
+          busyHost={busyHost}
+          onConnectHost={(h) => connect(h)}
+          discoveredShells={discoveredShells}
+          attachingShellKey={attachingShellKey}
+          onAttachShell={(sh) => void attachDiscoveredShell(sh)}
           errorText={initialError}
           onRetry={() => {
             setInitialError('')
@@ -699,7 +755,11 @@ export function TerminalTabs({ current }: { current: string }) {
         />
       )}
       {/* (Kept once shown, as the terminals are: what it is sending, and what was sent, stay.) */}
-      {agentsSeen && <AgentsChat bar={bar} active={agents} />}
+      {agentsSeen && (
+        <AgentsChatGate userId={me?.id}>
+          <AgentsChat bar={bar} active={agentsShellActive} surface={inbox ? 'inbox' : 'workbench'} />
+        </AgentsChatGate>
+      )}
       {newOpen && (
         <NewTabDialog
           busyHost={busyHost}
@@ -830,13 +890,22 @@ function TabBar(p: { tabs: SessionInfo[]; current: string; infos: Record<string,
       const r = el.scrollLeft + el.clientWidth < el.scrollWidth - 1
       setFade((l ? ' fade-l' : '') + (r ? ' fade-r' : ''))
     }
+    const onWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth + 1 || e.ctrlKey) return
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        e.preventDefault()
+        el.scrollLeft += e.deltaY
+      }
+    }
     look()
     el.addEventListener('scroll', look, { passive: true })
+    el.addEventListener('wheel', onWheel, { passive: false })
     const ro = new ResizeObserver(look)
     ro.observe(el)
     for (const c of el.children) ro.observe(c)
     return () => {
       el.removeEventListener('scroll', look)
+      el.removeEventListener('wheel', onWheel)
       ro.disconnect()
     }
   }, [order])
@@ -996,12 +1065,35 @@ export function PageSwitch({ agentsPage, waiting }: { agentsPage?: boolean; wait
   )
 }
 
+function formatDiscoveredShellsHint(n: number): string {
+  const raw = t('terms.discoveredShellsHint', { n })
+  if (n === 1 && getLang() === 'en') {
+    return raw.replace(/\b1 plain-shell sessions\b/, '1 plain-shell session')
+  }
+  return raw
+}
+
+function formatDiscoveredShellPanes(n: number): string {
+  const raw = t('terms.discoveredShellPanes', { n })
+  if (n === 1 && getLang() === 'en') {
+    return raw.replace(/\b1 panes\b/, '1 pane')
+  }
+  return raw
+}
+
 // The terminals' page with none of them in front (/t): shows loading on the
-// initial fetch, an error with retry if that fails, or the empty state once confirmed.
+// initial fetch, an error with retry if that fails, or a desktop quick-connect
+// workspace once confirmed.
 function TerminalsHome({
   bar,
   state,
   hasHosts,
+  hosts = [],
+  busyHost = null,
+  onConnectHost,
+  discoveredShells = [],
+  attachingShellKey = null,
+  onAttachShell,
   errorText: errMsg,
   onRetry,
   onNew,
@@ -1009,8 +1101,14 @@ function TerminalsHome({
   bar: React.ReactNode
   state: TerminalsHomeState
   hasHosts?: boolean | null
+  hosts?: Host[]
+  busyHost?: number | null
+  onConnectHost?: (h: Host) => void
+  discoveredShells?: DiscoveredShell[]
+  attachingShellKey?: string | null
+  onAttachShell?: (sh: DiscoveredShell) => void
   errorText?: string
-  onRetry: () => void
+  onRetry?: () => void
   onNew: () => void
 }) {
   const wb = useWorkbench()
@@ -1022,12 +1120,13 @@ function TerminalsHome({
     setChromeColor(desktopBar ? (scheme.dark ? '#15181d' : '#f6f7f9') : null)
     document.documentElement.classList.toggle('term-dark', scheme.dark)
   }, [scheme])
+  const hasDiscovered = discoveredShells.length > 0
   return (
     <div className={'term-root terms-home ' + (scheme.dark ? 'dark' : 'light') + (wb ? ' wb-on' : '')} style={chromeVars(scheme) as React.CSSProperties}>
       <header className="term-bar">
         {/* (The way back to the hosts is the rail's, on the workbench.) */}
         {!wb && (
-          <button type="button" className="icon-btn" onClick={() => navigate('/')} aria-label={t('term.backToHosts')} title={t('term.backToHosts')}>
+          <button type="button" className="icon-btn" onClick={() => navigate('/hosts')} aria-label={t('term.backToHosts')} title={t('term.backToHosts')}>
             <ChevronLeft size={20} />
           </button>
         )}
@@ -1041,29 +1140,115 @@ function TerminalsHome({
         )}
         {state === 'error' && (
           <div className="agents-chat-empty">
-            <LoadError text={errMsg || t('term.sessionsFailed')} onRetry={onRetry} />
+            <LoadError text={errMsg || t('term.sessionsFailed')} onRetry={onRetry ?? (() => {})} />
           </div>
         )}
-        {state === 'empty' && (
-          <div className="agents-chat-empty">
-            <p>{hasHosts === false ? t('terms.noneNoHosts') : t('terms.none')}</p>
-            {hasHosts === false ? (
-              <button type="button" className="btn btn-primary" onClick={() => navigate('/hosts/new')}>
-                <Plus size={16} aria-hidden="true" />
-                {t('hosts.addFirst')}
-              </button>
-            ) : (
-              <button type="button" className="btn btn-primary" onClick={onNew}>
-                <Plus size={16} aria-hidden="true" />
-                {t('tabs.new')}
-              </button>
-            )}
-            <button type="button" className="btn btn-ghost" onClick={() => navigate('/')}>
-              <Server size={16} aria-hidden="true" />
-              {t('agents.toHosts')}
-            </button>
-          </div>
-        )}
+        {state === 'empty' && (() => {
+          const emptyLead = hasHosts === false ? t('terms.noneNoHosts') : t('terms.none')
+          return hasHosts === false ? (
+            <div className="agents-chat-empty">
+              <p>{emptyLead}</p>
+              <div className="agents-chat-empty-acts">
+                <button type="button" className="btn btn-primary" onClick={() => navigate('/hosts/new')}>
+                  <Plus size={16} aria-hidden="true" />
+                  {t('hosts.addFirst')}
+                </button>
+                <button type="button" className="btn btn-ghost" onClick={() => navigate('/hosts')}>
+                  <Server size={16} aria-hidden="true" />
+                  {t('agents.toHosts')}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="terms-hub-body">
+              <div className={'terms-hub-grid' + (hasDiscovered ? ' has-two-cols' : '')}>
+                <section className="terms-hub-panel" aria-label={t('nav.hosts')}>
+                  <header className="terms-hub-panel-head">
+                    <span className="terms-hub-panel-title">
+                      <Server size={14} aria-hidden="true" />
+                      <span>{t('nav.hosts')}</span>
+                      {hosts.length > 0 && <span className="terms-hub-panel-count">{hosts.length}</span>}
+                    </span>
+                    <div className="terms-hub-panel-acts">
+                      <button type="button" className="btn btn-sm btn-ghost" onClick={() => navigate('/hosts')}>
+                        {t('agents.toHosts')}
+                      </button>
+                      <button type="button" className="btn btn-sm btn-primary" onClick={onNew}>
+                        <Plus size={14} aria-hidden="true" />
+                        <span>{t('tabs.new')}</span>
+                      </button>
+                    </div>
+                  </header>
+                  {hosts.length > 0 ? (
+                    <ul className="terms-hub-list">
+                      {hosts.map((h) => {
+                        const connecting = busyHost === h.id
+                        return (
+                          <li key={h.id} className="terms-hub-item">
+                            <button
+                              type="button"
+                              className="terms-hub-row"
+                              disabled={busyHost !== null}
+                              onClick={() => onConnectHost?.(h)}
+                            >
+                              <span className="terms-hub-row-main">
+                                <span className="terms-hub-row-name">{h.name}</span>
+                                <span className="terms-hub-row-sub">
+                                  {h.username}@{h.address}
+                                  {h.port && h.port !== 22 ? `:${h.port}` : ''}
+                                </span>
+                              </span>
+                              <span className="terms-hub-row-act">
+                                <span>{connecting ? t('host.connecting') : t('hosts.connect')}</span>
+                                <ChevronRight size={14} aria-hidden="true" />
+                              </span>
+                            </button>
+                          </li>
+                        )
+                      })}
+                    </ul>
+                  ) : (
+                    <div className="terms-hub-panel-empty">
+                      <p className="hint">{emptyLead}</p>
+                    </div>
+                  )}
+                </section>
+
+                {hasDiscovered && (
+                  <section className="terms-hub-panel terms-discovered" aria-label={t('terms.discoveredShellsTitle')}>
+                    <header className="terms-hub-panel-head">
+                      <span className="terms-hub-panel-title">
+                        <SquareTerminal size={14} aria-hidden="true" />
+                        <span>{t('terms.discoveredShellsTitle')}</span>
+                        <span className="terms-hub-panel-count">{discoveredShells.length}</span>
+                      </span>
+                    </header>
+                    <p className="terms-discovered-hint">{formatDiscoveredShellsHint(discoveredShells.length)}</p>
+                    <ul className="terms-discovered-list">
+                      {discoveredShells.map((sh) => {
+                        const key = `${sh.host_id}|${sh.mux_kind}|${sh.socket_path ?? ''}|${sh.session_id ?? sh.session_name}`
+                        const label = sh.source_label || `${sh.mux_kind}:${sh.session_name}`
+                        const busy = attachingShellKey === key
+                        return (
+                          <li key={key} className="terms-discovered-item">
+                            <div className="terms-discovered-meta">
+                              <span className="terms-discovered-host">{sh.host_name}</span>
+                              <span className="terms-discovered-source">{label}</span>
+                              {sh.panes > 0 && <span className="terms-discovered-panes">{formatDiscoveredShellPanes(sh.panes)}</span>}
+                            </div>
+                            <button type="button" className="btn btn-sm btn-ghost terms-discovered-btn" disabled={busy} onClick={() => onAttachShell?.(sh)}>
+                              {sh.attached_session_id ? t('terms.discoveredShellOpen') : t('terms.discoveredShellAttach')}
+                            </button>
+                          </li>
+                        )
+                      })}
+                    </ul>
+                  </section>
+                )}
+              </div>
+            </div>
+          )
+        })()}
       </div>
       {wb && <Rail active="terminals" />}
       {wb && <StatusBar />}

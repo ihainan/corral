@@ -19,6 +19,7 @@ export const USER_DATA_LOCAL_KEYS: readonly string[] = [
   'corral.bgAck',
   'corral.recentAgents',
   'corral.agentTabs',
+  'corral.agentWindows',
   'corral.agentsPick',
   'corral.tabsKept2',
   'corral.tabOrder2',
@@ -48,17 +49,24 @@ export const USER_DATA_LOCAL_PREFIXES: readonly string[] = [
   'corral.lastOpen.',
   'corral.chime.',
   'corral.reviewComments.',
+  'corral.diffViewed.',
+  'corral.agentWindow.',
+  'corral.winXferAck.',
 ]
 
 export const USER_DATA_SESSION_SCOPED_KEYS: readonly string[] = [
   'corral.agentFront',
   'corral.agentViewState',
+  'corral.agentWinId',
+  'corral.agentWindow',
 ]
 
 export const USER_DATA_SESSION_CLEAR_KEYS: readonly string[] = [
   'corral.drafts',
   'corral.agentFront',
   'corral.agentViewState',
+  'corral.agentWinId',
+  'corral.agentWindow',
 ]
 
 export const USER_DATA_SESSION_PREFIXES: readonly string[] = [
@@ -208,6 +216,28 @@ export interface ClearUserStorageOptions {
   caches?: Pick<CacheStorage, 'delete'> | null
 }
 
+// Synchronously purges tab-local user data from sessionStorage ONLY, never
+// touching shared localStorage (used by sibling windows receiving AUTH_EVENT
+// so a tab on /login never wipes a newly signed-in user's shared localStorage).
+export function clearTabUserSessionStorage(
+  uid?: number | null,
+  st?: Pick<Storage, 'removeItem' | 'length' | 'key'> | null,
+): void {
+  const ss = st !== undefined ? st : (typeof window !== 'undefined' ? safeSessionStorage() : null)
+  if (!ss) return
+  const prefix = typeof uid === 'number' && Number.isFinite(uid) ? userStoragePrefix(uid) : USER_STORAGE_PREFIX
+  try {
+    for (const k of USER_DATA_SESSION_CLEAR_KEYS) ss.removeItem(k)
+    for (const k of collectStorageKeys(ss)) {
+      if (k.startsWith(prefix) || USER_DATA_SESSION_PREFIXES.some((p) => k.startsWith(p))) {
+        ss.removeItem(k)
+      }
+    }
+  } catch {
+    /* ignore unavailable storage */
+  }
+}
+
 // Removes all browser-stored user data for the given (or active/last) account,
 // plus any legacy unscoped user-data keys, while preserving device-level UI
 // preferences (theme, language, layout sizes, screen reader, etc.).
@@ -269,11 +299,13 @@ export async function clearUserStorage(
       }
       const allSessionKeys = collectStorageKeys(ss)
       for (const k of allSessionKeys) {
-        let remove = false
-        for (const id of uids) {
-          if (k.startsWith(userStoragePrefix(id))) {
-            remove = true
-            break
+        let remove = (uid === undefined || uid === null) && k.startsWith(USER_STORAGE_PREFIX)
+        if (!remove) {
+          for (const id of uids) {
+            if (k.startsWith(userStoragePrefix(id))) {
+              remove = true
+              break
+            }
           }
         }
         if (!remove) {

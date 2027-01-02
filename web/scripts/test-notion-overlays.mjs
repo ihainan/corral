@@ -643,7 +643,8 @@ const uiMod = await import(toDataUrl(transformedUi, true))
   assert.ok(fnMatch, 'app.tsx must export resolveRouteTitle')
   const matchSrc = readRel('../src/router.ts').match(/export function match\([\s\S]*?\n\}/)?.[0]
   assert.ok(matchSrc, 'router.ts must export match')
-  const routeTitleMod = await import(toDataUrl(`${matchSrc}\n${fnMatch[0]}`))
+  const routePolicySrc = readRel('../src/routePolicy.ts')
+  const routeTitleMod = await import(toDataUrl(`${routePolicySrc}\n${matchSrc}\n${fnMatch[0]}`))
 
   for (const [lang, expected] of [
     [
@@ -676,7 +677,8 @@ const uiMod = await import(toDataUrl(transformedUi, true))
     i18nMod.setLang(lang)
     assert.deepEqual(routeTitleMod.resolveRouteTitle('/login', '', false, i18nMod.t), { scope: null, title: null })
     assert.deepEqual(routeTitleMod.resolveRouteTitle('/hosts', '', true, i18nMod.t), { scope: 'hosts', title: expected.hosts })
-    assert.deepEqual(routeTitleMod.resolveRouteTitle('/', '', true, i18nMod.t), { scope: 'hosts', title: expected.hosts })
+    assert.deepEqual(routeTitleMod.resolveRouteTitle('/', '', true, i18nMod.t), { scope: 'agents', title: expected.agents })
+    assert.deepEqual(routeTitleMod.resolveRouteTitle('/', '', true, i18nMod.t, 'hosts'), { scope: 'hosts', title: expected.hosts })
     assert.deepEqual(routeTitleMod.resolveRouteTitle('/agents', '', true, i18nMod.t), { scope: 'agents', title: expected.agents })
     assert.deepEqual(routeTitleMod.resolveRouteTitle('/t', '', true, i18nMod.t), { scope: 'terminal', title: expected.terminals })
     assert.deepEqual(routeTitleMod.resolveRouteTitle('/t/sess-1', '', true, i18nMod.t), { scope: 'terminal', title: expected.terminals })

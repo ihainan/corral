@@ -2,6 +2,8 @@ export interface ReadonlyApprovalCandidate {
   tool_name: string
   command?: string
   cwd?: string
+  description?: string
+  bypass_sandbox?: boolean
 }
 
 export interface ReadonlyApprovalAskOption {
@@ -22,6 +24,10 @@ export interface ReadonlyApprovalSummary {
   tool_name?: string
   command?: string
   cwd?: string
+  description?: string
+  bypass_sandbox?: boolean
+  tool_input?: Record<string, unknown>
+  tool_input_truncated?: boolean
   candidates?: ReadonlyApprovalCandidate[]
   asks?: ReadonlyApprovalAsk[]
   source?: 'agy_log' | 'devin_db' | 'none' | string
@@ -37,6 +43,8 @@ export interface NormalizedReadonlyApprovalCandidate {
   toolName: string
   command: string
   cwd: string
+  description: string
+  bypassSandbox: boolean
 }
 
 export interface NormalizedReadonlyApprovalAsk {
@@ -52,6 +60,10 @@ export interface NormalizedReadonlyApprovalSummary {
   toolName: string
   command: string
   cwd: string
+  description: string
+  bypassSandbox: boolean
+  toolInput: Record<string, unknown> | null
+  toolInputTruncated: boolean
   candidates: NormalizedReadonlyApprovalCandidate[]
   asks: NormalizedReadonlyApprovalAsk[]
   source: string
@@ -88,7 +100,9 @@ function normalizeCandidates(raw: ReadonlyApprovalCandidate[] | undefined): Norm
     if (!toolName) continue
     const command = typeof item.command === 'string' ? item.command.replace(/\r\n/g, '\n').trim() : ''
     const cwd = typeof item.cwd === 'string' ? item.cwd.trim() : ''
-    out.push({ toolName, command, cwd })
+    const description = typeof item.description === 'string' ? item.description.replace(/\r\n/g, '\n').trim() : ''
+    const bypassSandbox = item.bypass_sandbox === true
+    out.push({ toolName, command, cwd, description, bypassSandbox })
     if (out.length >= 8) break
   }
   return out
@@ -129,36 +143,45 @@ export function normalizeReadonlySummary(
 ): NormalizedReadonlyApprovalSummary {
   const candidates = normalizeCandidates(summary?.candidates)
   const asks = normalizeAsks(summary?.asks)
+  const empty = (source: string): NormalizedReadonlyApprovalSummary => ({
+    complete: false,
+    toolName: '',
+    command: '',
+    cwd: '',
+    description: '',
+    bypassSandbox: false,
+    toolInput: null,
+    toolInputTruncated: false,
+    candidates,
+    asks,
+    source,
+  })
   if (!summary || summary.complete !== true) {
-    return {
-      complete: false,
-      toolName: '',
-      command: '',
-      cwd: '',
-      candidates,
-      asks,
-      source: summary?.source ?? 'none',
-    }
+    return empty(summary?.source ?? 'none')
   }
   const toolName = typeof summary.tool_name === 'string' ? summary.tool_name.trim() : ''
   const command = typeof summary.command === 'string' ? summary.command.replace(/\r\n/g, '\n') : ''
   const cwd = typeof summary.cwd === 'string' ? summary.cwd.trim() : ''
-  if (!toolName || (!command.trim() && asks.length === 0)) {
-    return {
-      complete: false,
-      toolName: '',
-      command: '',
-      cwd: '',
-      candidates,
-      asks,
-      source: 'none',
-    }
+  const description = typeof summary.description === 'string' ? summary.description.replace(/\r\n/g, '\n').trim() : ''
+  const bypassSandbox = summary.bypass_sandbox === true
+  const toolInput =
+    summary.tool_input && typeof summary.tool_input === 'object' && !Array.isArray(summary.tool_input)
+      ? summary.tool_input
+      : null
+  const hasToolInput = !!toolInput && Object.keys(toolInput).length > 0
+  const toolInputTruncated = summary.tool_input_truncated === true
+  if (!toolName || (!command.trim() && asks.length === 0 && !hasToolInput && !toolInputTruncated)) {
+    return empty('none')
   }
   return {
     complete: true,
     toolName,
     command,
     cwd,
+    description,
+    bypassSandbox,
+    toolInput: hasToolInput ? toolInput : null,
+    toolInputTruncated,
     candidates,
     asks,
     source: summary.source ?? 'none',

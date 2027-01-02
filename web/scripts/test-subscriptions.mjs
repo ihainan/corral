@@ -1028,19 +1028,27 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
     export const BackButton = (props) => React.createElement('button', { type: 'button', ...props })
     export const EmptyState = ({ title, body, action }) => React.createElement('div', { className: 'empty' }, title, body, action)
     export const LoadError = ({ text }) => React.createElement('div', { className: 'load-error' }, text)
+    export const MenuLayer = () => null
+    export const copyText = async () => true
     export const useToast = () => globalThis.__SUBS_TEST_TOAST__
   `)
   const iconsStubUrl = toModUrl(`
     const React = globalThis.__SUBS_TEST_REACT__
     const icon = (name) => (props) => React.createElement('svg', { ...props, 'data-icon': name })
     export const AlertTriangle = icon('AlertTriangle')
+    export const ArrowLeftRight = icon('ArrowLeftRight')
     export const ChevronLeft = icon('ChevronLeft')
     export const ChevronRight = icon('ChevronRight')
+    export const Copy = icon('Copy')
     export const Eye = icon('Eye')
     export const EyeOff = icon('EyeOff')
     export const Gauge = icon('Gauge')
     export const Info = icon('Info')
     export const RefreshCw = icon('RefreshCw')
+  `)
+  const agySwitchModalStubUrl = toModUrl(`
+    export const AGY_ACCOUNT_SWITCH_COMPLETED = 'corral.agyAccountSwitchCompleted'
+    export const openAgyAccountSwitchModal = () => {}
   `)
   const agentIconStubUrl = toModUrl(`
     const React = globalThis.__SUBS_TEST_REACT__
@@ -1093,7 +1101,7 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
   const pageUrl = loadTsMod(
     '../src/pages/Subscriptions.tsx',
     {
-      "import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'":
+      "import { useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'":
         'const { useCallback, useEffect, useId, useMemo, useRef, useState } = globalThis.__SUBS_HOOKS__',
       "'lucide-react'": `'${iconsStubUrl}'`,
       "'../api'": `'${apiStubUrl}'`,
@@ -1103,6 +1111,7 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
       "'../router'": `'${routerStubUrl}'`,
       "'../components/ui'": `'${uiStubUrl}'`,
       "'../terminal/agentIcons'": `'${agentIconStubUrl}'`,
+      "'../terminal/agyAccountSwitchModal'": `'${agySwitchModalStubUrl}'`,
       "'../terminal/quotaPlan'": `'${quotaPlanUrl}'`,
       "'./pageText'": `'${pageTextUrl}'`,
       "'../paletteLogic'": `'${paletteLogicUrl}'`,
@@ -1529,17 +1538,19 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
     quotaPlanMod.clearLatestSyncedQuota()
 
     assert.deepEqual(
-      directSyncs.map((e) => ({ provider: e.provider, host_id: e.host_id, updated_at: e.updated_at })),
-      [{ provider: 'agy', host_id: 301, updated_at: curNowSec + 15 }],
-      'direct quota payload sync must emit ONLY for agy on item.host_id (never claude or historical hosts)',
+      directSyncs,
+      [],
+      'Subscriptions must not directly push payload syncs across multi-account claude or agy hosts',
     )
     assert.deepEqual(
-      claudeInvalidations.sort((a, b) => a.host_id - b.host_id),
+      claudeInvalidations.sort((a, b) => a.provider.localeCompare(b.provider) || a.host_id - b.host_id),
       [
+        { provider: 'agy', host_id: 301, updated_at: curNowSec + 15 },
+        { provider: 'agy', host_id: 399, updated_at: curNowSec + 15 },
         { provider: 'claude', host_id: 201, updated_at: curNowSec + 10 },
         { provider: 'claude', host_id: 202, updated_at: curNowSec + 10 },
       ],
-      'claude snapshots must emit host-scoped cache invalidation signals instead of direct payload overwrite',
+      'both agy and claude snapshots must emit host-scoped cache invalidation signals instead of direct payload overwrite',
     )
   }
 
@@ -2305,7 +2316,7 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
     const realPageUrl = loadTsMod(
       '../src/pages/Subscriptions.tsx',
       {
-        "import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'":
+        "import { useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'":
           'const { useCallback, useEffect, useId, useMemo, useRef, useState } = globalThis.__SUBS_HOOKS__',
         "'lucide-react'": `'${iconsStubUrl}'`,
         "'../api'": `'${apiStubUrl}'`,
@@ -2315,6 +2326,7 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
         "'../router'": `'${routerStubUrl}'`,
         "'../components/ui'": `'${uiStubUrl}'`,
         "'../terminal/agentIcons'": `'${agentIconStubUrl}'`,
+        "'../terminal/agyAccountSwitchModal'": `'${agySwitchModalStubUrl}'`,
         "'../terminal/quotaPlan'": `'${quotaPlanUrl}'`,
         "'./pageText'": `'${pageTextUrl}'`,
         "'../paletteLogic'": `'${paletteLogicUrl}'`,
@@ -2564,8 +2576,8 @@ assert.match(cssSrc, /\.subs-refresh-btn::after\s*\{[^}]*width:\s*44px;[^}]*heig
 assert.match(cssSrc, /\.subs-head-meta:not\(\.subs-updating\)\s*\{[^}]*display:\s*block;[^}]*text-overflow:\s*ellipsis/, 'non-updating .subs-head-meta must use display: block for clean ellipsis truncation')
 assert.match(cssSrc, /\.subs-head-meta\.subs-updating\s*\{[^}]*display:\s*inline-flex;/, 'updating .subs-head-meta must remain inline-flex for spinner alignment')
 assert.match(cssSrc, /\.wb-via\s*\{[^}]*text-decoration-style:\s*dashed/, 'clickable status bar via chip must have dashed underline')
-assert.match(pageSrc, /emitSubscriptionQuotaSync\(/, 'Subscriptions.tsx must sync fresh agy quota snapshots to QuotaChip')
-assert.match(pageSrc, /emitSubscriptionQuotaInvalidate\(/, 'Subscriptions.tsx must invalidate claude host caches instead of direct payload overwrite')
+assert.doesNotMatch(pageSrc, /emitSubscriptionQuotaSync\(/, 'Subscriptions.tsx must not directly clobber multi-account agy/claude QuotaChip payloads')
+assert.match(pageSrc, /emitSubscriptionQuotaInvalidate\(/, 'Subscriptions.tsx must invalidate agy and claude host caches instead of direct payload overwrite')
 assert.match(pageSrc, /title=\{t\('subs\.forecastTip'\)\}/, 'Subscriptions.tsx must render pace forecast tooltip')
 assert.match(pageSrc, /subs\.cooldownWaitAgy/, 'Subscriptions.tsx must explain 15-minute provider rate limit on agy cooldown')
 
@@ -2577,6 +2589,10 @@ assert.match(cssSrc, /\.subs-all-hidden\s*\{/, 'subscriptions must style all-hid
 assert.match(pageSrc, /\/api\/subscriptions\/hidden/, 'Subscriptions.tsx must call POST /api/subscriptions/hidden')
 assert.match(pageSrc, /err\.code === 'signed_out'/, 'Subscriptions.tsx must reload on signed_out')
 assert.match(pageSrc, /subs\.hiddenToast/, 'Subscriptions.tsx must show undoable toast on hide')
+assert.match(pageSrc, /const canSwitchAgyInline = canSwitchAgy && !isAccountInactive/, 'Subscriptions.tsx must hide inline switch button on inactive historical AGY cards')
+assert.match(pageSrc, /className="subs-switch-btn"\s+aria-label=\{t\('agySwitch\.switchAction'\)\}/, 'inline .subs-switch-btn must expose aria-label for narrow icon-only mode')
+assert.match(cssSrc, /@container subs-wrap \(max-width: 420px\)[\s\S]*?\.subs-switch-btn\s*\{\s*width:\s*24px;\s*padding:\s*0;\s*justify-content:\s*center;\s*\}\s*\.subs-switch-btn span\s*\{\s*display:\s*none;\s*\}/, 'narrow mobile subs-wrap must collapse .subs-switch-btn to icon-only')
+assert.match(cssSrc, /@container subs-wrap \(min-width: 560px\) and \(max-width: 780px\)[\s\S]*?\.subs-switch-btn\s*\{\s*width:\s*24px;\s*padding:\s*0;\s*justify-content:\s*center;\s*\}\s*\.subs-switch-btn span\s*\{\s*display:\s*none;\s*\}/, 'narrow 2-col settings modal subs-wrap must collapse .subs-switch-btn to icon-only')
 
 const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
 for (const key of [

@@ -265,13 +265,13 @@ func (l *Locator) locateWithIdentity(ctx context.Context, mode, tmuxName, tmuxPa
 			if info, err := l.rd.stat(logCap, logPath); err == nil {
 				lw = strconv.FormatInt(info.ModTime().Unix(), 10)
 			}
-			if times == "times" && strings.HasSuffix(logPath, ".jsonl") {
+			if (times == "times" || times == "watch") && strings.HasSuffix(logPath, ".jsonl") {
 				lt = l.readLogTS(logCap, logPath, l.nowFn())
 			}
 		}
 
 		ep, auth, ac := "", "", ""
-		if times != "times" {
+		if times != "times" && times != "watch" {
 			switch agentKind {
 			case "claude":
 				ep, auth, ac = l.claudeEndpoint(pid, cwd)

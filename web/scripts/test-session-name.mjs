@@ -14,6 +14,7 @@ const {
   isDuplicateMuxName,
   renameOrderEntries,
   tmuxEntryKey,
+  isEarlierTmuxKeyForSession,
 } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
 
 // 1. tmux/herdr remote session name validation
@@ -67,5 +68,23 @@ assert.equal(isDuplicateMuxName('herdr', 'dev2', ['default', 'dev']), false)
 
 // 5. Canonical tmux entry key
 assert.equal(tmuxEntryKey(42, 'backend'), '42|tmux|backend')
+
+// 6. Pre-summary tmux key detection (both pane-less and paned in_session keys)
+{
+  const sess = {
+    host_id: 23,
+    persistence: 'tmux',
+    mux_session: 'demo',
+    meta: { t: 'tmux', socket_path: '/tmp/tmux-1000/default', server_pid: '99', session_id: '$0' },
+  }
+  assert.equal(isEarlierTmuxKeyForSession('23|tmux|demo', sess), true)
+  assert.equal(isEarlierTmuxKeyForSession('23|tmux|/tmp/tmux-1000/default#99|demo', sess), false)
+  assert.equal(isEarlierTmuxKeyForSession('23|tmux||name:demo|%1', sess, '%1'), true)
+  assert.equal(isEarlierTmuxKeyForSession('23|tmux|/tmp/tmux-1000/default|name:demo|%1', sess, '%1'), true)
+  assert.equal(isEarlierTmuxKeyForSession('23|tmux|/tmp/tmux-1000/default#99|name:demo|%1', sess, '%1'), true)
+  assert.equal(isEarlierTmuxKeyForSession('23|tmux|/tmp/tmux-1000/default#99|$0|%1', sess, '%1'), false)
+  assert.equal(isEarlierTmuxKeyForSession('23|tmux||name:demo|%2', sess, '%1'), false)
+  assert.equal(isEarlierTmuxKeyForSession('exited-row|23|tmux|/tmp/tmux-1000/default#99|$0|%1|inst-1', sess, '%1'), false)
+}
 
 console.log('sessionRenamePolicy: all tests passed')

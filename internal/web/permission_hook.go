@@ -173,6 +173,7 @@ type permSessionCtx struct {
 	OCSessionID      string   // active OpenCode session ID (strictly matched for OpenCode requests)
 	OCService        bool     // true only for service-backed OpenCode 2.x panes (false for --standalone / 1.x)
 	DevinSessionID   string   // active Devin native session_id (strictly matched for Devin requests)
+	AgyACPSessionID  string   // active Antigravity ACP session UUID (strictly matched for agy_acp requests)
 	HostConfig       string   // concrete host endpoint/auth config for the active terminal session
 	HostFingerprint  string   // verified SSH host key fingerprint for the active backend
 	SSHUser          string   // SSH login username on the active backend
@@ -199,6 +200,8 @@ func permSessionCtxFromSession(sess *term.Session, pane string) permSessionCtx {
 	}
 	if ctx.Persistence == store.PersistHerdr {
 		ctx.HerdrSocket, _ = sess.CurrentHerdrIdentity()
+	} else if ctx.Persistence == persistACP && sess.IdentityTuple != nil {
+		ctx.AgyACPSessionID = strings.TrimSpace(sess.IdentityTuple.SessionID)
 	}
 	return ctx
 }
@@ -672,8 +675,12 @@ func stripPermReqPayloads(req proto.PermissionRequestInfo) proto.PermissionReque
 }
 
 func permSessionCapKey(req proto.PermissionRequestInfo) string {
-	if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentOpenCode {
+	norm := proto.NormalizePermissionAgentKind(req.AgentKind)
+	if norm == proto.PermissionAgentOpenCode {
 		return "oc:" + strings.TrimSpace(req.SessionID)
+	}
+	if norm == proto.PermissionAgentAgyACP {
+		return "acp:" + strings.TrimSpace(req.SessionID)
 	}
 	if tok := strings.TrimSpace(req.LaunchToken); tok != "" {
 		return "tok:" + tok
@@ -1350,7 +1357,8 @@ func (p *permHookStore) upsertRequestTrackedWithBackend(ownerID, hostID int64, r
 	if ownerID <= 0 || hostID <= 0 || req.ID == "" || !proto.ValidPermissionToolName(req.ToolName) {
 		return false, false, ""
 	}
-	if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentOpenCode {
+	normAgent := proto.NormalizePermissionAgentKind(req.AgentKind)
+	if normAgent == proto.PermissionAgentOpenCode || normAgent == proto.PermissionAgentAgyACP {
 		if strings.TrimSpace(req.SessionID) == "" {
 			return false, false, ""
 		}
@@ -1510,11 +1518,13 @@ func (p *permHookStore) syncHostWithOverflow(ownerID, hostID int64, reqs []resol
 	}
 	ocSeen := make(map[string]struct{})
 	addChanged := func(req proto.PermissionRequestInfo, tgt permLaunchTarget) {
-		if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentOpenCode {
+		norm := proto.NormalizePermissionAgentKind(req.AgentKind)
+		if norm == proto.PermissionAgentOpenCode || norm == proto.PermissionAgentAgyACP {
 			if req.SessionID != "" {
-				if _, dup := ocSeen[req.SessionID]; !dup {
-					ocSeen[req.SessionID] = struct{}{}
-					changedOCSessions = append(changedOCSessions, req.SessionID)
+				key := norm + "\x00" + req.SessionID
+				if _, dup := ocSeen[key]; !dup {
+					ocSeen[key] = struct{}{}
+					changedOCSessions = append(changedOCSessions, key)
 				}
 			}
 			return
@@ -1627,11 +1637,13 @@ func (p *permHookStore) onHostDisconnected(ownerID, hostID int64) (affected []pe
 			reason: proto.PermissionReasonDisconnected,
 			at:     now,
 		}
-		if proto.NormalizePermissionAgentKind(ent.req.AgentKind) == proto.PermissionAgentOpenCode {
+		norm := proto.NormalizePermissionAgentKind(ent.req.AgentKind)
+		if norm == proto.PermissionAgentOpenCode || norm == proto.PermissionAgentAgyACP {
 			if ent.req.SessionID != "" {
-				if _, dup := ocSeen[ent.req.SessionID]; !dup {
-					ocSeen[ent.req.SessionID] = struct{}{}
-					affectedOCSessions = append(affectedOCSessions, ent.req.SessionID)
+				key := norm + "\x00" + ent.req.SessionID
+				if _, dup := ocSeen[key]; !dup {
+					ocSeen[key] = struct{}{}
+					affectedOCSessions = append(affectedOCSessions, key)
 				}
 			}
 		} else {
@@ -1849,7 +1861,7 @@ func (p *permHookStore) matchAllForConversation(ctx permSessionCtx, agent, subag
 	if ctx.OwnerID <= 0 || ctx.HostID <= 0 || ctx.WebSessionID == "" {
 		return nil, nil
 	}
-	if agent != "" && agent != proto.PermissionAgentClaude && agent != proto.PermissionAgentCodex && agent != proto.PermissionAgentOpenCode && agent != proto.PermissionAgentDevin {
+	if agent != "" && agent != proto.PermissionAgentClaude && agent != proto.PermissionAgentCodex && agent != proto.PermissionAgentOpenCode && agent != proto.PermissionAgentDevin && agent != proto.PermissionAgentAgyACP {
 		return nil, nil
 	}
 	now := p.now()
@@ -1898,6 +1910,17 @@ func (p *permHookStore) matchAllForConversation(ctx permSessionCtx, agent, subag
 				continue
 			}
 			if !matchesOpenCodeSessionCtx(ctx, ent.req.SessionID) {
+				continue
+			}
+			matches = append(matches, matchedEntry{
+				req:        ent.req,
+				addedSeq:   ent.addedSeq,
+				receivedAt: ent.receivedAt,
+			})
+			continue
+		}
+		if reqAgent == proto.PermissionAgentAgyACP {
+			if !matchesAgyACPSessionCtx(ctx, ent.req.SessionID) {
 				continue
 			}
 			matches = append(matches, matchedEntry{
@@ -2009,6 +2032,10 @@ func (p *permHookStore) matchAllForConversation(ctx permSessionCtx, agent, subag
 		}
 		if reqAgent == proto.PermissionAgentOpenCode {
 			if !matchesOpenCodeSessionCtx(ctx, rec.req.SessionID) {
+				continue
+			}
+		} else if reqAgent == proto.PermissionAgentAgyACP {
+			if !matchesAgyACPSessionCtx(ctx, rec.req.SessionID) {
 				continue
 			}
 		} else {
@@ -2265,8 +2292,13 @@ func (s *Server) wakeMatchingPermissionSessions(tgt permLaunchTarget) {
 }
 
 func (s *Server) wakeResolvedPermission(ownerID, hostID int64, req proto.PermissionRequestInfo, tgt permLaunchTarget) {
-	if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentOpenCode {
+	norm := proto.NormalizePermissionAgentKind(req.AgentKind)
+	if norm == proto.PermissionAgentOpenCode {
 		s.wakeMatchingOpenCodeSessions(ownerID, hostID, req.SessionID)
+		return
+	}
+	if norm == proto.PermissionAgentAgyACP {
+		s.wakeMatchingAgyACPSessions(ownerID, hostID, req.SessionID)
 		return
 	}
 	s.wakeMatchingPermissionSessions(tgt)
@@ -2341,25 +2373,33 @@ func (s *Server) handlePermissionOverflow(ownerID, hostID int64, req proto.Permi
 	// to every sibling record without answering OpenCode. On single-record
 	// overflow, dismiss ONLY this record's local card and do NOT invoke
 	// permission.release.
-	if agentKind == proto.PermissionAgentOpenCode {
+	if agentKind == proto.PermissionAgentOpenCode || agentKind == proto.PermissionAgentAgyACP {
 		removed, sid := s.permHooks.dismissPendingForHost(ownerID, hostID, req.ID)
 		if removed {
 			if sid == "" {
 				sid = req.SessionID
 			}
-			s.wakeMatchingOpenCodeSessions(ownerID, hostID, sid)
+			if agentKind == proto.PermissionAgentAgyACP {
+				s.wakeMatchingAgyACPSessions(ownerID, hostID, sid)
+			} else {
+				s.wakeMatchingOpenCodeSessions(ownerID, hostID, sid)
+			}
 		}
 		s.permHooks.finishOverflowRelease(ownerID, hostID, req.ID, true)
 		return
 	}
 	releaseFn := s.permHooks.overflowReleaseFn
 	if releaseFn == nil {
-		if s.corrald == nil {
+		if s.CorraldManager() == nil {
 			s.permHooks.finishOverflowRelease(ownerID, hostID, req.ID, false)
 			return
 		}
 		releaseFn = func(ctx context.Context, uid, hid int64, id string) error {
-			_, err := s.corrald.PermissionRelease(ctx, uid, hid, proto.PermissionReleaseParams{ID: id})
+			mgr := s.CorraldManager()
+			if mgr == nil {
+				return gw.ErrUnavailable
+			}
+			_, err := mgr.PermissionRelease(ctx, uid, hid, proto.PermissionReleaseParams{ID: id})
 			return err
 		}
 	}
@@ -2391,6 +2431,21 @@ func (s *Server) handlePermissionOverflow(ownerID, hostID int64, req proto.Permi
 
 func (s *Server) onCorraldPermissionRequest(refs []gw.HostUserRef, req proto.PermissionRequestInfo) {
 	if s == nil || len(refs) == 0 || req.ID == "" || !proto.ValidPermissionToolName(req.ToolName) {
+		return
+	}
+	if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentAgyACP {
+		if strings.TrimSpace(req.SessionID) == "" {
+			return
+		}
+		for _, ref := range refs {
+			if ref.UserID <= 0 || ref.HostID <= 0 || !s.agyACPPermissionAllowed(ref.UserID, ref.HostID) {
+				continue
+			}
+			stored, _, _ := s.permHooks.upsertRequestTracked(ref.UserID, ref.HostID, req, permLaunchTarget{})
+			if stored {
+				s.wakeMatchingAgyACPSessions(ref.UserID, ref.HostID, req.SessionID)
+			}
+		}
 		return
 	}
 	if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentOpenCode {
@@ -2434,11 +2489,13 @@ func (s *Server) onCorraldPermissionRequest(refs []gw.HostUserRef, req proto.Per
 				go func() {
 					rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
 					defer rcancel()
-					_, _ = s.corrald.PermissionRelease(rctx, ref.UserID, ref.HostID, proto.PermissionReleaseParams{
-						ID:                reqID,
-						Scope:             reqScope,
-						GatewayInstanceID: reqGW,
-					})
+					if mgr := s.CorraldManager(); mgr != nil {
+						_, _ = mgr.PermissionRelease(rctx, ref.UserID, ref.HostID, proto.PermissionReleaseParams{
+							ID:                reqID,
+							Scope:             reqScope,
+							GatewayInstanceID: reqGW,
+						})
+					}
 				}()
 			}
 		}
@@ -2461,6 +2518,19 @@ func (s *Server) onCorraldPermissionRequest(refs []gw.HostUserRef, req proto.Per
 
 func (s *Server) onCorraldPermissionResolved(refs []gw.HostUserRef, ev proto.PermissionResolvedEventData) {
 	if s == nil || len(refs) == 0 || ev.ID == "" {
+		return
+	}
+	if proto.NormalizePermissionAgentKind(ev.AgentKind) == proto.PermissionAgentAgyACP {
+		for _, ref := range refs {
+			if ref.UserID <= 0 || ref.HostID <= 0 {
+				continue
+			}
+			sid := s.permHooks.markResolved(ref.UserID, ref.HostID, ev, permLaunchTarget{})
+			if sid == "" {
+				sid = ev.SessionID
+			}
+			s.wakeMatchingAgyACPSessions(ref.UserID, ref.HostID, sid)
+		}
 		return
 	}
 	if proto.NormalizePermissionAgentKind(ev.AgentKind) == proto.PermissionAgentOpenCode {
@@ -2502,6 +2572,7 @@ func (s *Server) onCorraldPermissionSync(refs []gw.HostUserRef, reqs []proto.Per
 	}
 	grouped := make(map[permScopeKey][]resolvedLaunchReq)
 	var ocReqs []proto.PermissionRequestInfo
+	var acpReqs []proto.PermissionRequestInfo
 	for _, req := range reqs {
 		if req.ID == "" || !proto.ValidPermissionToolName(req.ToolName) {
 			continue
@@ -2509,6 +2580,12 @@ func (s *Server) onCorraldPermissionSync(refs []gw.HostUserRef, reqs []proto.Per
 		if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentOpenCode {
 			if strings.TrimSpace(req.SessionID) != "" {
 				ocReqs = append(ocReqs, req)
+			}
+			continue
+		}
+		if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentAgyACP {
+			if strings.TrimSpace(req.SessionID) != "" {
+				acpReqs = append(acpReqs, req)
 			}
 			continue
 		}
@@ -2531,11 +2608,13 @@ func (s *Server) onCorraldPermissionSync(refs []gw.HostUserRef, reqs []proto.Per
 					go func() {
 						rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
 						defer rcancel()
-						_, _ = s.corrald.PermissionRelease(rctx, ref.UserID, ref.HostID, proto.PermissionReleaseParams{
-							ID:                reqID,
-							Scope:             reqScope,
-							GatewayInstanceID: reqGW,
-						})
+						if mgr := s.CorraldManager(); mgr != nil {
+							_, _ = mgr.PermissionRelease(rctx, ref.UserID, ref.HostID, proto.PermissionReleaseParams{
+								ID:                reqID,
+								Scope:             reqScope,
+								GatewayInstanceID: reqGW,
+							})
+						}
 					}()
 				}
 			}
@@ -2556,6 +2635,11 @@ func (s *Server) onCorraldPermissionSync(refs []gw.HostUserRef, reqs []proto.Per
 				items = append(items, resolvedLaunchReq{req: ocReq})
 			}
 		}
+		if s.agyACPPermissionAllowed(ref.UserID, ref.HostID) {
+			for _, acpReq := range acpReqs {
+				items = append(items, resolvedLaunchReq{req: acpReq})
+			}
+		}
 		changed, changedOCSessions, overflow := s.permHooks.syncHostWithOverflow(ref.UserID, ref.HostID, items, syncSeq)
 		for _, ov := range overflow {
 			s.handlePermissionOverflow(ref.UserID, ref.HostID, ov.req, ov.reason)
@@ -2563,15 +2647,21 @@ func (s *Server) onCorraldPermissionSync(refs []gw.HostUserRef, reqs []proto.Per
 		for _, tgt := range changed {
 			s.wakeMatchingPermissionSessions(tgt)
 		}
-		for _, ocSID := range changedOCSessions {
-			s.wakeMatchingOpenCodeSessions(ref.UserID, ref.HostID, ocSID)
+		for _, tagged := range changedOCSessions {
+			if kind, sid, ok := strings.Cut(tagged, "\x00"); ok && kind == proto.PermissionAgentAgyACP {
+				s.wakeMatchingAgyACPSessions(ref.UserID, ref.HostID, sid)
+			} else if ok {
+				s.wakeMatchingOpenCodeSessions(ref.UserID, ref.HostID, sid)
+			} else {
+				s.wakeMatchingOpenCodeSessions(ref.UserID, ref.HostID, tagged)
+			}
 		}
 	}
 	s.codexPerms.resyncRefs(s, refs)
 	// P1-06 / P2-04: On corrald reconnect/sync, asynchronously push scoped
 	// Devin policies (including live online client status) and re-register
 	// durable launch bindings so surviving Devin sessions stay wired.
-	if s.corrald != nil && len(refs) > 0 {
+	if s.CorraldManager() != nil && len(refs) > 0 {
 		refsCopy := append([]gw.HostUserRef(nil), refs...)
 		go func() {
 			rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -2598,8 +2688,14 @@ func (s *Server) onCorraldPermissionHostDisconnected(refs []gw.HostUserRef) {
 		for _, tgt := range affected {
 			s.wakeMatchingPermissionSessions(tgt)
 		}
-		for _, ocSID := range affectedOCSessions {
-			s.wakeMatchingOpenCodeSessions(ref.UserID, ref.HostID, ocSID)
+		for _, tagged := range affectedOCSessions {
+			if kind, sid, ok := strings.Cut(tagged, "\x00"); ok && kind == proto.PermissionAgentAgyACP {
+				s.wakeMatchingAgyACPSessions(ref.UserID, ref.HostID, sid)
+			} else if ok {
+				s.wakeMatchingOpenCodeSessions(ref.UserID, ref.HostID, sid)
+			} else {
+				s.wakeMatchingOpenCodeSessions(ref.UserID, ref.HostID, tagged)
+			}
 		}
 	}
 }
@@ -2746,7 +2842,10 @@ func (s *Server) attachConversationPermission(sess *term.Session, pane string, s
 	if st.bind != nil && agent == "" {
 		agent = st.bind.Agent
 	}
-	if agent != "" && agent != proto.PermissionAgentClaude && agent != proto.PermissionAgentCodex && agent != proto.PermissionAgentOpenCode && agent != proto.PermissionAgentDevin {
+	if agent == "agy" && sess.CurrentPersistence() == persistACP {
+		agent = proto.PermissionAgentAgyACP
+	}
+	if agent != "" && agent != proto.PermissionAgentClaude && agent != proto.PermissionAgentCodex && agent != proto.PermissionAgentOpenCode && agent != proto.PermissionAgentDevin && agent != proto.PermissionAgentAgyACP {
 		return
 	}
 	subagentID := ""
@@ -3297,10 +3396,12 @@ type permissionAnswerBody struct {
 	RequestID  string                     `json:"request_id"`
 	Pane       string                     `json:"pane,omitempty"`
 	Behavior   string                     `json:"behavior"` // claude/codex: "allow"|"allow_session"|"deny"|"cancel"; opencode: "once"|"always"|"reject"|"answer"|"cancel"
+	OptionID   string                     `json:"option_id,omitempty"`
 	Message    string                     `json:"message,omitempty"`
 	Answers    []permissionQuestionAnswer `json:"answers,omitempty"`
+	AnswersMap map[string]any             `json:"answers_map,omitempty"`
 	FormValues map[string]any             `json:"form_values,omitempty"`
-	Answer     json.RawMessage            `json:"answer,omitempty"` // opencode form answer object
+	Answer     json.RawMessage            `json:"answer,omitempty"` // opencode / agy_acp form answer object
 	Mode       string                     `json:"mode,omitempty"`   // ExitPlanMode allow target mode
 }
 
@@ -3508,7 +3609,7 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 	}
 	// Validate behavior syntax BEFORE any lookup or audit log write.
 	behavior := strings.TrimSpace(b.Behavior)
-	if !isCodexDecisionBehavior(behavior) && !isOpenCodeDecisionBehavior(behavior) {
+	if !isCodexDecisionBehavior(behavior) && !isOpenCodeDecisionBehavior(behavior) && !isAgyACPDecisionBehavior(behavior) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid behavior")
 		return
 	}
@@ -3539,15 +3640,25 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid behavior")
 		return
 	}
+	if reqAgent == proto.PermissionAgentAgyACP && !isAgyACPDecisionBehavior(behavior) {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid behavior")
+		return
+	}
 
 	// Fail closed: the request MUST match this caller's owner, host, web session,
 	// and pane. For Claude/Codex this uses the launch token (with Codex requiring
 	// exact WebSessionID, non-empty pane, and bound thread ID). For OpenCode this
 	// requires a non-empty valid pane bound to the exact service-backed session.
+	// For Antigravity ACP this requires the exact observed ACP session ID.
 	var target permLaunchTarget
 	var sessionModes []string
 	if reqAgent == proto.PermissionAgentOpenCode {
 		if !s.authorizeOpenCodePermission(sess, pane, lookup.req) {
+			writeError(w, http.StatusNotFound, "not_found", "permission request not found")
+			return
+		}
+	} else if reqAgent == proto.PermissionAgentAgyACP {
+		if !s.authorizeAgyACPPermission(sess, pane, lookup.req) {
 			writeError(w, http.StatusNotFound, "not_found", "permission request not found")
 			return
 		}
@@ -3704,10 +3815,12 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 	)
 	if strings.TrimSpace(b.Mode) != "" && lookup.req.ToolName != "ExitPlanMode" {
 		err = fmt.Errorf("mode is only allowed for ExitPlanMode")
-	} else if reqAgent != proto.PermissionAgentOpenCode && len(bytes.TrimSpace(b.Answer)) > 0 {
-		err = fmt.Errorf("answer is only allowed for OpenCode forms")
+	} else if reqAgent != proto.PermissionAgentOpenCode && reqAgent != proto.PermissionAgentAgyACP && len(bytes.TrimSpace(b.Answer)) > 0 {
+		err = fmt.Errorf("answer is only allowed for OpenCode or Antigravity ACP forms")
 	} else if reqAgent == proto.PermissionAgentOpenCode {
 		decideParams, err = formatOpenCodePermissionDecision(lookup.req, b)
+	} else if reqAgent == proto.PermissionAgentAgyACP {
+		decideParams, err = formatAgyACPPermissionDecision(lookup.req, b)
 	} else if reqAgent == proto.PermissionAgentCodex {
 		decideParams, err = formatCodexPermissionDecision(lookup.req, b)
 	} else if reqAgent == proto.PermissionAgentDevin {
@@ -3740,7 +3853,8 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	if s.corrald == nil {
+	corraldMgr := s.CorraldManager()
+	if corraldMgr == nil {
 		writeError(w, http.StatusConflict, "hook_unavailable", "helper daemon is unavailable")
 		return
 	}
@@ -3844,7 +3958,7 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 	// confirmation from the agent hook/app-server itself (competing resolutions
 	// fail with ErrAlreadyResolved), which is stronger evidence than screen
 	// polling and directly authorizes recording the approval receipt below.
-	res, err := s.corrald.PermissionDecide(ctx, sess.OwnerID, sess.HostID, decideParams)
+	res, err := corraldMgr.PermissionDecide(ctx, sess.OwnerID, sess.HostID, decideParams)
 	if err != nil {
 		if reqAgent == proto.PermissionAgentDevin {
 			var devinRPCErr *proto.RPCError
@@ -3928,8 +4042,14 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 			for _, tgt := range affected {
 				s.wakeMatchingPermissionSessions(tgt)
 			}
-			for _, ocSID := range affectedOC {
-				s.wakeMatchingOpenCodeSessions(sess.OwnerID, sess.HostID, ocSID)
+			for _, tagged := range affectedOC {
+				if kind, sid, ok := strings.Cut(tagged, "\x00"); ok && kind == proto.PermissionAgentAgyACP {
+					s.wakeMatchingAgyACPSessions(sess.OwnerID, sess.HostID, sid)
+				} else if ok {
+					s.wakeMatchingOpenCodeSessions(sess.OwnerID, sess.HostID, sid)
+				} else {
+					s.wakeMatchingOpenCodeSessions(sess.OwnerID, sess.HostID, tagged)
+				}
 			}
 			s.wakeResolvedPermission(sess.OwnerID, sess.HostID, lookup.req, target)
 			s.audit(r, "session.permission_answer", sess.HostName, auditDetail(decideParams.Behavior, "hook_unavailable", ""))
@@ -4033,6 +4153,8 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		switch reqAgent {
 		case proto.PermissionAgentOpenCode:
 			rpcPane = pane
+		case proto.PermissionAgentAgyACP:
+			rpcPane = persistACP
 		case proto.PermissionAgentCodex:
 			if tp := strings.TrimSpace(target.TmuxPane); tp != "" {
 				rpcPane = tp
@@ -4206,6 +4328,14 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 	}
 	reqAgent := proto.NormalizePermissionAgentKind(lookup.req.AgentKind)
 	var target permLaunchTarget
+	if reqAgent == proto.PermissionAgentAgyACP {
+		if !s.authorizeAgyACPPermission(sess, pane, lookup.req) {
+			writeError(w, http.StatusNotFound, "not_found", "permission request not found")
+			return
+		}
+		writeError(w, http.StatusConflict, "not_supported_in_acp", "Antigravity ACP requests cannot be released to a terminal; answer here or convert to terminal mode first")
+		return
+	}
 	if reqAgent == proto.PermissionAgentOpenCode {
 		if !s.authorizeOpenCodePermission(sess, pane, lookup.req) {
 			writeError(w, http.StatusNotFound, "not_found", "permission request not found")
@@ -4316,7 +4446,8 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 			return
 		}
 	}
-	if s.corrald == nil {
+	corraldMgr := s.CorraldManager()
+	if corraldMgr == nil {
 		writeError(w, http.StatusConflict, "hook_unavailable", "helper daemon is unavailable")
 		return
 	}
@@ -4328,7 +4459,7 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 		relParams.Scope = proto.DevinScopeKey(sess.OwnerID, sess.HostID)
 		relParams.GatewayInstanceID = s.devinGatewayInstanceID()
 	}
-	res, err := s.corrald.PermissionRelease(ctx, sess.OwnerID, sess.HostID, relParams)
+	res, err := corraldMgr.PermissionRelease(ctx, sess.OwnerID, sess.HostID, relParams)
 	if err != nil {
 		var rpcErr *proto.RPCError
 		if errors.As(err, &rpcErr) && rpcErr.Code == proto.ErrAlreadyResolved {
@@ -4380,8 +4511,14 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 			for _, tgt := range affected {
 				s.wakeMatchingPermissionSessions(tgt)
 			}
-			for _, ocSID := range affectedOC {
-				s.wakeMatchingOpenCodeSessions(sess.OwnerID, sess.HostID, ocSID)
+			for _, tagged := range affectedOC {
+				if kind, sid, ok := strings.Cut(tagged, "\x00"); ok && kind == proto.PermissionAgentAgyACP {
+					s.wakeMatchingAgyACPSessions(sess.OwnerID, sess.HostID, sid)
+				} else if ok {
+					s.wakeMatchingOpenCodeSessions(sess.OwnerID, sess.HostID, sid)
+				} else {
+					s.wakeMatchingOpenCodeSessions(sess.OwnerID, sess.HostID, tagged)
+				}
 			}
 			s.wakeResolvedPermission(sess.OwnerID, sess.HostID, lookup.req, target)
 			s.audit(r, "session.permission_to_terminal", sess.HostName, auditDetail("hook_unavailable", ""))

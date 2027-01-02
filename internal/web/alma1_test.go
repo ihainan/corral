@@ -58,7 +58,7 @@ func TestAlma1MarkUnreadHerdrAndTmuxPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("terms.Get: %v", err)
 	}
-	sess.Persistence = store.PersistHerdr
+	sess.SetPersistence(store.PersistHerdr)
 
 	srvKey := herdrServerKey(host, "/tmp/herdr.sock")
 	rs := newSeenRounds(nil, func(pane string, a store.AgentSeen) error {
@@ -637,9 +637,9 @@ func TestAlma1ApprovalReceiptsServerVerifiedSecurityAndLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bob terms.Get: %v", err)
 	}
-	aliceSess.Persistence = store.PersistHerdr
+	aliceSess.SetPersistence(store.PersistHerdr)
 	aliceSess.HerdrSession = "default"
-	bobSess.Persistence = store.PersistHerdr
+	bobSess.SetPersistence(store.PersistHerdr)
 	bobSess.HerdrSession = "default"
 
 	// Explicitly grant Carol read-only share access to Alice's session; Bob is NOT granted.
@@ -908,7 +908,7 @@ func TestAlma1StructuredQuestionDoesNotLeakFreeText(t *testing.T) {
 	})
 	env.srv.approvalReceiptsEnabled = true
 	env.srv.verifyOCSessionLiveFn = func(context.Context, *term.Session, string, string) error { return nil }
-	env.sess.Persistence = store.PersistHerdr
+	env.sess.SetPersistence(store.PersistHerdr)
 	env.srv.cfg = &config.Config{}
 	env.srv.pending = map[int64]map[*liveSocket]struct{}{}
 	env.srv.herdrSocks = herdrSockets{path: map[string]string{}}
@@ -1177,7 +1177,7 @@ func TestAlma1ConsecutiveDoneCountAndSeenRetract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("terms.Get: %v", err)
 	}
-	sess.Persistence = store.PersistHerdr
+	sess.SetPersistence(store.PersistHerdr)
 
 	pane := herdr.Pane{ID: "w1:p1", WorkspaceID: "w1", Agent: "claude", AgentStatus: herdr.StatusDone, Label: "Refactor auth", TerminalID: "t1"}
 	snap := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "w1", Label: "Proj"}}, Panes: []herdr.Pane{pane}}
@@ -1463,7 +1463,7 @@ func TestAlma1ApprovalReceiptsDisabledByDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get alice session: %v", err)
 	}
-	aliceSess.Persistence = store.PersistHerdr
+	aliceSess.SetPersistence(store.PersistHerdr)
 
 	aliceSub := &eventSub{userID: aliceID, sendCh: make(chan []byte, 16)}
 	h.srv.events.mu.Lock()
@@ -1606,7 +1606,7 @@ func TestAlma1ApprovalReceiptsDisabledByDefault(t *testing.T) {
 		t.Fatal("gated env server must default approvalReceiptsEnabled to true in Phase 6")
 	}
 	env.srv.approvalReceiptsEnabled = false
-	env.sess.Persistence = store.PersistHerdr
+	env.sess.SetPersistence(store.PersistHerdr)
 	env.srv.cfg = &config.Config{}
 	env.srv.pending = map[int64]map[*liveSocket]struct{}{}
 	env.srv.herdrSocks = herdrSockets{path: map[string]string{}}

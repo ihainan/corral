@@ -6,6 +6,14 @@ Notable changes to Corral. Versions follow [Semantic Versioning](https://semver.
 
 ## [Unreleased]
 
+### 2026-12-26
+
+- **Agent-centric workbench as default home with cold-start onboarding**: Signing in now lands directly on the Agents workbench (configurable back to **Hosts** under Settings), featuring an inline first-server connection workspace with one-time password SSH key installation, local private key import, and blank **New conversation** draft tabs.
+- **Multi-parent Focus Inbox and Host Project Tree**: Switch the sidebar between **Focus Inbox** (aggregating pending approvals, questions, and outcomes across parent conversations with cross-device snooze and wake synchronization) and a virtualized **Host Project Tree**, backed by lightweight zero-PTY discovery of running `herdr` and `tmux` sessions that keeps plain shells neatly on **Terminals**.
+- **Single-controller lease for multi-device embedded terminals**: Multiple devices can now open the same embedded `herdr` pane simultaneously without conflict—one device holds active control while others watch read-only with all input, resize, and terminal auto-reply traffic blocked, plus one-click **Take control** and **Release control** actions.
+- **Mobile single-hand round-trip and dedicated Terminals tab**: Narrow phone screens now include a 4-tab bottom bar (**Agents**, **Terminals**, **Hosts**, **Settings**), a thumb-zone **+** button on the Agents list, a dedicated mobile **Terminals** list for active and discovered shells, and instant in-place **Chat | Terminal** switching that preserves unsent drafts and scroll position.
+- **Collapsible right context panel, compact port preview chips, and quiet quota popover**: The right auxiliary panel now opens on demand with three-scope **Changes** (**This turn**, **Working tree**, and base-branch diffs), **Files** with folder pinning, and a side-by-side **Terminal**; active port forwards appear as compact `:port` preview chips in the conversation header; the bottom status bar condenses quota into a quiet remaining-percentage chip with a detail and refresh popover; and the command palette adds quick workbench view, draft-tab, and context-panel commands.
+
 ### 2026-12-23
 
 - **New border collie brand identity and optical-size app icons**: Replaced the product mark, favicon, PWA icons, and alert icons with the pure-white border collie icon featuring a brand-blue herding bandana and two optical-size paths for crisp 16–32 px favicons and large displays, plus frameless light and dark horizontal lockups in `docs/brand/` and the README.

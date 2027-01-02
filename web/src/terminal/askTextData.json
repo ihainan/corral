@@ -49,7 +49,15 @@
     { "pattern": "^Allow \\((.+)\\)$", "zh": "允许（范围：$1）" },
     { "pattern": "^Accept edits mode$", "zh": "允许，并切到自动接受修改模式" },
     { "pattern": "^Bypass mode$", "zh": "开启 Bypass 模式（跳过所有确认）" },
-    { "pattern": "^Deny$", "zh": "拒绝" }
+    { "pattern": "^Deny$", "zh": "拒绝" },
+    { "pattern": "^(?:Allow|Yes,? allow) once$", "zh": "允许这一次" },
+    { "pattern": "^(?:Always allow|Yes,? always allow)$", "zh": "始终允许" },
+    { "pattern": "^(?:Always allow|Allow) (?:in|for) this (?:session|conversation)$", "zh": "本次会话内始终允许" },
+    { "pattern": "^(?:Always allow|Allow) (?:in|for) this (?:workspace|project)$", "zh": "此工作区内始终允许" },
+    { "pattern": "^(?:Accept|Yes,? accept)(?: edit| changes)?$", "zh": "接受修改" },
+    { "pattern": "^Reject$", "zh": "拒绝" },
+    { "pattern": "^(?:Write-in|Type your own answer|Other \\(write-in\\))$", "zh": "自定义填写" },
+    { "pattern": "^Submit all(?: answers)?$", "zh": "提交全部回答" }
   ],
   "questions": [
     { "pattern": "^Do you want to proceed\\?$", "zh": "要继续吗？" },
@@ -83,7 +91,18 @@
     { "pattern": "^Running command$", "zh": "要运行这条命令吗？" },
     { "pattern": "^Editing (.+)$", "zh": "要修改 $1 吗？" },
     { "pattern": "^Writing (.+)$", "zh": "要写入 $1 吗？" },
-    { "pattern": "^Creating (.+)$", "zh": "要新建 $1 吗？" }
+    { "pattern": "^Creating (.+)$", "zh": "要新建 $1 吗？" },
+    { "pattern": "^Allow sandbox bypass for command execution\\?$", "zh": "允许绕过沙箱运行这条命令吗？" },
+    { "pattern": "^Allow administrator elevation\\?$", "zh": "允许提权运行这条命令吗？" },
+    { "pattern": "^Accept this file edit\\?$", "zh": "要接受这处文件修改吗？" },
+    { "pattern": "^Change this file\\?$", "zh": "要修改这个文件吗？" },
+    { "pattern": "^Allow creation of this file\\?$", "zh": "允许新建这个文件吗？" },
+    { "pattern": "^Allow access to this file\\?$", "zh": "允许访问这个文件吗？" },
+    { "pattern": "^Allow external directory access\\?$", "zh": "允许访问工作区外的目录吗？" },
+    { "pattern": "^Allow access to this URL\\?$", "zh": "允许访问这个网址吗？" },
+    { "pattern": "^Allow calling this tool\\?$", "zh": "允许调用这个工具吗？" },
+    { "pattern": "^Allow remote debugging\\?$", "zh": "允许开启远程调试吗？" },
+    { "pattern": "^Grant requested permission\\?$", "zh": "要授予请求的权限吗？" }
   ],
   "waitKinds": {
     "approve": {

@@ -1842,11 +1842,12 @@ func TestConvoGatedHerdrParityAgyPhase1(t *testing.T) {
 	t.Cleanup(func() { _ = ln.Close() })
 
 	var (
-		mu       sync.Mutex
-		screen   string
-		nextScr  string
-		simMode  string
-		recorded []recordedHerdrRPC
+		mu           sync.Mutex
+		screen       string
+		nextScr      string
+		simMode      string
+		postPasteSeq []string
+		recorded     []recordedHerdrRPC
 	)
 	myPID := os.Getpid()
 	isTestPeer := func(conn net.Conn) bool {
@@ -1917,7 +1918,14 @@ func TestConvoGatedHerdrParityAgyPhase1(t *testing.T) {
 				var resp map[string]any
 				switch req.Method {
 				case "pane.read":
-					resp = map[string]any{"id": req.ID, "result": map[string]any{"read": map[string]any{"text": screen}}}
+					readScr := screen
+					if simMode == "post_paste_seq" && len(postPasteSeq) > 0 {
+						readScr = postPasteSeq[0]
+						if len(postPasteSeq) > 1 {
+							postPasteSeq = postPasteSeq[1:]
+						}
+					}
+					resp = map[string]any{"id": req.ID, "result": map[string]any{"read": map[string]any{"text": readScr}}}
 				case "pane.layout":
 					resp = map[string]any{"id": req.ID, "result": map[string]any{
 						"type": "pane_layout",
@@ -1967,10 +1975,12 @@ func TestConvoGatedHerdrParityAgyPhase1(t *testing.T) {
 					} else if simMode == "bang_flip" && strings.HasPrefix(txt, "\x1b[200~") && nextScr != "" {
 						screen = nextScr
 						nextScr = ""
-					} else if simMode == "recover_survey" && txt == "0" && nextScr != "" {
+					} else if simMode == "post_paste_seq_arm" && strings.HasPrefix(txt, "\x1b[200~") {
+						simMode = "post_paste_seq"
+					} else if simMode == "recover_survey" && (txt == "0" || txt == "1" || txt == "2" || txt == "3") && nextScr != "" {
 						screen = nextScr
 						nextScr = ""
-					} else if (simMode == "recover_bang" || simMode == "recover_colon" || simMode == "recover_survey") && strings.HasPrefix(txt, "\x1b[200~") && strings.HasSuffix(txt, "\x1b[201~") {
+					} else if (simMode == "recover_bang" || simMode == "recover_colon" || simMode == "recover_survey" || simMode == "paste_echo") && strings.HasPrefix(txt, "\x1b[200~") && strings.HasSuffix(txt, "\x1b[201~") {
 						pastedTxt := strings.TrimSuffix(strings.TrimPrefix(txt, "\x1b[200~"), "\x1b[201~")
 						screen = strings.Replace(screen, "\n> \n", "\n> "+pastedTxt+"\n", 1)
 					}
@@ -2394,7 +2404,7 @@ while True:
 
 	runPair("agy_r1_p2_2_post_paste_approval_5", func() {
 		mu.Lock()
-		screen, nextScr, simMode = emptyScr, approvalPromptScr, "bang_flip"
+		screen, nextScr, simMode, postPasteSeq = emptyScr, approvalPromptScr, "bang_flip", nil
 		mu.Unlock()
 	}, "afree:"+dEmpty, "5", nil, "hello", 5)
 	mu.Lock()
@@ -2404,6 +2414,81 @@ while True:
 			t.Fatalf("R1 P2-2 post-paste approval prompt must send 0 Enter keys, got %+v", recorded)
 		}
 	}
+	mu.Unlock()
+
+	// Fix 2 parity tests:
+	// 1) Transient mid-redraw frame (partial top rule + "> 执行完毕" without bottom
+	//    rule yet) on post-paste read 1 followed by full valid "> 执行完毕" box on
+	//    read 2 MUST recover and submit (exit 0 + Enter) on BOTH SSH and corrald.
+	midRedrawScr := r48 + "\n> 执行完毕\n"
+	renderedCjkScr := r48 + "\n> 执行完毕\n" + r48 + "\n? for shortcuts   auto · Gemini 4 Neon · high\n"
+	runPair("agy_post_paste_mid_redraw_then_draft_0", func() {
+		mu.Lock()
+		screen, nextScr, simMode = emptyScr, "", "post_paste_seq_arm"
+		postPasteSeq = []string{midRedrawScr, renderedCjkScr}
+		mu.Unlock()
+	}, "afree:"+dEmpty, "12", nil, "执行完毕", 0)
+	mu.Lock()
+	var sawEnterMidRedraw bool
+	for _, r := range recorded {
+		if r.Method == "pane.send_keys" {
+			if ks, _ := r.Params["keys"].([]any); len(ks) == 1 && ks[0] == "enter" {
+				sawEnterMidRedraw = true
+			}
+		}
+	}
+	mu.Unlock()
+	if !sawEnterMidRedraw {
+		t.Fatalf("agy_post_paste_mid_redraw_then_draft_0 did not press enter: %+v", recorded)
+	}
+
+	// 2) Empty ">" box whose grey placeholder / digest changed from dEmpty
+	//    (r.st == "screen_changed" in corrald, st == "draft" with empty ">" box
+	//    in SSH) on read 1 followed by rendered "> 执行完毕" on read 2 MUST retry
+	//    and succeed (exit 0 + Enter) on BOTH SSH and corrald.
+	changedEmptyScr := r48 + "\n> \x1b[90mType a message...\x1b[39m\n" + r48 + "\n? for shortcuts   auto · Gemini 4 Neon · high\n"
+	runPair("agy_post_paste_screen_changed_empty_then_draft_0", func() {
+		mu.Lock()
+		screen, nextScr, simMode = emptyScr, "", "post_paste_seq_arm"
+		postPasteSeq = []string{changedEmptyScr, renderedCjkScr}
+		mu.Unlock()
+	}, "afree:"+dEmpty, "12", nil, "执行完毕", 0)
+
+	// 3) Permanently stuck partial mid-redraw frame across all 6 transient retries
+	//    MUST fail closed with exit 27 and ZERO Enter keys on BOTH SSH and corrald.
+	runPair("agy_post_paste_stuck_mid_redraw_refuses_27", func() {
+		mu.Lock()
+		screen, nextScr, simMode = emptyScr, "", "post_paste_seq_arm"
+		postPasteSeq = []string{midRedrawScr}
+		mu.Unlock()
+	}, "afree:"+dEmpty, "12", nil, "执行完毕", exitCheckFailedTyped)
+	mu.Lock()
+	for _, r := range recorded {
+		if r.Method == "pane.send_keys" {
+			mu.Unlock()
+			t.Fatalf("stuck mid-redraw must send 0 Enter keys, got %+v", recorded)
+		}
+	}
+	mu.Unlock()
+
+	// 4) Subagent read-only trajectory view on post-paste frame 1 MUST fail closed
+	//    immediately with exit 27 and ZERO Enter keys on BOTH SSH and corrald (even
+	//    if frame 2 would have been a valid draft box).
+	subagentViewScr := "Viewing subagent · Read-only trajectory view\nUse /bots to return\n"
+	runPair("agy_post_paste_subagent_view_27", func() {
+		mu.Lock()
+		screen, nextScr, simMode = emptyScr, "", "post_paste_seq_arm"
+		postPasteSeq = []string{subagentViewScr, renderedCjkScr}
+		mu.Unlock()
+	}, "afree:"+dEmpty, "12", nil, "执行完毕", exitCheckFailedTyped)
+	mu.Lock()
+	for _, r := range recorded {
+		if r.Method == "pane.send_keys" {
+			mu.Unlock()
+			t.Fatalf("post-paste subagent view must send 0 Enter keys, got %+v", recorded)
+		}
+	}
+	postPasteSeq = nil
 	mu.Unlock()
 
 	runPair("agy_amode_shift_tab_allowed_on_bang_0", func() {
@@ -2500,13 +2585,31 @@ while True:
 		mu.Unlock()
 	}, "asurvey:"+survey48Dig16, "keys", []string{"0"}, "", 0)
 
-	// Reject rating keys '1'/'2'/'3' on asurvey: (exit 4, 0 keys).
-	runPair("agy_asurvey_rejects_rating_key_1", func() {
-		mu.Lock()
-		screen, nextScr, simMode = survey80Scr, emptyScr, "recover_survey"
-		mu.Unlock()
-	}, "asurvey:"+survey80Dig16, "keys", []string{"1"}, "", 4)
-	assertZeroKeys("asurvey rating 1")
+	// Accept explicit rating choices '1'/'2'/'3' on asurvey: with exact key parity across SSH and corrald!
+	for _, choice := range []string{"1", "2", "3"} {
+		runPair("agy_asurvey_80col_explicit_"+choice, func() {
+			mu.Lock()
+			screen, nextScr, simMode = survey80Scr, emptyScr, "recover_survey"
+			mu.Unlock()
+		}, "asurvey:"+survey80Dig16, "keys", []string{choice}, "", 0)
+	}
+
+	// Reject out-of-range / non-choice keys ('4', 'Enter', multi-key) on asurvey: (exit 4, 0 keys).
+	for _, tc := range []struct {
+		name string
+		keys []string
+	}{
+		{"agy_asurvey_rejects_key_4", []string{"4"}},
+		{"agy_asurvey_rejects_key_Enter", []string{"Enter"}},
+		{"agy_asurvey_rejects_multi_key", []string{"0", "0"}},
+	} {
+		runPair(tc.name, func() {
+			mu.Lock()
+			screen, nextScr, simMode = survey80Scr, emptyScr, "recover_survey"
+			mu.Unlock()
+		}, "asurvey:"+survey80Dig16, "keys", tc.keys, "", 4)
+		assertZeroKeys(tc.name)
+	}
 
 	// Fail closed with exit 5 if pressing '0' fails to dismiss the survey.
 	runPair("agy_asurvey_stuck_fail_5", func() {
@@ -2646,6 +2749,33 @@ while True:
 		}, tc.gate, "keys", tc.keys, "", 9)
 		assertZeroKeys(tc.name)
 	}
+
+	// Narrow-pane truncated ActiveItemsModel "  ● Agent(...) ..." footer MUST pass afree on BOTH SSH and corrald.
+	truncAgentScr := strings.Join([]string{
+		"● Ran (git -C /home/dev/projects/app/...)",
+		"● Spawned 1 subagent",
+		"○ Scheduling 1 timer (ctrl+o to expand)",
+		"",
+		"  正在等待子智能体完成 corpId: null",
+		"  归一化修复与回归单测。",
+		"",
+		r48,
+		"> ",
+		r48,
+		"  ● [20:38:04] 4m timer running",
+		"  ● Agent(self: DingTalk Null CorpId Normalizer) ...",
+		"",
+		"? for shortcuts   auto · Gemini Carbon · high",
+	}, "\n") + "\n"
+	dTruncAgent, okTruncAgent := agyBoxDigestWithCols([]byte(truncAgentScr), 48)
+	if !okTruncAgent {
+		t.Fatal("dTruncAgent failed")
+	}
+	runPair("agy_afree_truncated_active_agent_row_0", func() {
+		mu.Lock()
+		screen, nextScr, simMode = truncAgentScr, "", "paste_echo"
+		mu.Unlock()
+	}, "afree:"+dTruncAgent, "5", nil, "hello", 0)
 }
 
 // TestCorraldGatedLatencyComparison measures end-to-end latency on a real
@@ -2842,12 +2972,13 @@ func TestCorraldGatedLatencyComparison(t *testing.T) {
 	mgr.OnHostConnected(ctx, u.ID, hostRec.ID, "alice", "fp-b", "alice", sshClient)
 
 	sess := newTestTermSession(t, u.ID, hostRec.ID, "tmux", sshClient)
-	sess.Persistence = "tmux"
+	sess.SetPersistence("tmux")
 	sess.TmuxSession = h.session
 	sess.SetTmuxIdentity(h.sessionID, h.serverPID, "")
 
-	srvCorrald := &Server{store: st, corrald: mgr, perf: perf.New(perf.Options{})}
-	srvSSH := &Server{store: st, corrald: nil, perf: perf.New(perf.Options{})}
+	srvCorrald := &Server{store: st, perf: perf.New(perf.Options{})}
+	srvCorrald.setCorraldManager(mgr)
+	srvSSH := &Server{store: st, perf: perf.New(perf.Options{})}
 
 	const iters = 5
 	measure := func(label string, srv *Server, setup func(), req gatedReq) (avgMs, p50Ms float64) {

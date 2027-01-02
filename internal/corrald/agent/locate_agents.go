@@ -1367,36 +1367,120 @@ func (l *Locator) agyNonInter(pid string) bool {
 	return agyNonInterFromArgs(l.readCmdlineArgs(pid))
 }
 
-func (l *Locator) agyFdsFromLinks(links []string) (sid, logPath string) {
-	for _, link := range links {
-		if strings.ContainsRune(link, '\n') {
+func agyConvHintFromArgs(args []string) string {
+	var hint string
+	skip := false
+	want := false
+	for i := 1; i < len(args); i++ {
+		a := args[i]
+		if want {
+			want = false
+			if isUUID(a) {
+				hint = strings.ToLower(a)
+			}
 			continue
 		}
-		idx := strings.LastIndex(link, "/presence/")
-		if idx < 0 || !strings.HasSuffix(link, ".lock") {
+		if skip {
+			skip = false
 			continue
 		}
-		name := link[idx+len("/presence/"):]
-		if strings.ContainsRune(name, '/') {
+		if a == "--" {
+			break
+		}
+		if a == "--conversation" || a == "--resume" || a == "-r" {
+			want = true
 			continue
 		}
-		id := strings.TrimSuffix(name, ".lock")
-		if !isUUID(id) {
+		for _, pfx := range []string{"--conversation=", "--resume=", "-r="} {
+			if strings.HasPrefix(a, pfx) {
+				val := a[len(pfx):]
+				if isUUID(val) {
+					hint = strings.ToLower(val)
+				}
+				goto nextArg
+			}
+		}
+		if agySkipNextArg[a] {
+			skip = true
 			continue
 		}
-		sid = strings.ToLower(id)
-		agyBase := link[:idx]
-		cand := agyBase + "/brain/" + sid + "/.system_generated/logs/transcript_full.jsonl"
-		if l.rd.isRegularFile(proto.ReadAgentLogsAgy, cand) {
-			logPath = cand
-		}
-		break
+	nextArg:
 	}
-	return sid, logPath
+	return hint
+}
+
+func agyParsePresenceLock(link string) (sid, agyBase string, ok bool) {
+	if strings.ContainsRune(link, '\n') {
+		return "", "", false
+	}
+	idx := strings.LastIndex(link, "/presence/")
+	if idx < 0 || !strings.HasSuffix(link, ".lock") {
+		return "", "", false
+	}
+	name := link[idx+len("/presence/"):]
+	if strings.ContainsRune(name, '/') {
+		return "", "", false
+	}
+	id := strings.TrimSuffix(name, ".lock")
+	if !isUUID(id) {
+		return "", "", false
+	}
+	return strings.ToLower(id), link[:idx], true
+}
+
+func agyHoldsSID(links []string, wantSID string) bool {
+	want := strings.ToLower(strings.TrimSpace(wantSID))
+	if !isUUID(want) {
+		return false
+	}
+	for _, link := range links {
+		if sid, _, ok := agyParsePresenceLock(link); ok && sid == want {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *Locator) agyFdsFromLinksHint(links []string, hintSID string) (sid, logPath string) {
+	want := strings.ToLower(strings.TrimSpace(hintSID))
+	if !isUUID(want) || want == zeroSessionID {
+		want = ""
+	}
+	var bestSID, bestBase string
+	for _, link := range links {
+		lsid, lbase, ok := agyParsePresenceLock(link)
+		if !ok {
+			continue
+		}
+		if want != "" && lsid == want {
+			bestSID, bestBase = lsid, lbase
+			break
+		}
+		if bestSID == "" {
+			bestSID, bestBase = lsid, lbase
+			if want == "" {
+				break
+			}
+		}
+	}
+	if bestSID == "" {
+		return "", ""
+	}
+	cand := bestBase + "/brain/" + bestSID + "/.system_generated/logs/transcript_full.jsonl"
+	if l.rd.isRegularFile(proto.ReadAgentLogsAgy, cand) {
+		logPath = cand
+	}
+	return bestSID, logPath
+}
+
+func (l *Locator) agyFdsFromLinks(links []string) (sid, logPath string) {
+	return l.agyFdsFromLinksHint(links, "")
 }
 
 func (l *Locator) agyFds(pidDir string) (sid, logPath string) {
-	return l.agyFdsFromLinks(l.listFDLinks(pidDir))
+	links := l.listFDLinks(pidDir)
+	hint := agyConvHintFromArgs(l.readCmdlineArgsDir(pidDir))
+	return l.agyFdsFromLinksHint(links, hint)
 }
 
 // --- Devin helpers (devinFdsSh, devinLocateSh) ---

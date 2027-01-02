@@ -6,13 +6,25 @@ export type PaneWsEvent =
   | { kind: 'fallback' }
   | { kind: 'closed' }
   | { kind: 'channels_busy' }
+  | { kind: 'lease'; state: 'control' | 'readonly' | 'replaced'; hasController: boolean }
+  | { kind: 'replay_start' }
+  | { kind: 'replay_end' }
 
 export function classifyPaneWsMessage(raw: string, receivedBytes: number): PaneWsEvent {
-  let msg: { t?: string; code?: number | string; bytes?: number }
+  let msg: { t?: string; code?: number | string; bytes?: number; state?: string; has_controller?: boolean }
   try {
-    msg = JSON.parse(raw) as { t?: string; code?: number | string; bytes?: number }
+    msg = JSON.parse(raw) as { t?: string; code?: number | string; bytes?: number; state?: string; has_controller?: boolean }
   } catch {
     return { kind: 'ignore' }
+  }
+  if (msg.t === 'lease' && (msg.state === 'control' || msg.state === 'readonly' || msg.state === 'replaced')) {
+    return { kind: 'lease', state: msg.state, hasController: msg.has_controller === true }
+  }
+  if (msg.t === 'replay_start') {
+    return { kind: 'replay_start' }
+  }
+  if (msg.t === 'replay_end') {
+    return { kind: 'replay_end' }
   }
   if (msg.t === 'error' && msg.code === 'ssh_channels_busy') {
     return { kind: 'channels_busy' }

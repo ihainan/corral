@@ -13,7 +13,7 @@ import { corraldStatusBarModel, corraldStatusBarTextKeys, detectCorraldTransitio
 import { formatList, t } from '../i18n'
 import { navigate } from '../router'
 import { StatusItem } from '../workbench'
-import { formatCapName } from './CorraldDialogs'
+import { formatCapName } from './corraldText'
 import { useToast } from './ui'
 
 // Deduplicates one-time lost/error notices across re-renders per session.

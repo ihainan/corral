@@ -279,7 +279,7 @@ off()
 assert.equal(received.length, 1, 'older emit and non-agy direct payload sync must be ignored')
 assert.equal(qp.getLatestSyncedQuota('agy', 42)?.updated_at, 2000)
 
-// P1-1: Claude invalidation pub-sub emits once per newer updated_at per host and deduplicates repeats.
+// P1-1: Claude & multi-account AGY invalidation pub-sub emits once per newer updated_at per (provider, host) and deduplicates repeats.
 const invalidated = []
 const offInv = qp.onSubscriptionQuotaInvalidate((ev) => invalidated.push(ev))
 qp.emitSubscriptionQuotaInvalidate({ provider: 'claude', host_id: 11, updated_at: 3000 })
@@ -287,14 +287,19 @@ qp.emitSubscriptionQuotaInvalidate({ provider: 'claude', host_id: 11, updated_at
 qp.emitSubscriptionQuotaInvalidate({ provider: 'claude', host_id: 11, updated_at: 2900 })
 qp.emitSubscriptionQuotaInvalidate({ provider: 'claude', host_id: 11, updated_at: 3060 })
 qp.emitSubscriptionQuotaInvalidate({ provider: 'agy', host_id: 11, updated_at: 4000 })
+qp.emitSubscriptionQuotaInvalidate({ provider: 'agy', host_id: 11, updated_at: 3900 })
+qp.emitSubscriptionQuotaInvalidate({ provider: 'agy', host_id: 11, updated_at: 4060 })
+qp.emitSubscriptionQuotaInvalidate({ provider: 'codex', host_id: 11, updated_at: 5000 })
 offInv()
 assert.deepEqual(
   invalidated,
   [
     { provider: 'claude', host_id: 11, updated_at: 3000 },
     { provider: 'claude', host_id: 11, updated_at: 3060 },
+    { provider: 'agy', host_id: 11, updated_at: 4000 },
+    { provider: 'agy', host_id: 11, updated_at: 4060 },
   ],
-  'claude invalidation must fire only on strictly newer updated_at for claude',
+  'invalidation must fire only on strictly newer updated_at for claude and agy',
 )
 qp.clearLatestSyncedQuota()
 
@@ -529,6 +534,7 @@ qp.clearLatestSyncedQuota()
       onSubscriptionQuotaInvalidate,
       onSubscriptionQuotaSync,
       shouldApplyQuotaSync,
+      shouldPreserveQuotaLast,
     } from '${qpDataUrl}';
     const api = (...args) => globalThis.__QP_RUNTIME_API__(...args);
     const onAuthChange = (fn) => globalThis.__QP_RUNTIME_AUTH__(fn);
@@ -759,7 +765,9 @@ assert.equal(picked?.window.used, 82)
     const RunbarShown = React.createContext(false);
     const WorkStepCtx = React.createContext({ scope: 's1', agent: 'claude', waitingToolName: undefined });
     const WaitSince = React.createContext(0);
+    const ConvoActiveOf = React.createContext(true);
     const useSeen = () => __st.seen;
+    const useInViewport = () => __st.seen;
     const useRunWhileSeen = () => {};
     const useTick = () => 2000;
     const useThoughtTranslation = (text, opts) => {
@@ -1026,18 +1034,27 @@ assert.equal((i18nSrc.match(/'convo\.ask\.waiting':/g) ?? []).length, 2, 'convo.
     import {
       buildSyncedQuotaEntry,
       clearLatestSyncedQuota,
+      emitSubscriptionQuotaInvalidate,
       emitSubscriptionQuotaSync,
+      formatShortAccountPrefix,
       getLatestSyncedQuota,
       mergeQuotaSeen,
       onSubscriptionQuotaInvalidate,
       onSubscriptionQuotaSync,
       pickMostUsedQuotaWindow,
       shouldApplyQuotaSync,
+      shouldPreserveQuotaLast,
+      shouldProbeUnknownAgyBinding,
       shouldFetchAgyChipCache,
+      shouldRenderAgyChipWithoutWindows,
+      shouldShowAgyChipAccountPrefix,
       shouldTriggerWatchedAgyLiveRefresh,
     } from '${qpDataUrl}';
+    const TriangleAlert = () => null;
     const React = globalThis.__P12_REACT__;
-    const { useState, useEffect } = globalThis.__P12_HOOKS__;
+    const { useState, useEffect, useLayoutEffect, useRef } = globalThis.__P12_HOOKS__;
+    const createPortal = (node) => node;
+    const computeQuotaPopPos = () => ({ left: 12, bottom: 40 });
     const useRedraw = () => {};
     const api = (...args) => globalThis.__P12_API__(...args);
     const onAuthChange = (fn) => globalThis.__P12_AUTH__(fn);
@@ -1051,6 +1068,10 @@ assert.equal((i18nSrc.match(/'convo\.ask\.waiting':/g) ?? []).length, 2, 'convo.
     const quotaClock = () => '';
     const openSettingsModal = () => {};
     const StatusItem = () => null;
+    const LazyDialogSlot = ({ children }) => children;
+    const AgentIcon = () => null;
+    const LazyQuotaChipPopover = Object.assign(() => null, { reset: () => {} });
+    const globalSubsCache = null;
     const t = (k) => k;
     const getLang = () => 'en';
     ${quotaBlockSrc}
@@ -1096,6 +1117,14 @@ assert.equal((i18nSrc.match(/'convo\.ask\.waiting':/g) ?? []).length, 2, 'convo.
     },
     useEffect(fn) {
       hookEffects.push(fn)
+    },
+    useLayoutEffect(fn) {
+      hookEffects.push(fn)
+    },
+    useRef(init) {
+      const i = sIdx++
+      if (i >= hookStates.length) hookStates.push({ current: init })
+      return hookStates[i]
     },
   }
   globalThis.__P12_AUTH__ = (fn) => {

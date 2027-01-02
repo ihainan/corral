@@ -446,3 +446,180 @@ func TestAgySubScanNestedQuotedSystemMessage(t *testing.T) {
 		t.Fatalf("subA2 not ended after SYSTEM_MESSAGE wakeup: ended=%+v", ended2)
 	}
 }
+
+// TestSubScanAgySendMessageParentAndPeer verifies Bug 1 in both convo_subscan.go
+// (agySubScanCommand) and herdr_bgcmd.go (cmdScanCommand):
+//  1. A subagent calling send_message back to its own parent (whether step 0 is
+//     USER_INPUT wrapping <SYSTEM_MESSAGE> or SYSTEM_MESSAGE, and even when the
+//     prompt body mentions <USER_REQUEST>) must NEVER treat its parent as a
+//     running child subagent.
+//  2. A subagent calling send_message to a sibling peer (whose initial sender
+//     is the parent, not this subagent) must NEVER treat the peer as a child.
+//  3. A parent calling send_message to a true child whose invoke_subagent
+//     scrolled past the 512 KiB tail window (including a child with an
+//     oversized >64 KiB initial step-0 prompt) STILL tracks that child as live.
+//  4. A conversation calling send_message to an unrelated user-started root
+//     conversation (<USER_REQUEST>) must NOT treat it as a child.
+func TestSubScanAgySendMessageParentAndPeer(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("no python3")
+	}
+	home := t.TempDir()
+	base := filepath.Join(home, ".gemini", "antigravity-cli")
+
+	parentSID := "55555555-0168-4c70-bc2c-1d9c8c4980e7"
+	subSID := "55555555-1111-4222-8333-444444444441"
+	subSysStep0SID := "55555555-1111-4222-8333-444444444442"
+	peerSID := "55555555-1111-4222-8333-444444444443"
+	oldChildSID := "55555555-1111-4222-8333-444444444444"
+	oldChildBigSID := "55555555-1111-4222-8333-444444444445"
+	unrelatedRootSID := "55555555-1111-4222-8333-444444444446"
+
+	writeLog := func(sid string, lines ...string) string {
+		t.Helper()
+		dir := filepath.Join(base, "brain", sid, ".system_generated", "logs")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, "transcript.jsonl")
+		if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	runCmdScan := func(sid string) ([]bgAgent, map[string]int64) {
+		t.Helper()
+		cmd := exec.Command("sh", "-c", cmdScanCommand("s:"+sid))
+		cmd.Env = append(os.Environ(), "HOME="+home)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("cmdScanCommand(%s) failed: %v\nout=%s", sid, err, out)
+		}
+		live, ended := splitLiveAndEndedSubs(parseBgSubScan(string(out)))
+		return live[sid], ended[sid]
+	}
+
+	nowTS := time.Now().UTC().Format(time.RFC3339)
+	preamble := "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n"
+
+	// Active parent conversation (started by user <USER_REQUEST>), with an
+	// active pending tool call so if misclassified as a child it would look "running".
+	// Also test long-transcript >512 KiB tail where invoke_subagent for oldChildSID
+	// and oldChildBigSID scrolled past the tail, followed by send_message to both
+	// AND send_message to unrelatedRootSID.
+	var parentLines []string
+	parentLines = append(parentLines,
+		fmt.Sprintf(`{"step_index":0,"type":"USER_INPUT","created_at":%q,"content":"<USER_REQUEST>Coordinate work</USER_REQUEST>"}`, nowTS),
+		fmt.Sprintf(`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"Old Worker","Prompt":"Go"}}]}`, nowTS),
+		fmt.Sprintf(`{"step_index":2,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Subagent conversationId: %s"}`, nowTS, oldChildSID),
+	)
+	// Pad >560 KiB so step 1-2 scroll completely out of the 512 KiB tail window.
+	padChunk := strings.Repeat("x", 16*1024)
+	for i := 0; i < 36; i++ {
+		parentLines = append(parentLines, fmt.Sprintf(`{"step_index":%d,"type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":%q}`, 10+i, nowTS, padChunk))
+	}
+	parentLines = append(parentLines,
+		fmt.Sprintf(`{"step_index":100,"type":"PLANNER_RESPONSE","created_at":%q,"tool_calls":[{"name":"send_message","args":{"Recipient":%q,"Message":"Follow up 1"}},{"name":"send_message","args":{"Recipient":%q,"Message":"Follow up 2"}},{"name":"send_message","args":{"Recipient":%q,"Message":"Unrelated"}}]}`, nowTS, oldChildSID, oldChildBigSID, unrelatedRootSID),
+		fmt.Sprintf(`{"step_index":101,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Message delivered."}`, nowTS),
+		fmt.Sprintf(`{"step_index":102,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Message delivered."}`, nowTS),
+		fmt.Sprintf(`{"step_index":103,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Message delivered."}`, nowTS),
+		fmt.Sprintf(`{"step_index":104,"type":"PLANNER_RESPONSE","created_at":%q,"tool_calls":[{"name":"read_file","args":{"Path":"/repo/a.go"}}]}`, nowTS),
+	)
+	parentLog := writeLog(parentSID, parentLines...)
+
+	// Active sibling peer (spawned by parentSID).
+	writeLog(peerSID,
+		fmt.Sprintf(`{"step_index":0,"type":"USER_INPUT","created_at":%q,"content":%q}`, nowTS, preamble+fmt.Sprintf("<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s priority=MESSAGE_PRIORITY_HIGH content=Peer work\n</SYSTEM_MESSAGE>", nowTS, parentSID)),
+		fmt.Sprintf(`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":%q,"tool_calls":[{"name":"read_file","args":{"Path":"/repo/p.go"}}]}`, nowTS),
+	)
+
+	// Active old child (spawned by parentSID >512 KiB earlier, step 0 USER_INPUT with <SYSTEM_MESSAGE>).
+	writeLog(oldChildSID,
+		fmt.Sprintf(`{"step_index":0,"type":"USER_INPUT","created_at":%q,"content":%q}`, nowTS, preamble+fmt.Sprintf("<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s priority=MESSAGE_PRIORITY_HIGH content=Long task mentioning <USER_REQUEST> in body\n</SYSTEM_MESSAGE>", nowTS, parentSID)),
+		fmt.Sprintf(`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":%q,"tool_calls":[{"name":"read_file","args":{"Path":"/repo/c.go"}}]}`, nowTS),
+	)
+
+	// Active old child with oversized >64 KiB initial step-0 prompt (still has sender=parentSID near start).
+	bigBody := "Huge prompt " + strings.Repeat("y", 70*1024)
+	writeLog(oldChildBigSID,
+		fmt.Sprintf(`{"step_index":0,"type":"USER_INPUT","created_at":%q,"content":%q}`, nowTS, preamble+fmt.Sprintf("<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s priority=MESSAGE_PRIORITY_HIGH content=%s\n</SYSTEM_MESSAGE>", nowTS, parentSID, bigBody)),
+		fmt.Sprintf(`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":%q,"tool_calls":[{"name":"read_file","args":{"Path":"/repo/c2.go"}}]}`, nowTS),
+	)
+
+	// Active unrelated user-started root conversation.
+	writeLog(unrelatedRootSID,
+		fmt.Sprintf(`{"step_index":0,"type":"USER_INPUT","created_at":%q,"content":"<USER_REQUEST>Unrelated root session</USER_REQUEST>"}`, nowTS),
+		fmt.Sprintf(`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":%q,"tool_calls":[{"name":"read_file","args":{"Path":"/repo/u.go"}}]}`, nowTS),
+	)
+
+	// Subagent 1 (production repro): step 0 USER_INPUT wrapping <SYSTEM_MESSAGE>
+	// (with <USER_REQUEST> mentioned in its task description!), sends report to
+	// parentSID and also messages sibling peerSID, then finishes.
+	subLog := writeLog(subSID,
+		fmt.Sprintf(`{"step_index":0,"type":"USER_INPUT","created_at":%q,"content":%q}`, nowTS, preamble+fmt.Sprintf("<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s priority=MESSAGE_PRIORITY_HIGH content=Note: root chats use <USER_REQUEST>\n</SYSTEM_MESSAGE>", nowTS, parentSID)),
+		fmt.Sprintf(`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":%q,"tool_calls":[{"name":"send_message","args":{"Recipient":%q,"Message":"Done, reporting back to parent"}},{"name":"send_message","args":{"Recipient":%q,"Message":"FYI sibling"}}]}`, nowTS, parentSID, peerSID),
+		fmt.Sprintf(`{"step_index":2,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Message delivered."}`, nowTS),
+		fmt.Sprintf(`{"step_index":3,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Message delivered."}`, nowTS),
+		fmt.Sprintf(`{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"All done."}`, nowTS),
+	)
+
+	// Subagent 2: step 0 type == SYSTEM_MESSAGE directly, sends report to parentSID.
+	subSysLog := writeLog(subSysStep0SID,
+		fmt.Sprintf(`{"step_index":0,"type":"SYSTEM_MESSAGE","created_at":%q,"content":%q}`, nowTS, fmt.Sprintf("<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s priority=MESSAGE_PRIORITY_HIGH content=Direct sys step 0\n</SYSTEM_MESSAGE>", nowTS, parentSID)),
+		fmt.Sprintf(`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":%q,"tool_calls":[{"name":"send_message","args":{"Recipient":%q,"Message":"Finished"}}]}`, nowTS, parentSID),
+		fmt.Sprintf(`{"step_index":2,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Message delivered."}`, nowTS),
+	)
+
+	// Assert 1 & 2 (convo_subscan.go): subagent sending to parent/peer reports 0 running subagents.
+	outSub, err := exec.Command("sh", "-c", agySubScanCommand(subLog, nil, false)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("agySubScanCommand(subLog) failed: %v\nout=%s", err, outSub)
+	}
+	goingSub, _ := parseAgySubScanDetailed(outSub, nil)
+	if len(goingSub) != 0 {
+		t.Fatalf("subagent send_message to parent/peer misclassified as running subagents: %+v", goingSub)
+	}
+
+	// Assert 1b (convo_subscan.go): step 0 SYSTEM_MESSAGE subagent sending to parent reports 0 running subagents.
+	outSubSys, err := exec.Command("sh", "-c", agySubScanCommand(subSysLog, nil, false)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("agySubScanCommand(subSysLog) failed: %v\nout=%s", err, outSubSys)
+	}
+	goingSubSys, _ := parseAgySubScanDetailed(outSubSys, nil)
+	if len(goingSubSys) != 0 {
+		t.Fatalf("SYSTEM_MESSAGE step-0 subagent send_message to parent misclassified: %+v", goingSubSys)
+	}
+
+	// Assert 1 & 2 (herdr_bgcmd.go): cmdScanCommand reports 0 running subagents for both subagents.
+	if live, _ := runCmdScan(subSID); len(live) != 0 {
+		t.Fatalf("cmdScanCommand(subSID) misclassified parent/peer as running subagents: %+v", live)
+	}
+	if live, _ := runCmdScan(subSysStep0SID); len(live) != 0 {
+		t.Fatalf("cmdScanCommand(subSysStep0SID) misclassified parent as running subagent: %+v", live)
+	}
+
+	// Assert 3 & 4 (convo_subscan.go): parent's send_message reactivates BOTH oldChildSID and
+	// oldChildBigSID (scrolled past 512 KiB tail, even with knownSpecs=nil), while ignoring unrelatedRootSID.
+	outParent, err := exec.Command("sh", "-c", agySubScanCommand(parentLog, nil, false)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("agySubScanCommand(parentLog) failed: %v\nout=%s", err, outParent)
+	}
+	goingParent, _ := parseAgySubScanDetailed(outParent, nil)
+	gotParent := map[string]bool{}
+	for _, g := range goingParent {
+		gotParent[g.ID] = true
+	}
+	if len(goingParent) != 2 || !gotParent[oldChildSID] || !gotParent[oldChildBigSID] || gotParent[unrelatedRootSID] {
+		t.Fatalf("agySubScanCommand(parentLog) going = %+v, want only [oldChildSID, oldChildBigSID]", goingParent)
+	}
+
+	// Assert 3 & 4 (herdr_bgcmd.go): cmdScanCommand matches identical behavior for parent.
+	liveParent, _ := runCmdScan(parentSID)
+	gotCmdParent := map[string]bool{}
+	for _, g := range liveParent {
+		gotCmdParent[g.ID] = true
+	}
+	if len(liveParent) != 2 || !gotCmdParent[oldChildSID] || !gotCmdParent[oldChildBigSID] || gotCmdParent[unrelatedRootSID] {
+		t.Fatalf("cmdScanCommand(parentSID) live = %+v, want only [oldChildSID, oldChildBigSID]", liveParent)
+	}
+}

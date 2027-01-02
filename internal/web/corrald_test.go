@@ -438,15 +438,15 @@ func TestCorraldInstallFailures(t *testing.T) {
 				p := *tc.probe
 				probeFn = func(context.Context, *ssh.Client) (*gw.HostProbe, error) { return &p, nil }
 			}
-			h.srv.corrald.Close()
-			h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+			h.srv.CorraldManager().Close()
+			h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 				Store:            h.store,
 				Dist:             dist,
 				GatewayID:        "gw-fail.local",
 				SSH:              &webSSHProvider{s: h.srv},
 				ProbeOverride:    probeFn,
 				VerifySHA256Hook: tc.verifyHook,
-			})
+			}))
 			hostID, _ := createAndPinHost(t, admin, srv, "failbox")
 
 			startCorraldInstall(t, admin, hostID)
@@ -487,8 +487,8 @@ func TestCorraldInstallCancel(t *testing.T) {
 	var releaseOnce sync.Once
 	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 	dist, _ := gw.LoadDist(v1Dir)
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      dist,
 		GatewayID: "gw-cancel.local",
@@ -500,7 +500,7 @@ func TestCorraldInstallCancel(t *testing.T) {
 		AfterCancelRequested: func(int64, string) {
 			releaseOnce.Do(func() { close(release) })
 		},
-	})
+	}))
 	hostID, _ := createAndPinHost(t, admin, srv, "cancelbox")
 
 	startCorraldInstall(t, admin, hostID)
@@ -1293,15 +1293,15 @@ func TestCorraldIncompatibleAndRestartExhaustionRetry(t *testing.T) {
 
 	// Use short restart backoffs for fast deterministic test.
 	dist, _ := gw.LoadDist(v1Dir)
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:           h.store,
 		Dist:            dist,
 		GatewayID:       "gw-rec.local",
 		SSH:             &webSSHProvider{s: h.srv},
 		HealthInterval:  5 * time.Second,
 		RestartBackoffs: []time.Duration{20 * time.Millisecond, 20 * time.Millisecond, 20 * time.Millisecond},
-	})
+	}))
 	hostID, _ := createAndPinHost(t, admin, srv, "recbox")
 
 	startCorraldInstall(t, admin, hostID)
@@ -1379,8 +1379,8 @@ func TestCorraldPostUpdateCrashLoopRollback(t *testing.T) {
 	srv, home := startCorraldSSH(t)
 
 	distV1, _ := gw.LoadDist(v1Dir)
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:           h.store,
 		Dist:            distV1,
 		GatewayID:       "gw-crashrb.local",
@@ -1389,7 +1389,7 @@ func TestCorraldPostUpdateCrashLoopRollback(t *testing.T) {
 		RestartBackoffs: []time.Duration{20 * time.Millisecond, 20 * time.Millisecond, 20 * time.Millisecond},
 		CrashWindow:     30 * time.Minute,
 		CrashThreshold:  2,
-	})
+	}))
 	hostID, _ := createAndPinHost(t, admin, srv, "crashrbbox")
 
 	// Install v1, then hot-update to v2 cleanly.

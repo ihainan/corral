@@ -170,17 +170,73 @@ export function herdrRowTitle(p: {
   return own || ws
 }
 
+// Title provenance so HostProjectTree / Tabs / Conversation Header know
+// whether a title came from an explicit user/workspace/session/window name or a
+// synthesized fallback ("<dir> · <Agent>").
+export type TitleSource = 'label' | 'workspace' | 'session' | 'tmux_window' | 'fallback'
+
+const GENERIC_TMUX_WINDOW_NAMES = new Set([
+  'bash',
+  'zsh',
+  'sh',
+  'fish',
+  'tmux',
+  'herdr',
+  'main',
+  'default',
+  'term',
+  'terminal',
+  'claude',
+  'claude code',
+  'codex',
+  'opencode',
+  'agy',
+  'antigravity',
+  'devin',
+  'pi',
+])
+
 // Title priority for a tmux agent row:
 //   1. Agent's own session title (thread_title / log title / non-default pane title)
-//   2. Fallback "<folder> · <Agent Type>" (or "<Agent Type>" for home directory)
+//   2. Explicit non-generic user-named tmux window (e.g. "deploy-hotfix")
+//   3. Fallback "<folder> · <Agent Type>" (or "<Agent Type>" for home directory)
+export function tmuxRowTitleWithSource(input: {
+  sessionTitle?: string
+  windowName?: string
+  autoRename?: boolean
+  currentCmd?: string
+  cwd?: string
+  agent: string
+}): { title: string; titleSource: TitleSource } {
+  const st = (input.sessionTitle ?? '').trim()
+  if (st) return { title: st, titleSource: 'session' }
+  if (
+    isExplicitTmuxWindow({
+      windowName: input.windowName,
+      autoRename: input.autoRename,
+      currentCmd: input.currentCmd,
+    })
+  ) {
+    const wn = (input.windowName ?? '').trim()
+    if (wn && !GENERIC_TMUX_WINDOW_NAMES.has(wn.toLowerCase())) {
+      return { title: wn, titleSource: 'tmux_window' }
+    }
+  }
+  return {
+    title: fallbackAgentTitle(input.cwd, input.agent) || tmuxCwdName(input.cwd) || input.agent,
+    titleSource: 'fallback',
+  }
+}
+
 export function tmuxRowTitle(input: {
   sessionTitle?: string
+  windowName?: string
+  autoRename?: boolean
+  currentCmd?: string
   cwd?: string
   agent: string
 }): string {
-  const st = (input.sessionTitle ?? '').trim()
-  if (st) return st
-  return fallbackAgentTitle(input.cwd, input.agent) || tmuxCwdName(input.cwd) || input.agent
+  return tmuxRowTitleWithSource(input).title
 }
 
 export interface TmuxLabelInput {
@@ -225,6 +281,9 @@ export function resolveTmuxRowLabels(
   for (const item of items) {
     const title = tmuxRowTitle({
       sessionTitle: item.sessionTitle,
+      windowName: item.windowName,
+      autoRename: item.autoRename,
+      currentCmd: item.currentCmd,
       cwd: item.cwd,
       agent: item.agent,
     })

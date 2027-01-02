@@ -36,6 +36,8 @@ export interface SubQuota {
   known: boolean
   updated_at?: number
   plan?: string
+  account?: string
+  remaining_credits?: number
   five_hour?: SubQuotaWindow
   daily?: SubQuotaWindow
   weekly?: SubQuotaWindow
@@ -65,6 +67,7 @@ export interface SubscriptionItem {
   can_refresh: boolean
   refresh_reason?: string
   refresh_error?: string
+  active_on_host?: boolean
   next_refresh_at?: number
   refreshing?: boolean
   hidden?: boolean
@@ -1004,9 +1007,17 @@ export function refreshableSubscriptions(items: readonly SubscriptionItem[], now
   )
 }
 
+export function isSubscriptionAccountInactive(
+  item: Pick<SubscriptionItem, 'provider' | 'account_key' | 'refresh_reason' | 'active_on_host'>,
+): boolean {
+  if (item.refresh_reason === 'account_inactive') return true
+  return item.provider === 'agy' && item.active_on_host === false && item.account_key.startsWith('acct:')
+}
+
 export type SubscriptionRefreshErrorKey =
   | 'subs.hostOfflineHint'
   | 'subs.accountChanged'
+  | 'subs.accountInactive'
   | 'subs.errSignedOut'
   | 'subs.opencodeNotRunning'
   | 'subs.opencodeUnsupported'
@@ -1019,6 +1030,8 @@ export function subscriptionRefreshErrorKey(code?: string): SubscriptionRefreshE
       return 'subs.hostOfflineHint'
     case 'account_changed':
       return 'subs.accountChanged'
+    case 'account_inactive':
+      return 'subs.accountInactive'
     case 'signed_out':
       return 'subs.errSignedOut'
     case 'opencode_not_running':

@@ -1,7 +1,7 @@
 import type { SessionInfo } from '../api'
 import { t } from '../i18n'
 
-export type MuxKind = 'herdr' | 'tmux'
+export type MuxKind = 'herdr' | 'tmux' | 'acp'
 
 export type SessionLabelInput = Pick<SessionInfo, 'host_name' | 'persistence' | 'mux_session' | 'display_name'> & {
   title?: string
@@ -14,9 +14,9 @@ export interface SessionOptionParts {
   fullText: string
 }
 
-// Which multiplexer runs the session, if any.
+// Which multiplexer or native protocol runs the session, if any.
 export function sessionMuxKind(s: Pick<SessionInfo, 'persistence'> | null | undefined): MuxKind | undefined {
-  if (s?.persistence === 'herdr' || s?.persistence === 'tmux') return s.persistence
+  if (s?.persistence === 'herdr' || s?.persistence === 'tmux' || s?.persistence === 'acp') return s.persistence
   return undefined
 }
 
@@ -26,6 +26,7 @@ export function sessionMuxKind(s: Pick<SessionInfo, 'persistence'> | null | unde
 // else the plain-shell fallback.
 export function sessionShortName(s: Pick<SessionInfo, 'persistence' | 'mux_session' | 'display_name'>): string {
   if (s.display_name) return s.display_name
+  if (s.persistence === 'acp') return 'ACP'
   const raw = (s.mux_session ?? '').trim()
   if (s.persistence === 'herdr') {
     if (!raw || raw === 'default') return t('newAgent.sessionDefault')
@@ -38,17 +39,33 @@ export function sessionShortName(s: Pick<SessionInfo, 'persistence' | 'mux_sessi
 }
 
 // Structured parts + plain-text label for session pickers, group headers, and
-// tooltips. Always retains the multiplexer type ("herdr" / "tmux") even when
-// the session has a custom display_name.
+// tooltips. Always retains the multiplexer/protocol type ("herdr" / "tmux" /
+// "ACP") even when the session has a custom display_name.
 export function sessionOptionParts(
   s: SessionLabelInput,
   opts?: { hostOnly?: boolean },
 ): SessionOptionParts {
   const mux = sessionMuxKind(s)
   const host = s.host_name
-  const name = opts?.hostOnly ? '' : sessionShortName(s)
-  const fullText = [host, name, mux].filter(Boolean).join(' · ')
+  const isDefaultAcpName =
+    s.persistence === 'acp' &&
+    !s.display_name &&
+    (!s.mux_session || s.mux_session.trim().toLowerCase() === 'acp')
+  const name = opts?.hostOnly || isDefaultAcpName ? '' : sessionShortName(s)
+  const muxLabel = mux === 'acp' ? 'ACP' : mux
+  const fullText = [host, name, muxLabel].filter(Boolean).join(' · ')
   return { mux, host, name, fullText }
+}
+
+// Strips a trailing " · herdr" / " · tmux" / " · ACP" suffix matching the
+// structured MuxKind (case-insensitively) so callers never duplicate the badge.
+export function stripTrailingMuxSuffix(label: string, mux?: MuxKind): { stripped: string; matched: boolean } {
+  if (!mux) return { stripped: label, matched: false }
+  const suffix = ` · ${mux}`
+  if (label.toLowerCase().endsWith(suffix.toLowerCase())) {
+    return { stripped: label.slice(0, -suffix.length), matched: true }
+  }
+  return { stripped: label, matched: false }
 }
 
 export function sessionOptionLabel(s: SessionLabelInput, opts?: { hostOnly?: boolean }): string {
@@ -73,6 +90,9 @@ export function sessionGroupKey(
   if (s.persistence === 'herdr') {
     const name = !s.mux_session || s.mux_session === 'default' ? '' : s.mux_session
     return `${s.host_id}|herdr|${name}`
+  }
+  if (s.persistence === 'acp') {
+    return `${s.host_id}|acp|${s.id}`
   }
   return `${s.host_id}|shell|${s.id}`
 }
@@ -109,11 +129,33 @@ export function runningChoiceLabel(r: {
 export function sessionWhich(s: SessionInfo, all: SessionInfo[]): string {
   if (s.persistence === 'herdr') return sessionShortName(s)
   if (s.persistence === 'tmux') return sessionShortName(s) || 'tmux'
+  if (s.persistence === 'acp') return sessionShortName(s) || 'ACP'
   if (s.display_name) return s.display_name
   // (Numbered as they were opened, not by where their tabs are: a tab moved
   // keeps its name. Opened in one second, by their ids: in some order that stays.)
-  const shells = all.filter((x) => x.host_id === s.host_id && x.persistence !== 'tmux' && x.persistence !== 'herdr').sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id))
+  const shells = all.filter((x) => x.host_id === s.host_id && x.persistence !== 'tmux' && x.persistence !== 'herdr' && x.persistence !== 'acp').sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id))
   return shells.length > 1 ? t('tabs.shellN', { n: shells.indexOf(s) + 1 }) : t('tabs.shell')
+}
+
+// Title and deduplicated subtitle for a MobileTerminalsPage active session row:
+// omits the redundant host_name prefix when the title already shows host_name.
+export function mobileTerminalActiveRowLabels(s: SessionInfo, all: SessionInfo[]): { title: string; subtitle: string } {
+  const title = s.display_name || s.host_name || s.id
+  const bare = s.display_name ? { ...s, display_name: '' } : s
+  const bareAll = s.display_name ? all.map((x) => (x.id === s.id ? bare : x)) : all
+  const which = sessionWhich(bare, bareAll)
+  const subtitle = s.host_name && s.host_name !== title ? `${s.host_name} · ${which}` : which
+  return { title, subtitle }
+}
+
+// Excludes discovered persistent shells that are already open in the active
+// terminals list so MobileTerminalsPage does not duplicate the same session.
+export function filterUnattachedDiscoveredShells<T extends { attached_session_id?: string | null }>(
+  shells: T[],
+  activeSessions: Array<Pick<SessionInfo, 'id'>>,
+): T[] {
+  const activeIds = new Set(activeSessions.map((s) => s.id))
+  return shells.filter((sh) => !sh.attached_session_id || !activeIds.has(sh.attached_session_id))
 }
 
 // Pre-muxicon legacy session label ("herdr" / "herdr <name>") kept solely for
@@ -131,6 +173,9 @@ export function legacySessionWhich(s: SessionInfo, all: SessionInfo[]): string {
 // renames keep tabs, pins and drafts stable while tmux server restarts that
 // reuse $N/%N never collide with stale UI state.
 export function agentKey(s: SessionInfo, pane: string): string {
+  if (s.persistence === 'acp') {
+    return `${s.host_id}|acp|${s.id}|${pane}`
+  }
   if (s.persistence === 'tmux') {
     const meta = s.meta?.t === 'tmux' ? s.meta : undefined
     const sid = meta?.session_id ?? ''
@@ -441,7 +486,7 @@ export function resolveAgentDeepLink<S extends SessionInfo, E extends DeepLinkEn
       }
       const byKey: E[] = []
       for (const ss of candSessions) {
-        if (ss.persistence === 'tmux' || ss.persistence === 'herdr') {
+        if (ss.persistence === 'tmux' || ss.persistence === 'herdr' || ss.persistence === 'acp') {
           const k = agentKey(ss, pane)
           for (const e of entries) {
             if (e.key === k) byKey.push(e)

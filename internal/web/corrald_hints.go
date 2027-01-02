@@ -416,13 +416,14 @@ func (s *Server) corraldHostProblemAndStateEligible(ctx context.Context, userID 
 	if s == nil || h == nil || prob.Count <= 0 || prob.Reason == "" || prob.Target == "" {
 		return false
 	}
-	if s.corrald == nil || !s.corrald.Available() || s.corraldAdminDisabled() {
+	mgr := s.CorraldManager()
+	if mgr == nil || !mgr.Available() || s.corraldAdminDisabled() {
 		return false
 	}
 	if prob.Target != corraldHintTarget(h) {
 		return false
 	}
-	st, err := s.corrald.Status(ctx, userID, h.ID)
+	st, err := mgr.Status(ctx, userID, h.ID)
 	if err != nil || !corraldHostStatusEligible(st) {
 		return false
 	}
@@ -452,7 +453,7 @@ func (s *Server) evaluateCorraldHostHint(
 	if !masterEnabled || store.CorraldHintRowDismissed(hintRow, resetAt) {
 		return nil, false
 	}
-	if s == nil || s.corrald == nil || !s.corrald.Available() || s.corraldAdminDisabled() {
+	if mgr := s.CorraldManager(); mgr == nil || !mgr.Available() || s.corraldAdminDisabled() {
 		return nil, false
 	}
 	h, err := s.store.Host(ctx, userID, hostID)
@@ -493,7 +494,7 @@ func (s *Server) selectCorraldHint(ctx context.Context, userID, filterHostID int
 		}
 	}
 	masterEnabled, resetAt := s.corraldHintsSettings(ctx, userID)
-	if s.corrald == nil || !s.corrald.Available() || s.corraldAdminDisabled() || !masterEnabled {
+	if mgr := s.CorraldManager(); mgr == nil || !mgr.Available() || s.corraldAdminDisabled() || !masterEnabled {
 		return nil, resetAt, nil
 	}
 
@@ -631,7 +632,7 @@ func (s *Server) apiMarkCorraldHintShown(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	prob, hasProb = s.corraldHints.get(userID, h.ID)
-	if s.corrald == nil || !s.corrald.Available() || s.corraldAdminDisabled() ||
+	if mgr := s.CorraldManager(); mgr == nil || !mgr.Available() || s.corraldAdminDisabled() ||
 		!hasProb || prob.Count <= 0 || prob.Reason == "" || prob.Target != corraldHintTarget(curHost) {
 		writeJSON(w, http.StatusOK, map[string]any{"claimed": false})
 		return

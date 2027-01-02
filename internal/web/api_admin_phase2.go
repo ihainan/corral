@@ -333,6 +333,20 @@ func (s *Server) buildSecurityPolicyView(ctx context.Context, r *http.Request, p
 	if err != nil {
 		return nil, err
 	}
+	if len(impact.AffectedHosts) > 0 || len(impact.DownstreamHosts) > 0 {
+		affected := make(map[[2]int64]bool, len(impact.AffectedHosts)+len(impact.DownstreamHosts))
+		for _, ref := range impact.AffectedHosts {
+			affected[[2]int64{ref.OwnerID, ref.HostID}] = true
+		}
+		for _, ref := range impact.DownstreamHosts {
+			affected[[2]int64{ref.OwnerID, ref.HostID}] = true
+		}
+		for _, sess := range s.terms.ActiveAll() {
+			if affected[[2]int64{sess.OwnerID, sess.HostID}] {
+				impact.ActiveSessionCount++
+			}
+		}
+	}
 	me := currentUser(r)
 	_, _, _, isSSO, _ := s.store.OIDCLoginOf(ctx, loginHash(r))
 	canRequire := (me != nil && me.TOTP) || isSSO
@@ -369,8 +383,9 @@ func (s *Server) apiAdminGetSecurityPolicy(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) apiAdminPutSecurityPolicy(w http.ResponseWriter, r *http.Request) {
 	var b struct {
-		RequireTOTP         *bool `json:"require_totp"`
-		ForbidSavedPassword *bool `json:"forbid_saved_password"`
+		RequireTOTP              *bool `json:"require_totp"`
+		ForbidSavedPassword      *bool `json:"forbid_saved_password"`
+		DisconnectActiveSessions bool  `json:"disconnect_active_sessions"`
 	}
 	if err := readJSON(r, &b); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
@@ -404,6 +419,30 @@ func (s *Server) apiAdminPutSecurityPolicy(w http.ResponseWriter, r *http.Reques
 			s.forgetHostHerdrInstall(ref.OwnerID, ref.HostID)
 			s.forgetThrough(bg, ref.OwnerID, ref.HostID)
 			s.picks.dropHost(ref.OwnerID, ref.HostID)
+			if s.observer != nil {
+				s.observer.InvalidateHost(ref.OwnerID, ref.HostID)
+			}
+		}
+		for _, ref := range cleared.DownstreamHosts {
+			if s.observer != nil {
+				s.observer.InvalidateHost(ref.OwnerID, ref.HostID)
+			}
+		}
+		if b.DisconnectActiveSessions {
+			affected := make(map[[2]int64]bool, len(cleared.AffectedHosts)+len(cleared.DownstreamHosts))
+			for _, ref := range cleared.AffectedHosts {
+				affected[[2]int64{ref.OwnerID, ref.HostID}] = true
+			}
+			for _, ref := range cleared.DownstreamHosts {
+				affected[[2]int64{ref.OwnerID, ref.HostID}] = true
+			}
+			for _, sess := range s.terms.ActiveAll() {
+				if affected[[2]int64{sess.OwnerID, sess.HostID}] {
+					s.cancelReconnects(sess.OwnerID, sess.HostID)
+					sess.Close("disabled by administrator security policy")
+					cleared.DisconnectedSessions++
+				}
+			}
 		}
 	}
 
@@ -414,6 +453,9 @@ func (s *Server) apiAdminPutSecurityPolicy(w http.ResponseWriter, r *http.Reques
 	if cleared != nil {
 		detail["cleared_hosts"] = cleared.HostsCleared
 		detail["cleared_credentials"] = cleared.CredentialsDeleted
+		if cleared.DisconnectedSessions > 0 {
+			detail["disconnected_sessions"] = cleared.DisconnectedSessions
+		}
 		if len(cleared.JumpHosts) > 0 {
 			names := make([]string, 0, len(cleared.JumpHosts))
 			for _, j := range cleared.JumpHosts {

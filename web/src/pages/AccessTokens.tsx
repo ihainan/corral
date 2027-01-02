@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
-import { KeyRound, Plus } from 'lucide-react'
+import { Copy, KeyRound, Plus, Trash2 } from 'lucide-react'
 import {
   api,
   authGen,
@@ -11,7 +11,7 @@ import {
 } from '../api'
 import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { useSession } from '../app'
-import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, useToast } from '../components/ui'
+import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, MenuLayer, copyText, useToast, type MenuItem } from '../components/ui'
 import { formatDateTime, t } from '../i18n'
 import { shortDateTime, whenText } from './pageText'
 import {
@@ -151,6 +151,7 @@ export function AccessTokensSubpage() {
   const [createOpen, setCreateOpen] = useState(false)
   const [justCreated, setJustCreated] = useState<CreatedPersonalAccessToken | null>(null)
   const [revoking, setRevoking] = useState<PersonalAccessToken | null>(null)
+  const [ctxMenu, setCtxMenu] = useState<{ token: PersonalAccessToken; anchor: DOMRect; trigger: HTMLElement | null } | null>(null)
   const ctlRef = useRef<LoadRetryController | null>(null)
 
   const load = useCallback(() => {
@@ -220,7 +221,19 @@ export function AccessTokensSubpage() {
       ) : (
         <ul className="tokens-list" aria-label={t('tokens.title')}>
           {tokens.map((tok) => (
-            <li key={tok.id} className="tokens-item">
+            <li
+              key={tok.id}
+              className="tokens-item"
+              onContextMenu={(e) => {
+                if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                e.preventDefault()
+                setCtxMenu({
+                  token: tok,
+                  anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                  trigger: e.currentTarget,
+                })
+              }}
+            >
               <div className="tokens-item-top">
                 <div className="tokens-item-title">
                   <span className="tokens-item-name">{tok.name}</span>
@@ -281,6 +294,38 @@ export function AccessTokensSubpage() {
         <TokenCreatedDialog
           created={justCreated}
           onClose={() => setJustCreated(null)}
+        />
+      )}
+
+      {ctxMenu && (
+        <MenuLayer
+          label={ctxMenu.token.name}
+          heading={ctxMenu.token.name}
+          anchor={ctxMenu.anchor}
+          at="point"
+          sheet={false}
+          trigger={() => ctxMenu.trigger}
+          items={[
+            {
+              label: `${t('common.copy')} (${t('tokens.col.prefix')})`,
+              icon: <Copy size={16} />,
+              onSelect: () => {
+                void copyText(ctxMenu.token.prefix).then((ok) => {
+                  if (ok) toast(t('common.copied'))
+                })
+              },
+            },
+            ctxMenu.token.status === 'active'
+              ? {
+                  label: t('tokens.revoke'),
+                  icon: <Trash2 size={16} />,
+                  danger: true,
+                  separator: true,
+                  onSelect: () => setRevoking(ctxMenu.token),
+                }
+              : null,
+          ].filter(Boolean) as MenuItem[]}
+          onClose={() => setCtxMenu(null)}
         />
       )}
 

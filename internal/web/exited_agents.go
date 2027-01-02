@@ -565,6 +565,15 @@ func normalizeExitUnknownReason(r store.ExitedAgent) string {
 
 func exitedRecordToHerdrAgent(r store.ExitedAgent) herdrAgent {
 	thread, bare := codexTitleParts(r.Agent, r.Title, r.Cwd)
+	if isAgyAgent(r.Agent) {
+		agThread, agBare := agyTitleParts(r.Agent, r.Title, r.Cwd)
+		if agThread != "" && thread == "" {
+			thread = agThread
+		}
+		if agBare {
+			bare = true
+		}
+	}
 	if r.ThreadTitle != "" {
 		thread = r.ThreadTitle
 	}
@@ -582,6 +591,7 @@ func exitedRecordToHerdrAgent(r store.ExitedAgent) herdrAgent {
 		Session:           r.AgentSession,
 		Since:             r.ExitedAt,
 		Round:             r.Round,
+		TurnMark:          "exit:" + r.InstanceID,
 		TerminalID:        r.TerminalID,
 		Exited:            true,
 		ExitCode:          cloneIntPtr(r.ExitCode),
@@ -898,6 +908,9 @@ func (m *exitedAgentManager) recordExit(ctx context.Context, in store.ExitedAgen
 	if m == nil || in.InstanceID == "" {
 		return in, false, false
 	}
+	if m.s != nil && in.PaneID != "" && m.s.isIntentionalRestart(in.OwnerID, in.HostID, in.ServerKey, in.PaneID, in.ProcPID) {
+		return in, false, false
+	}
 	nowMs := exitedNow().UnixMilli()
 	if in.ExitedAt <= 0 {
 		in.ExitedAt = nowMs
@@ -1163,6 +1176,9 @@ func (m *exitedAgentManager) recordExit(ctx context.Context, in store.ExitedAgen
 	}
 	if len(evicted) > 0 {
 		m.notifyEvicted(in.OwnerID, in.HostID, evicted)
+	}
+	if persisted && m.s != nil && (result.ExitAbnormal || strings.TrimSpace(result.FailKind) != "") {
+		m.s.recordExitedAgentInboxDelivery(result)
 	}
 	return result, changed, persisted
 }
@@ -1931,6 +1947,7 @@ func (s *Server) apiExitedAgentSeen(w http.ResponseWriter, r *http.Request) {
 	}
 	if marked && rec != nil {
 		s.syncExitedRecordStateToWatchers(u.ID, *rec)
+		s.syncInboxDeliveryReadFromExitedSeen(r.Context(), u.ID, *rec)
 		s.events.NotifyAgentsChanged(u.ID, rec.HostID)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"seen": marked})
@@ -1964,6 +1981,7 @@ func (s *Server) apiExitedAgentUnread(w http.ResponseWriter, r *http.Request) {
 	}
 	if marked && rec != nil {
 		s.syncExitedRecordStateToWatchers(u.ID, *rec)
+		s.syncInboxDeliveryUnreadFromExited(r.Context(), u.ID, *rec)
 		s.events.NotifyAgentsChanged(u.ID, rec.HostID)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"unread": marked})

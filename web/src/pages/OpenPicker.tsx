@@ -1,13 +1,17 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ChevronDown, CornerDownRight, Download, MoreHorizontal, Plus, Search, SquareTerminal, X } from 'lucide-react'
-import { api, type HerdrInstallStatus, type Host, type HostChoices, type OpenChoice } from '../api'
+import { ChevronDown, Copy, CornerDownRight, Download, MoreHorizontal, Plus, Search, SquareTerminal, X } from 'lucide-react'
+import { api, errorText, type HerdrInstallStatus, type Host, type HostChoices, type OpenChoice } from '../api'
 import { joinLabel, relTime, t } from '../i18n'
 import { navigate } from '../router'
 import { usePrefs } from '../prefs'
 import { local } from '../storage'
-import { Dialog, Menu } from '../components/ui'
+import { Dialog, Menu, MenuLayer, copyText, useToast, type MenuItem } from '../components/ui'
 import { AccessTierBadge, AccessTierDetails, type AccessTierContext } from '../components/AccessTierBadge'
-import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
+import { LazyDialogSlot, lazyRetry } from '../components/lazyDialog'
+
+const HerdrInstallDialog = lazyRetry(() =>
+  import('../components/HerdrInstallDialog').then((m) => ({ default: m.HerdrInstallDialog })),
+)
 import { dismissPlainHintHost, hostExperienceLevel, shouldShowPickerHerdrHint, syncHostInstallHintMuted } from '../terminal/accessHint'
 import {
   PICKER_PAGE_SIZE,
@@ -65,6 +69,7 @@ export function OpenPicker(props: {
   const { host, found, syncSeq } = props
   const c = found.choose
   const prefs = usePrefs()
+  const toast = useToast()
   const last = lastChoice(host.id)
   const lastRef = useRef<HTMLButtonElement | null>(null)
   const nameInputRef = useRef<HTMLInputElement | null>(null)
@@ -80,6 +85,14 @@ export function OpenPicker(props: {
   const [herdrSuggestOpen, setHerdrSuggestOpen] = useState(false)
   const [installHerdrOpen, setInstallHerdrOpen] = useState(false)
   const [hostHintsMuted, setHostHintsMuted] = useState(!!host.install_hints_muted)
+  const [ctxMenu, setCtxMenu] = useState<{
+    label: string
+    copyValue: string
+    onOpen: () => void
+    anotherChoice?: OpenChoice | null
+    anchor: DOMRect
+    trigger: HTMLElement | null
+  } | null>(null)
   useEffect(() => {
     setHostHintsMuted(syncHostInstallHintMuted(host.id, !!host.install_hints_muted, syncSeq))
   }, [host.id, host.install_hints_muted, syncSeq])
@@ -251,13 +264,31 @@ export function OpenPicker(props: {
     meta?: string,
     sub?: string,
     rowKey?: string,
-    extra?: { badge?: string; ariaTitle?: string; onFocusKind?: () => void; onBlurKind?: () => void },
+    extra?: { badge?: string; ariaTitle?: string; onFocusKind?: () => void; onBlurKind?: () => void; contextCopyName?: string },
   ) => {
     const isLast = same(last, choice)
     const opening = props.busy && picked?.kind === choice.kind && (choice.kind === 'tmux_new' || choice.kind === 'herdr_new' || (picked.name ?? '') === (choice.name ?? ''))
     const right = opening ? t('hosts.connecting') : isLast ? [meta, t('picker.last')].filter(Boolean).join(' · ') : meta
     return (
-      <li key={rowKey ?? choice.kind + ':' + (choice.name ?? '')}>
+      <li
+        key={rowKey ?? choice.kind + ':' + (choice.name ?? '')}
+        onContextMenu={
+          extra?.contextCopyName
+            ? (e) => {
+                if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                e.preventDefault()
+                e.stopPropagation()
+                setCtxMenu({
+                  label: title,
+                  copyValue: extra.contextCopyName!,
+                  onOpen: () => pickChoice(choice),
+                  anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                  trigger: e.currentTarget.querySelector<HTMLElement>('.pick-item') ?? e.currentTarget,
+                })
+              }
+            : undefined
+        }
+      >
         <button
           type="button"
           className={'pick-item' + (isLast ? ' last' : '')}
@@ -363,6 +394,7 @@ export function OpenPicker(props: {
               onClick={toggleNameInput}
             >
               {t('picker.setName')}
+              <ChevronDown size={13} className={'pick-name-chev' + (showNameInput ? ' is-open' : '')} aria-hidden="true" />
             </button>
           )}
         </div>
@@ -492,7 +524,23 @@ export function OpenPicker(props: {
               const anotherChoice = openAnotherTabChoice(r)
               const mainTitle = r.title || runName || what
               return (
-                <li key={r.id} className={anotherChoice ? 'pick-row-with-menu' : undefined}>
+                <li
+                  key={r.id}
+                  className={anotherChoice ? 'pick-row-with-menu' : undefined}
+                  onContextMenu={(e) => {
+                    if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setCtxMenu({
+                      label: mainTitle,
+                      copyValue: runName || mainTitle,
+                      onOpen: () => navigate('/t/' + r.id),
+                      anotherChoice,
+                      anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                      trigger: e.currentTarget.querySelector<HTMLElement>('.pick-item') ?? e.currentTarget,
+                    })
+                  }}
+                >
                   <button type="button" className="pick-item" disabled={props.busy} onClick={() => navigate('/t/' + r.id)}>
                     <span className="pick-icon">
                       <CornerDownRight size={16} />
@@ -563,6 +611,8 @@ export function OpenPicker(props: {
                 title,
                 sub,
                 s.display_name && s.display_name !== s.name ? s.name : undefined,
+                undefined,
+                { contextCopyName: s.name || title },
               )
             })}
           </ul>
@@ -607,6 +657,7 @@ export function OpenPicker(props: {
                   t(s.windows === 1 ? 'picker.window' : 'picker.windows', { n: s.windows }) + (s.attached ? ' · ' + t('picker.attached') : ''),
                   undefined,
                   s.id ? 'tmux:' + s.id : 'tmux:' + s.name + ':' + idx,
+                  { contextCopyName: s.name },
                 ),
               )}
             </ul>
@@ -632,15 +683,60 @@ export function OpenPicker(props: {
         </p>
       )}
       {installHerdrOpen && (
-        <HerdrInstallDialog
-          hostId={host.id}
-          hostName={host.name}
-          auth={host.auth}
-          hostTarget={`${host.username}@${host.address}`}
-          expectedVersion={host.version}
-          onInstalled={(st) => props.onHerdrInstalled?.(st)}
-          onOpenHerdr={props.onOpenHerdr}
-          onClose={() => setInstallHerdrOpen(false)}
+        <LazyDialogSlot
+          reset={HerdrInstallDialog.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setInstallHerdrOpen(false)
+          }}
+        >
+          <HerdrInstallDialog
+            hostId={host.id}
+            hostName={host.name}
+            auth={host.auth}
+            hostTarget={`${host.username}@${host.address}`}
+            expectedVersion={host.version}
+            onInstalled={(st) => props.onHerdrInstalled?.(st)}
+            onOpenHerdr={props.onOpenHerdr}
+            onClose={() => setInstallHerdrOpen(false)}
+          />
+        </LazyDialogSlot>
+      )}
+      {ctxMenu && (
+        <MenuLayer
+          label={ctxMenu.label}
+          heading={ctxMenu.label}
+          anchor={ctxMenu.anchor}
+          at="point"
+          sheet={false}
+          trigger={() => ctxMenu.trigger}
+          items={[
+            {
+              label: t('hosts.open'),
+              icon: <CornerDownRight size={16} />,
+              disabled: props.busy,
+              onSelect: ctxMenu.onOpen,
+            },
+            ctxMenu.anotherChoice
+              ? {
+                  label: t('picker.openAnotherTab'),
+                  icon: <Plus size={16} />,
+                  disabled: props.busy,
+                  onSelect: () => pickChoice(ctxMenu.anotherChoice!),
+                }
+              : null,
+            {
+              label: t('common.copy'),
+              icon: <Copy size={16} />,
+              separator: true,
+              onSelect: () => {
+                void copyText(ctxMenu.copyValue).then((ok) => {
+                  if (ok) toast(t('common.copied'))
+                })
+              },
+            },
+          ].filter(Boolean) as MenuItem[]}
+          onClose={() => setCtxMenu(null)}
         />
       )}
     </Dialog>

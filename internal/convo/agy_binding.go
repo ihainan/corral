@@ -19,13 +19,19 @@ import (
 // AgyInstanceMatch is the resolved v2 synthetic call-ID binding result for an
 // Antigravity CLI ToolConfirmationModel or AskQuestionModel dialog.
 type AgyInstanceMatch struct {
-	Status     InstanceStatus
-	CallID     string // deterministic synthetic agy:<stepIndex>:<callIdx>:<toolName>:<hash16>
-	ToolName   string
-	Command    string
-	CWD        string
-	Asks       []Ask
-	Candidates []AgyPendingCandidate
+	Status             InstanceStatus
+	CallID             string // deterministic synthetic agy:<stepIndex>:<callIdx>:<toolName>:<hash16>
+	ToolName           string
+	Command            string
+	CWD                string
+	Description        string
+	BypassSandbox      bool
+	ToolInput          json.RawMessage
+	ToolInputTruncated bool
+	QuestionCur        int
+	QuestionTotal      int
+	Asks               []Ask
+	Candidates         []AgyPendingCandidate
 }
 
 // AgyDialogMeta captures agy-specific dialog metadata parsed from the active
@@ -49,8 +55,8 @@ var (
 	agyExpandedScrollCmdRe   = regexp.MustCompile(`(?i)\bscroll Full Command\b`)
 	agyExpandedFullCmdLineRe = regexp.MustCompile(`(?i)\bFull Command:\s*\(\d+[–-]\d+\s+of\s+\d+\s+lines\)`)
 
-	agyYourAnswerRe     = regexp.MustCompile(`(?i)^[ \t]*(?:[│|][ \t]*)?Your answer:[ \t]*$`)
-	agyAmendInputLineRe = regexp.MustCompile(`^[ \t]*(?:[│|][ \t]*)?[>❯›](?:[ \t].*)?$`)
+	agyYourAnswerRe     = regexp.MustCompile(`(?i)^[\s│┃║|]*Your answer:(?:[ \t]*[│┃║])*[ \t]*$`)
+	agyAmendInputLineRe = regexp.MustCompile(`^[\s│┃║|]*[>❯›](?:[ \t].*)?$`)
 	agyEnterSubmitRe    = regexp.MustCompile(`(?i)\benter\s+(?:to\s+)?submit\b`)
 	agyEnterConfirmRe   = regexp.MustCompile(`(?i)\benter\s+(?:to\s+)?confirm\b`)
 
@@ -78,7 +84,7 @@ var (
 	agySecAdminElevRe     = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?Allow administrator elevation\?\s*$`)
 
 	// Positive AskQuestionModel headers & cues verified in agy 1.6.1.
-	agyQuestionFractionHeaderRe = regexp.MustCompile(`(?i)^[ \t]*(?:─+[ \t]+)?Question[ \t]+(\d+)\s*/\s*(\d+)(?:[ \t]*:[ \t]*(.*))?$`)
+	agyQuestionFractionHeaderRe = regexp.MustCompile(`(?i)^[ \t]*(?:─+[ \t]+)?Question[ \t]+(\d+)\s*/\s*(\d+)(?:[ \t]+─+|[ \t]*:[ \t]*(.*))?[ \t]*$`)
 	agyQuestionRuleHeaderRe     = regexp.MustCompile(`(?i)^[ \t]*(?:─+[ \t]+)?Question(?:[ \t]+─+|[ \t]*:.*)?[ \t]*$`)
 	agyAskFooterCueRe           = regexp.MustCompile(`(?i)\b(?:space\s+(?:to\s+)?toggle|submit\s+all|esc\s+(?:to\s+)?(?:skip|later)|←\s*back|→\s*next)\b`)
 
@@ -116,6 +122,99 @@ func agyLeadSpaceCount(unboxed string) int {
 	return n
 }
 
+func agyTrailSpaceCount(unboxed string) int {
+	n := 0
+	runes := []rune(unboxed)
+	for i := len(runes) - 1; i >= 0; i-- {
+		if runes[i] == ' ' {
+			n++
+		} else if runes[i] == '\t' {
+			n += 2
+		} else {
+			break
+		}
+	}
+	return n
+}
+
+func agyIsCenteredInBox(raw, unboxed string) bool {
+	if unboxed == raw {
+		return false
+	}
+	lead := agyLeadSpaceCount(unboxed)
+	trail := agyTrailSpaceCount(unboxed)
+	if lead < 2 || trail < 2 {
+		return false
+	}
+	diff := lead - trail
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff <= 2
+}
+
+// agyBoxPaddingAllowed reports whether a boxed line (unboxed != raw) has
+// leading spaces consistent with dialog box inner padding (up to 3 spaces) or
+// horizontal centering inside the box.
+func agyBoxPaddingAllowed(raw, unboxed string) bool {
+	lead := agyLeadSpaceCount(unboxed)
+	if lead <= 1 {
+		return true
+	}
+	if unboxed == raw {
+		return false
+	}
+	if lead <= 3 {
+		return true
+	}
+	return agyIsCenteredInBox(raw, unboxed)
+}
+
+// agyUniformBoxLeadSpaces returns the minimum leading space count across
+// non-empty boxed content lines in rawLines (0 when no boxed lines are
+// present), used to discount uniform inner box padding when checking relative
+// indentation inside a bordered dialog.
+func agyUniformBoxLeadSpaces(rawLines []string) int {
+	minLead := -1
+	for _, raw := range rawLines {
+		unboxed := stripBoxBorders(raw)
+		if unboxed == raw {
+			continue
+		}
+		if strings.TrimSpace(unboxed) == "" || IsDecorativeLine(raw) || IsBoxLine(raw) {
+			continue
+		}
+		lead := agyLeadSpaceCount(unboxed)
+		if minLead < 0 || lead < minLead {
+			minLead = lead
+		}
+	}
+	if minLead < 0 {
+		return 0
+	}
+	return minLead
+}
+
+func agyStripLeadSpaces(s string, maxSpaces int) string {
+	if maxSpaces <= 0 {
+		return s
+	}
+	rem := maxSpaces
+	i := 0
+	for i < len(s) && rem > 0 {
+		if s[i] == ' ' {
+			i++
+			rem--
+		} else if s[i] == '\t' && rem >= 2 {
+			i++
+			rem -= 2
+		} else {
+			break
+		}
+	}
+	return s[i:]
+}
+
 func agyIsHeaderReflowCandidate(raw string) (string, bool) {
 	if isMenuTurnBoundary(raw) || strings.HasPrefix(raw, "• ") || strings.HasPrefix(raw, "■ ") {
 		return "", false
@@ -127,7 +226,7 @@ func agyIsHeaderReflowCandidate(raw string) (string, bool) {
 		return "", false
 	}
 	unboxed := stripBoxBorders(raw)
-	if agyLeadSpaceCount(unboxed) > 1 {
+	if !agyBoxPaddingAllowed(raw, unboxed) {
 		return "", false
 	}
 	t := strings.TrimSpace(unboxed)
@@ -815,7 +914,6 @@ func agyDialogSubjectSlice(lines []string, top int) (int, []string) {
 	seenContent := false
 	for i := top - 1; i >= 0; i-- {
 		l := lines[i]
-		trimmed := strings.TrimSpace(l)
 		if IsBoxBotLine(l) {
 			boxDepth++
 			continue
@@ -840,13 +938,15 @@ func agyDialogSubjectSlice(lines []string, top int) (int, []string) {
 			}
 			continue
 		}
+		unboxed := stripBoxBorders(l)
+		unboxedTrim := strings.TrimSpace(unboxed)
 		// Keep AskQuestion titled rules (e.g. "── Question ──" / "── Question 1/2 ──")
 		// inside the active dialog subject.
-		if agyQuestionRuleHeaderRe.MatchString(trimmed) || agyQuestionFractionHeaderRe.MatchString(trimmed) {
+		if agyQuestionRuleHeaderRe.MatchString(unboxedTrim) || agyQuestionFractionHeaderRe.MatchString(unboxedTrim) {
 			seenContent = true
 			continue
 		}
-		if !indented && IsSolidRuleLine(l) {
+		if !indented && (IsSolidRuleLine(l) || (unboxed != l && IsSolidRuleLine(unboxed))) {
 			if seenContent {
 				if isRuleInsideHeredoc(lines, i, top, 0) {
 					continue
@@ -857,29 +957,18 @@ func agyDialogSubjectSlice(lines []string, top int) (int, []string) {
 			}
 			continue
 		}
-		if seenContent && !isAgyDiffBodyLine(l, trimmed) &&
-			(menuNumberedRowRe.MatchString(l) || menuSubmitRowRe.MatchString(l) || isAgyFooterLine(l) || IsAskKeyHintLine(trimmed) || isCompleteMenuFooter(trimmed)) {
+		if seenContent && !isAgyDiffBodyLine(l, unboxedTrim) &&
+			(menuNumberedRowRe.MatchString(l) || menuSubmitRowRe.MatchString(l) || isAgyFooterLine(l) || IsAskKeyHintLine(unboxedTrim) || isCompleteMenuFooter(unboxedTrim)) {
 			if !isRuleInsideHeredoc(lines, i, top, 0) {
 				bound = i + 1
 				break
 			}
 		}
-		if trimmed == "" || IsDecorativeLine(l) || IsBoxLine(l) || menuSpinnerLineRe.MatchString(trimmed) {
+		if unboxedTrim == "" || IsDecorativeLine(l) || IsBoxLine(l) || menuSpinnerLineRe.MatchString(unboxedTrim) {
 			continue
 		}
-		unboxed := stripBoxBorders(l)
-		clean := strings.TrimSpace(unboxed)
-		leadSpaces := 0
-		for _, r := range unboxed {
-			if r == ' ' {
-				leadSpaces++
-			} else if r == '\t' {
-				leadSpaces += 2
-			} else {
-				break
-			}
-		}
-		if permHeadIdx < 0 && leadSpaces <= 1 && !isRuleInsideHeredoc(lines, i, top, 0) {
+		clean := unboxedTrim
+		if permHeadIdx < 0 && agyBoxPaddingAllowed(l, unboxed) && !isRuleInsideHeredoc(lines, i, top, 0) {
 			if menuPromptHeaderRe.MatchString(clean) {
 				permHeadIdx = i
 				hasPreviewBelowHead = seenContent
@@ -1048,10 +1137,6 @@ func agySubjectFromLines(lines []string) string {
 	}
 	out := make([]string, 0, len(lines))
 	for _, l := range lines {
-		trimmed := strings.TrimSpace(l)
-		if trimmed == "" || IsDecorativeLine(l) || IsBoxLine(l) || menuSpinnerLineRe.MatchString(trimmed) {
-			continue
-		}
 		clean := stripBoxBorders(l)
 		clean = menuBlinkingMarkRe.ReplaceAllString(clean, "${1} ")
 		t := strings.TrimSpace(clean)
@@ -1062,9 +1147,13 @@ func agySubjectFromLines(lines []string) string {
 			out = append(out, t)
 			continue
 		}
+		trimmed := strings.TrimSpace(l)
+		if trimmed == "" || IsDecorativeLine(l) || IsBoxLine(l) || menuSpinnerLineRe.MatchString(t) {
+			continue
+		}
 		// Only strip Unicode box-drawing chrome — NEVER trim ASCII '|' so
 		// wrapped shell pipe commands (e.g. "echo ready |\n./deploy.sh") stay intact.
-		if stripped := strings.Trim(t, " \t│╭╮╰╯─━┌┐└┘├┤"); stripped != "" {
+		if stripped := strings.Trim(t, " \t│┃║╭╮╰╯─━═┌┐└┘╔╗╚╝├┤┣┫╠╣"); stripped != "" {
 			out = append(out, stripped)
 		}
 	}
@@ -1497,18 +1586,24 @@ func isAgyWriteInDigitAction(rd DialogReadiness, keys []string) bool {
 }
 
 type agyTrackedCall struct {
-	synthID    string
-	stepIdx    int
-	callIdx    int
-	rawName    string
-	toolName   string
-	mcpServer  string
-	mcpTool    string
-	fileTarget string
-	cmd        string
-	cwd        string
-	asks       []Ask
-	complete   bool
+	synthID            string
+	stepIdx            int
+	callIdx            int
+	rawName            string
+	toolName           string
+	mcpServer          string
+	mcpTool            string
+	fileTarget         string
+	cmd                string
+	cwd                string
+	rawArgs            json.RawMessage
+	argsDigest         string
+	description        string
+	bypassSandbox      bool
+	toolInput          json.RawMessage
+	toolInputTruncated bool
+	asks               []Ask
+	complete           bool
 }
 
 func agyExtractCallTargets(tc agyToolCall, mappedName string) (mcpServer, mcpTool, fileTarget string) {
@@ -1555,7 +1650,7 @@ func AgyCallScope(sid, logPath string) string {
 	return lp
 }
 
-func agySynthesizeCallID(scope string, stepIdx, callIdx int, rawName, toolName, cmd string, asks []Ask) string {
+func agySynthesizeCallID(scope string, stepIdx, callIdx int, rawName, toolName, cmd string, asks []Ask, rawArgs json.RawMessage) string {
 	cleanTool := agySanitizeIDPartRe.ReplaceAllString(strings.TrimSpace(toolName), "_")
 	cleanTool = strings.Trim(cleanTool, "_")
 	if cleanTool == "" {
@@ -1575,6 +1670,9 @@ func agySynthesizeCallID(scope string, stepIdx, callIdx int, rawName, toolName, 
 		rawCanon = strings.ToLower(cleanTool)
 	}
 	hashInput := rawCanon + "\x00" + payload
+	if argsDigest := agyCanonicalArgsDigest(rawArgs); argsDigest != "" {
+		hashInput += "\x00" + argsDigest
+	}
 	if sc := strings.TrimSpace(scope); sc != "" {
 		hashInput = sc + "\x00" + hashInput
 	}
@@ -1584,9 +1682,54 @@ func agySynthesizeCallID(scope string, stepIdx, callIdx int, rawName, toolName, 
 }
 
 type agyTranscriptPendingState struct {
-	pending   []agyTrackedCall
-	answered  map[string]bool
-	sawMalBad bool
+	pending                  []agyTrackedCall
+	answered                 map[string]bool
+	turnStepIdx              int
+	turnCalls                []agyTrackedCall
+	hadAmbiguousMultiGeneric bool
+	sawMalBad                bool
+}
+
+// LatestAgyPlannerStepIndex returns the latest active PLANNER_RESPONSE
+// step_index and its tool-call count from transcript_full.jsonl tail bytes.
+// Returns (0, 0) when malformed, absent, or terminated by USER_INPUT / ERROR_MESSAGE.
+func LatestAgyPlannerStepIndex(raw []byte) (stepIdx int, callCount int) {
+	lines := bytes.Split(raw, []byte("\n"))
+	sawPlanner := false
+	for i, line := range lines {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		var r agyRow
+		if json.Unmarshal(line, &r) != nil || r.Type == "" {
+			if i == 0 && !sawPlanner {
+				continue
+			}
+			if sawPlanner {
+				return 0, 0
+			}
+			continue
+		}
+		switch r.Type {
+		case "USER_INPUT":
+			if !strings.Contains(r.Content, "<USER_REQUEST>") && strings.Contains(r.Content, "<SYSTEM_MESSAGE>") {
+				continue
+			}
+			stepIdx, callCount = 0, 0
+		case "ERROR_MESSAGE":
+			stepIdx, callCount = 0, 0
+		case "PLANNER_RESPONSE":
+			sawPlanner = true
+			if r.StepIndex > 0 && len(r.ToolCalls) > 0 {
+				stepIdx = r.StepIndex
+				callCount = len(r.ToolCalls)
+			} else {
+				stepIdx, callCount = 0, 0
+			}
+		}
+	}
+	return stepIdx, callCount
 }
 
 func parseAgyTranscriptPending(raw []byte, scope string) agyTranscriptPendingState {
@@ -1608,6 +1751,8 @@ func parseAgyTranscriptPending(raw []byte, scope string) agyTranscriptPendingSta
 			}
 			if sawPlanner {
 				st.pending = nil
+				st.turnStepIdx = 0
+				st.turnCalls = nil
 				st.sawMalBad = true
 				return st
 			}
@@ -1622,11 +1767,17 @@ func parseAgyTranscriptPending(raw []byte, scope string) agyTranscriptPendingSta
 				st.answered[p.synthID] = true
 			}
 			st.pending = nil
+			st.turnStepIdx = 0
+			st.turnCalls = nil
+			st.hadAmbiguousMultiGeneric = false
 		case "ERROR_MESSAGE":
 			for _, p := range st.pending {
 				st.answered[p.synthID] = true
 			}
 			st.pending = nil
+			st.turnStepIdx = 0
+			st.turnCalls = nil
+			st.hadAmbiguousMultiGeneric = false
 		case "PLANNER_RESPONSE":
 			sawPlanner = true
 			plannerOrdinal++
@@ -1635,49 +1786,65 @@ func parseAgyTranscriptPending(raw []byte, scope string) agyTranscriptPendingSta
 				stepIdx = plannerOrdinal
 			}
 			st.pending = nil
+			st.turnStepIdx = 0
+			st.turnCalls = nil
+			st.hadAmbiguousMultiGeneric = false
 			if len(r.ToolCalls) > 0 {
 				st.pending = make([]agyTrackedCall, 0, len(r.ToolCalls))
 				for idx, tc := range r.ToolCalls {
 					tn, cmd, cwd, asks, complete := agyExtractPendingCall(tc)
 					mcpSrv, mcpTool, fileTarget := agyExtractCallTargets(tc, tn)
+					toolInput, toolInputTruncated, bypassSandbox, desc := agyNormalizeStructuredToolInput(tc, tn, cmd, cwd)
 					synthKey := tc.Name
 					if mcpSrv != "" || mcpTool != "" {
 						synthKey = tc.Name + "\x00" + mcpSrv + "\x00" + mcpTool
 					}
-					synthID := agySynthesizeCallID(scope, stepIdx, idx, synthKey, tn, cmd, asks)
+					synthID := agySynthesizeCallID(scope, stepIdx, idx, synthKey, tn, cmd, asks, tc.Args)
 					st.pending = append(st.pending, agyTrackedCall{
-						synthID:    synthID,
-						stepIdx:    stepIdx,
-						callIdx:    idx,
-						rawName:    tc.Name,
-						toolName:   tn,
-						mcpServer:  mcpSrv,
-						mcpTool:    mcpTool,
-						fileTarget: fileTarget,
-						cmd:        cmd,
-						cwd:        cwd,
-						asks:       asks,
-						complete:   complete,
+						synthID:            synthID,
+						stepIdx:            stepIdx,
+						callIdx:            idx,
+						rawName:            tc.Name,
+						toolName:           tn,
+						mcpServer:          mcpSrv,
+						mcpTool:            mcpTool,
+						fileTarget:         fileTarget,
+						cmd:                cmd,
+						cwd:                cwd,
+						rawArgs:            tc.Args,
+						argsDigest:         agyCanonicalArgsDigest(tc.Args),
+						description:        desc,
+						bypassSandbox:      bypassSandbox,
+						toolInput:          toolInput,
+						toolInputTruncated: toolInputTruncated,
+						asks:               asks,
+						complete:           complete,
 					})
 				}
+				if r.StepIndex > 0 {
+					st.turnStepIdx = r.StepIndex
+				}
+				st.turnCalls = append([]agyTrackedCall(nil), st.pending...)
 			}
 		case "GENERIC":
 			if len(st.pending) > 1 {
 				body := agyStripTimestamps(r.Content)
-				if named := agyErrorNamedTool(r, body); named != "" && st.pending[0].rawName != named {
-					matched := false
-					for idx := 1; idx < len(st.pending); idx++ {
+				if named := agyErrorNamedTool(r, body); named != "" {
+					matchIdx := -1
+					matchCount := 0
+					for idx := range st.pending {
 						if st.pending[idx].rawName == named {
-							st.answered[st.pending[idx].synthID] = true
-							st.pending = append(st.pending[:idx], st.pending[idx+1:]...)
-							matched = true
-							break
+							matchIdx = idx
+							matchCount++
 						}
 					}
-					if matched {
+					if matchCount == 1 && matchIdx >= 0 {
+						st.answered[st.pending[matchIdx].synthID] = true
+						st.pending = append(st.pending[:matchIdx], st.pending[matchIdx+1:]...)
 						continue
 					}
 				}
+				st.hadAmbiguousMultiGeneric = true
 			}
 			if len(st.pending) > 0 {
 				st.answered[st.pending[0].synthID] = true
@@ -1686,6 +1853,108 @@ func parseAgyTranscriptPending(raw []byte, scope string) agyTranscriptPendingSta
 		}
 	}
 	return st
+}
+
+// applyAgyDBTurnSteps reconciles transcript pending state with authoritative
+// read-only SQLite step_type=15 / step_type=132 rows for the latest turn.
+// Returns a map from synthID -> DB status for matched calls (nil when unused).
+func applyAgyDBTurnSteps(st *agyTranscriptPendingState, dbSteps *AgyDBTurnSteps) map[string]int {
+	if st == nil || dbSteps == nil || st.sawMalBad || len(st.turnCalls) == 0 || st.turnStepIdx <= 0 || dbSteps.PlannerStepIdx != st.turnStepIdx {
+		return nil
+	}
+	if len(dbSteps.ToolExecs) == 0 {
+		return nil
+	}
+	usedExec := make([]bool, len(dbSteps.ToolExecs))
+	matched := make([]bool, len(st.turnCalls))
+	dbStatus := make(map[string]int, len(st.turnCalls))
+	matchedCount := 0
+
+	// Pass 1: native call_id match via step_type=15 f20.f7[callIdx].f1 == step_type=132 f5.f4.f1.
+	if len(dbSteps.PlannerCalls) > 0 {
+		for i, tc := range st.turnCalls {
+			if tc.callIdx < 0 || tc.callIdx >= len(dbSteps.PlannerCalls) {
+				continue
+			}
+			pcall := dbSteps.PlannerCalls[tc.callIdx]
+			if pcall.CallID == "" {
+				continue
+			}
+			if pcall.RawName != "" && pcall.RawName != tc.rawName {
+				continue
+			}
+			for j, ex := range dbSteps.ToolExecs {
+				if usedExec[j] || ex.CallID == "" {
+					continue
+				}
+				if ex.CallID == pcall.CallID {
+					usedExec[j] = true
+					matched[i] = true
+					dbStatus[tc.synthID] = ex.Status
+					matchedCount++
+					break
+				}
+			}
+		}
+	}
+
+	// Pass 2: fallback exact (rawName, canonicalArgsDigest) in ordinal order.
+	for i, tc := range st.turnCalls {
+		if matched[i] || tc.rawName == "" || tc.argsDigest == "" {
+			continue
+		}
+		for j, ex := range dbSteps.ToolExecs {
+			if usedExec[j] {
+				continue
+			}
+			if ex.RawName == tc.rawName && ex.ArgsDigest != "" && ex.ArgsDigest == tc.argsDigest {
+				usedExec[j] = true
+				matched[i] = true
+				dbStatus[tc.synthID] = ex.Status
+				matchedCount++
+				break
+			}
+		}
+	}
+
+	if matchedCount == 0 {
+		return nil
+	}
+
+	if matchedCount == len(st.turnCalls) {
+		// All tool calls in the turn matched a DB step_type=132 row: DB step
+		// status is authoritative over blind FIFO GENERIC consumption.
+		st.hadAmbiguousMultiGeneric = false
+		newPending := make([]agyTrackedCall, 0, len(st.turnCalls))
+		for _, tc := range st.turnCalls {
+			delete(st.answered, tc.synthID)
+			if agyDBStepIsTerminal(dbStatus[tc.synthID]) {
+				st.answered[tc.synthID] = true
+			} else {
+				newPending = append(newPending, tc)
+			}
+		}
+		st.pending = newPending
+		return dbStatus
+	}
+
+	// Partial match: positively mark any call with terminal DB status as answered
+	// and remove it from st.pending.
+	for _, tc := range st.turnCalls {
+		if status, ok := dbStatus[tc.synthID]; ok && agyDBStepIsTerminal(status) {
+			st.answered[tc.synthID] = true
+		}
+	}
+	if len(st.pending) > 0 {
+		kept := make([]agyTrackedCall, 0, len(st.pending))
+		for _, tc := range st.pending {
+			if !st.answered[tc.synthID] {
+				kept = append(kept, tc)
+			}
+		}
+		st.pending = kept
+	}
+	return dbStatus
 }
 
 func agyPendingCandidates(pending []agyTrackedCall) []AgyPendingCandidate {
@@ -1698,9 +1967,11 @@ func agyPendingCandidates(pending []agyTrackedCall) []AgyPendingCandidate {
 			continue
 		}
 		cands = append(cands, AgyPendingCandidate{
-			ToolName: tc.toolName,
-			Command:  tc.cmd,
-			CWD:      tc.cwd,
+			ToolName:      tc.toolName,
+			Command:       tc.cmd,
+			CWD:           tc.cwd,
+			Description:   tc.description,
+			BypassSandbox: tc.bypassSandbox,
 		})
 	}
 	return cands
@@ -1769,6 +2040,17 @@ func isAgyStatFilenameToken(p string) bool {
 
 func agySubjectPreviewLines(subject string) (cmdLines, explicitPaths, loosePaths, questionLines []string, hasCmdLabel bool) {
 	rawLines := strings.Split(subject, "\n")
+	boxPad := agyUniformBoxLeadSpaces(rawLines)
+	lineIsIndented := func(raw, unboxed string) bool {
+		rel := unboxed
+		if unboxed != raw {
+			if agyIsCenteredInBox(raw, unboxed) {
+				return false
+			}
+			rel = agyStripLeadSpaces(unboxed, boxPad)
+		}
+		return strings.HasPrefix(rel, "  ") || strings.HasPrefix(rel, "\t")
+	}
 
 	// Locate the first structural command label ("Requesting permission for:",
 	// "Full command:", or "Command:"). When present, command preview lines MUST
@@ -1785,7 +2067,7 @@ func agySubjectPreviewLines(subject string) (cmdLines, explicitPaths, loosePaths
 		if t == "" || IsDecorativeLine(raw) {
 			continue
 		}
-		isIndented := strings.HasPrefix(unboxed, "  ") || strings.HasPrefix(unboxed, "\t")
+		isIndented := lineIsIndented(raw, unboxed)
 		if !isIndented {
 			if cat, _, span, ok := MatchAgyDialogHeaderAt(rawLines, i); ok {
 				if cat == "command" {
@@ -1836,7 +2118,7 @@ func agySubjectPreviewLines(subject string) (cmdLines, explicitPaths, loosePaths
 			}
 			continue
 		}
-		isIndented := strings.HasPrefix(unboxed, "  ") || strings.HasPrefix(unboxed, "\t")
+		isIndented := lineIsIndented(raw, unboxed)
 		if isCmdDialog && cmdLabelIdx >= 0 && i > cmdLabelIdx && inCmdSection {
 			if !isIndented && (agyPermCmdHeaderRe.MatchString(t) || agyPermGenericHeaderRe.MatchString(t) ||
 				agyPermEditHeaderRe.MatchString(t) || agyPermAccessHeaderRe.MatchString(t) ||
@@ -2861,7 +3143,7 @@ func agyCallMatchesScreenPreview(cand agyTrackedCall, rd DialogReadiness, strict
 		return false
 	}
 	subj := agyMenuRawSubject(rd.Menu)
-	_, permCat, _, _, _ := agyClassifySubject(subj, rd.Menu.Footer, rd.Menu, rd.AgyWriteInActive)
+	_, permCat, _, qCur, qTotal := agyClassifySubject(subj, rd.Menu.Footer, rd.Menu, rd.AgyWriteInActive)
 	switch permCat {
 	case "conflict":
 		return false
@@ -2875,6 +3157,30 @@ func agyCallMatchesScreenPreview(cand agyTrackedCall, rd DialogReadiness, strict
 	cmdLines, explicitPaths, loosePaths, qLines, hasCmdLabel := agySubjectPreviewLines(subj)
 	switch {
 	case isAgyQuestionToolName(cand.toolName):
+		if len(cand.asks) > 0 {
+			if qTotal > 0 && qTotal != len(cand.asks) {
+				return false
+			}
+			if qCur > len(cand.asks) {
+				return false
+			}
+			if qCur >= 1 && qCur <= len(cand.asks) {
+				qPreview := strings.Join(qLines, " ")
+				if strings.TrimSpace(qPreview) == "" {
+					return !strict
+				}
+				targetQ := cand.asks[qCur-1].Question
+				if agyTextMatchesCandidatePreview(qPreview, targetQ, strict) {
+					return true
+				}
+				for _, ql := range qLines {
+					if len([]rune(strings.TrimSpace(ql))) >= 4 && agyTextMatchesCandidatePreview(ql, targetQ, strict) {
+						return true
+					}
+				}
+				return false
+			}
+		}
 		qPreview := strings.Join(qLines, " ")
 		if strings.TrimSpace(qPreview) == "" {
 			return !strict
@@ -2965,8 +3271,40 @@ func ResolveAgyCallV2(raw []byte, rawScreen string) (AgyInstanceMatch, DialogRea
 	return ResolveAgyCallV2Scoped(raw, "", rawScreen)
 }
 
+func agyMatchFromTrackedCall(cand agyTrackedCall, candidates []AgyPendingCandidate, isAsk bool, qCur, qTotal int) AgyInstanceMatch {
+	m := AgyInstanceMatch{
+		Status:             InstanceOK,
+		CallID:             cand.synthID,
+		ToolName:           cand.toolName,
+		Command:            cand.cmd,
+		CWD:                cand.cwd,
+		Description:        cand.description,
+		BypassSandbox:      cand.bypassSandbox,
+		ToolInput:          cand.toolInput,
+		ToolInputTruncated: cand.toolInputTruncated,
+		Asks:               cand.asks,
+		Candidates:         candidates,
+	}
+	if isAsk || isAgyQuestionToolName(cand.toolName) {
+		if len(cand.asks) == 1 && qCur == 0 && qTotal == 0 {
+			qCur, qTotal = 1, 1
+		}
+		m.QuestionCur = qCur
+		m.QuestionTotal = qTotal
+	}
+	return m
+}
+
 // ResolveAgyCallV2Scoped resolves a deterministic session-scoped synthetic V2
 // call_id for a ready Antigravity CLI dialog from transcript_full.jsonl tail bytes.
+func ResolveAgyCallV2Scoped(raw []byte, scope, rawScreen string) (AgyInstanceMatch, DialogReadiness) {
+	return ResolveAgyCallV2WithDB(raw, scope, rawScreen, nil)
+}
+
+// ResolveAgyCallV2WithDB resolves a deterministic session-scoped synthetic V2
+// call_id for a ready Antigravity CLI dialog, optionally consulting read-only
+// SQLite step_type=15 / step_type=132 rows to disambiguate concurrent multi-call
+// turns and out-of-order completions.
 //
 // Fail-closed contract:
 //   - Non-ready dialog, WorkspaceTrustModel, or non-tool dialog -> InstanceNotFound.
@@ -2974,11 +3312,17 @@ func ResolveAgyCallV2(raw []byte, rawScreen string) (AgyInstanceMatch, DialogRea
 //   - Single pending call: must be complete, compatible with dialog kind/category,
 //     and non-contradicting with any visible screen preview (and for url_access /
 //     tool_call / remote_debugging, or whenever explicit paths are extracted,
-//     MUST have positive preview evidence) -> InstanceOK.
-//   - Multiple pending calls: binds ONLY when strictly 1 compatible complete
-//     candidate positively and uniquely matches the concrete screen preview;
-//     otherwise fails closed with InstanceAmbiguous and returns Candidates.
-func ResolveAgyCallV2Scoped(raw []byte, scope, rawScreen string) (AgyInstanceMatch, DialogReadiness) {
+//     MUST have positive preview evidence) -> InstanceOK. If an earlier unnamed
+//     multi-call GENERIC completion was not reconciled by full DB matches, also
+//     fail closed whenever >1 non-DB-terminal compatible turn calls exist unless
+//     strictly st.pending[0] uniquely passes strict preview matching.
+//   - Multiple pending calls: when dbSteps identifies WAITING (status=9)
+//     compatible candidates, only excludes candidates with a KNOWN non-WAITING
+//     DB status (unknown DB status stays eligible); binds via DB status alone
+//     ONLY when knownWaitingCount == 1 && len(eligible) == 1; otherwise requires
+//     strictly 1 compatible complete candidate uniquely matching the concrete
+//     screen preview; else fails closed with InstanceAmbiguous and Candidates.
+func ResolveAgyCallV2WithDB(raw []byte, scope, rawScreen string, dbSteps *AgyDBTurnSteps) (AgyInstanceMatch, DialogReadiness) {
 	rd := CheckDialogReady("agy", rawScreen)
 	if !rd.Ready {
 		return AgyInstanceMatch{Status: InstanceNotFound}, rd
@@ -2992,34 +3336,89 @@ func ResolveAgyCallV2Scoped(raw []byte, scope, rawScreen string) (AgyInstanceMat
 		return AgyInstanceMatch{Status: InstanceNotFound}, rd
 	}
 	st := parseAgyTranscriptPending(raw, scope)
-	if st.sawMalBad || len(st.pending) == 0 {
+	if st.sawMalBad {
 		return AgyInstanceMatch{Status: InstanceNotFound}, rd
 	}
-	_, permCat, _, _, _ := agyClassifySubject(agyMenuRawSubject(rd.Menu), rd.Menu.Footer, rd.Menu, rd.AgyWriteInActive)
+	dbStatus := applyAgyDBTurnSteps(&st, dbSteps)
+	if len(st.pending) == 0 {
+		return AgyInstanceMatch{Status: InstanceNotFound}, rd
+	}
+	_, permCat, isAsk, qCur, qTotal := agyClassifySubject(agyMenuRawSubject(rd.Menu), rd.Menu.Footer, rd.Menu, rd.AgyWriteInActive)
 	if permCat == "conflict" {
 		return AgyInstanceMatch{Status: InstanceNotFound}, rd
 	}
+	strictSingle := isAgyStrictEvidenceCategory(permCat)
+
+	// When an earlier unnamed multi-call GENERIC completion was not reconciled
+	// by full DB matches, blind FIFO may have popped the wrong call even when
+	// len(st.pending) > 1 (e.g. 3-way concurrent calls). Evaluate all
+	// non-known-non-WAITING compatible calls from st.turnCalls uniformly and
+	// require a strictly unique preview match that is also in st.pending.
+	if st.hadAmbiguousMultiGeneric {
+		pendingSet := make(map[string]bool, len(st.pending))
+		for _, p := range st.pending {
+			pendingSet[p.synthID] = true
+		}
+		var nonTermTurnCompat []agyTrackedCall
+		for _, tc := range st.turnCalls {
+			if status, ok := dbStatus[tc.synthID]; ok && status != AgyStepStatusWaiting {
+				continue
+			}
+			if AgyToolCompatibleWithDialog(tc.toolName, rd) {
+				nonTermTurnCompat = append(nonTermTurnCompat, tc)
+			}
+		}
+		if len(nonTermTurnCompat) == 0 {
+			var cands []AgyPendingCandidate
+			if len(st.pending) > 1 {
+				cands = agyPendingCandidates(st.pending)
+			}
+			return AgyInstanceMatch{
+				Status:     InstanceNotFound,
+				Candidates: cands,
+			}, rd
+		}
+		if len(nonTermTurnCompat) > 1 {
+			var strictMatches []agyTrackedCall
+			for _, c := range nonTermTurnCompat {
+				if !c.complete {
+					return AgyInstanceMatch{
+						Status:     InstanceAmbiguous,
+						Candidates: agyPendingCandidates(nonTermTurnCompat),
+					}, rd
+				}
+				if agyCallMatchesScreenPreview(c, rd, true) {
+					strictMatches = append(strictMatches, c)
+				}
+			}
+			if len(strictMatches) != 1 || !pendingSet[strictMatches[0].synthID] {
+				return AgyInstanceMatch{
+					Status:     InstanceAmbiguous,
+					Candidates: agyPendingCandidates(nonTermTurnCompat),
+				}, rd
+			}
+			return agyMatchFromTrackedCall(strictMatches[0], agyPendingCandidates(nonTermTurnCompat), isAsk, qCur, qTotal), rd
+		}
+		if !pendingSet[nonTermTurnCompat[0].synthID] {
+			return AgyInstanceMatch{
+				Status:     InstanceAmbiguous,
+				Candidates: agyPendingCandidates(nonTermTurnCompat),
+			}, rd
+		}
+	}
+
 	if len(st.pending) == 1 {
 		cand := st.pending[0]
 		if !cand.complete || !AgyToolCompatibleWithDialog(cand.toolName, rd) {
 			return AgyInstanceMatch{Status: InstanceNotFound}, rd
 		}
-		strictSingle := isAgyStrictEvidenceCategory(permCat)
 		if !agyCallMatchesScreenPreview(cand, rd, strictSingle) {
 			return AgyInstanceMatch{Status: InstanceNotFound}, rd
 		}
-		return AgyInstanceMatch{
-			Status:   InstanceOK,
-			CallID:   cand.synthID,
-			ToolName: cand.toolName,
-			Command:  cand.cmd,
-			CWD:      cand.cwd,
-			Asks:     cand.asks,
-		}, rd
+		return agyMatchFromTrackedCall(cand, nil, isAsk, qCur, qTotal), rd
 	}
 
-	// Multiple concurrent pending tool calls: filter by dialog compatibility,
-	// then require a strictly unique positive screen-preview match.
+	// Multiple concurrent pending tool calls: filter by dialog compatibility.
 	var compat []agyTrackedCall
 	for _, c := range st.pending {
 		if AgyToolCompatibleWithDialog(c.toolName, rd) {
@@ -3032,6 +3431,39 @@ func ResolveAgyCallV2Scoped(raw []byte, scope, rawScreen string) (AgyInstanceMat
 			Candidates: agyPendingCandidates(st.pending),
 		}, rd
 	}
+
+	// If DB step status shows at least one compatible candidate in WAITING (9),
+	// exclude ONLY candidates with a KNOWN non-WAITING DB status (e.g. RUNNING=2
+	// or terminal); candidates whose DB status is unknown remain eligible.
+	if len(dbStatus) > 0 {
+		var eligible []agyTrackedCall
+		knownWaitingCount := 0
+		for _, c := range compat {
+			status, ok := dbStatus[c.synthID]
+			if ok {
+				if status == AgyStepStatusWaiting {
+					eligible = append(eligible, c)
+					knownWaitingCount++
+				}
+			} else {
+				eligible = append(eligible, c)
+			}
+		}
+		if knownWaitingCount == 1 && len(eligible) == 1 {
+			cand := eligible[0]
+			if !cand.complete || !agyCallMatchesScreenPreview(cand, rd, strictSingle) {
+				return AgyInstanceMatch{
+					Status:     InstanceAmbiguous,
+					Candidates: agyPendingCandidates(st.pending),
+				}, rd
+			}
+			return agyMatchFromTrackedCall(cand, agyPendingCandidates(st.pending), isAsk, qCur, qTotal), rd
+		}
+		if knownWaitingCount >= 1 {
+			compat = eligible
+		}
+	}
+
 	var strictMatches []agyTrackedCall
 	for _, c := range compat {
 		if !c.complete {
@@ -3046,16 +3478,7 @@ func ResolveAgyCallV2Scoped(raw []byte, scope, rawScreen string) (AgyInstanceMat
 		}
 	}
 	if len(strictMatches) == 1 {
-		cand := strictMatches[0]
-		return AgyInstanceMatch{
-			Status:     InstanceOK,
-			CallID:     cand.synthID,
-			ToolName:   cand.toolName,
-			Command:    cand.cmd,
-			CWD:        cand.cwd,
-			Asks:       cand.asks,
-			Candidates: agyPendingCandidates(st.pending),
-		}, rd
+		return agyMatchFromTrackedCall(strictMatches[0], agyPendingCandidates(st.pending), isAsk, qCur, qTotal), rd
 	}
 	return AgyInstanceMatch{
 		Status:     InstanceAmbiguous,
@@ -3075,6 +3498,13 @@ func VerifyAgyCallPendingV2(raw []byte, wantCallID, rawScreen string) (AgyInstan
 // (computed under session scope) is still pending and resolves uniquely against
 // the live ready Antigravity CLI screen.
 func VerifyAgyCallPendingV2Scoped(raw []byte, scope, wantCallID, rawScreen string) (AgyInstanceMatch, DialogReadiness) {
+	return VerifyAgyCallPendingV2WithDB(raw, scope, wantCallID, rawScreen, nil)
+}
+
+// VerifyAgyCallPendingV2WithDB confirms before sending keys that wantCallID is
+// still pending (neither answered in transcript nor terminal in dbSteps) and
+// resolves uniquely against the live ready Antigravity CLI screen.
+func VerifyAgyCallPendingV2WithDB(raw []byte, scope, wantCallID, rawScreen string, dbSteps *AgyDBTurnSteps) (AgyInstanceMatch, DialogReadiness) {
 	rd := CheckDialogReady("agy", rawScreen)
 	if wantCallID == "" {
 		return AgyInstanceMatch{Status: InstanceNotFound}, rd
@@ -3087,13 +3517,14 @@ func VerifyAgyCallPendingV2Scoped(raw []byte, scope, wantCallID, rawScreen strin
 	if st.sawMalBad {
 		return AgyInstanceMatch{Status: InstanceNotFound}, rd
 	}
+	applyAgyDBTurnSteps(&st, dbSteps)
 	if st.answered[wantCallID] {
 		return AgyInstanceMatch{
 			Status: InstanceAnswered,
 			CallID: wantCallID,
 		}, rd
 	}
-	match, rd := ResolveAgyCallV2Scoped(raw, scope, rawScreen)
+	match, rd := ResolveAgyCallV2WithDB(raw, scope, rawScreen, dbSteps)
 	if !rd.Ready {
 		return AgyInstanceMatch{Status: InstanceNotFound}, rd
 	}

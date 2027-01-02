@@ -194,7 +194,7 @@ func TestRound6Item5_ClaudeRPCBoundPaneMustMatchLiveClaudeSession(t *testing.T) 
 			}
 		})
 		env.srv.approvalReceiptsEnabled = true
-		env.sess.Persistence = store.PersistTmux
+		env.sess.SetPersistence(store.PersistTmux)
 		env.sess.TmuxSession = "corral-test"
 		env.sess.SetTmuxIdentity("$1", "99", "/tmp/tmux-1000/default")
 		env.srv.cfg = &config.Config{}
@@ -287,7 +287,7 @@ func TestRound6Item5_ClaudeRPCBoundPaneMustMatchLiveClaudeSession(t *testing.T) 
 			}
 		})
 		env.srv.approvalReceiptsEnabled = true
-		env.sess.Persistence = store.PersistHerdr
+		env.sess.SetPersistence(store.PersistHerdr)
 		env.srv.cfg = &config.Config{}
 		env.srv.pending = map[int64]map[*liveSocket]struct{}{}
 		env.srv.herdrSocks = herdrSockets{path: map[string]string{}}

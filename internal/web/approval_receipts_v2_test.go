@@ -474,7 +474,7 @@ func TestPhase2StructuredRPCAgentSessionIsolation(t *testing.T) {
 		}
 	})
 	env.srv.approvalReceiptsEnabled = true
-	env.sess.Persistence = store.PersistHerdr
+	env.sess.SetPersistence(store.PersistHerdr)
 	env.srv.cfg = &config.Config{}
 	env.srv.pending = map[int64]map[*liveSocket]struct{}{}
 	env.srv.herdrSocks = herdrSockets{path: map[string]string{}}

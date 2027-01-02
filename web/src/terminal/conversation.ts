@@ -2,6 +2,23 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { shouldCarryConvo } from './convoCarry'
 import { api, ApiError, authGen } from '../api'
 import { triggerCorraldHintsCheck } from '../corraldApi'
+
+function convoRandomUUID(): string {
+  const c = globalThis.crypto
+  if (typeof c?.randomUUID === 'function') return c.randomUUID()
+  if (typeof c?.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16)
+    c.getRandomValues(bytes)
+    bytes[6] = (bytes[6] & 0x0f) | 0x40
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (ch) => {
+    const r = (Math.random() * 16) | 0
+    return (ch === 'x' ? r : (r & 0x3) | 0x8).toString(16)
+  })
+}
 import type { RowCmds } from './agentOrder'
 import { currentHerdrSnapshot, knownSession, persistAgentTitle, readSessionsNow, registerKeptConvoReader } from './agents'
 import { isPaneOwnershipErrorCode } from './busyCode'
@@ -98,6 +115,8 @@ export interface ConvoReadonlyApprovalCandidate {
   tool_name: string
   command?: string
   cwd?: string
+  description?: string
+  bypass_sandbox?: boolean
 }
 
 export interface ConvoReadonlyApprovalSummary {
@@ -105,9 +124,63 @@ export interface ConvoReadonlyApprovalSummary {
   tool_name?: string
   command?: string
   cwd?: string
+  description?: string
+  bypass_sandbox?: boolean
+  tool_input?: Record<string, unknown>
+  tool_input_truncated?: boolean
   candidates?: ConvoReadonlyApprovalCandidate[]
   asks?: ConvoAsk[]
   source?: 'agy_log' | 'devin_db' | 'none' | string
+}
+
+export interface ConvoWaitingSubagent {
+  id: string
+  agent_name?: string
+  title?: string
+  pane?: string
+  session_id?: string
+}
+
+export interface ConvoScreen {
+  text: string
+  ansi_text?: string
+  digest: string
+  cut?: boolean
+  waiting?: boolean
+  pid?: number
+  start?: number
+  session?: string
+  instance_id?: string
+  instance_status?: string
+  prompt_kind?: string
+  workspace_path?: string
+  trust_digest?: string
+  update_title?: string
+  update_digest?: string
+  proactive_feedback?: boolean
+  survey_digest?: string
+  screen_digest?: string
+  log_tool_name?: string
+  log_command_kind?: string
+  log_command?: string
+  log_description?: string
+  log_cwd?: string
+  log_bypass_sandbox?: boolean
+  log_tool_input?: Record<string, unknown>
+  log_tool_input_truncated?: boolean
+  log_asks?: ConvoAsk[]
+  log_question_cur?: number
+  log_question_total?: number
+  content_mismatch?: boolean
+  own_draft_corrald_outdated?: boolean
+  own_draft_corrald_sem_outdated?: boolean
+  focused_choice?: string
+  approval_readonly?: boolean
+  approval_readonly_reason?: string
+  approval_summary?: ConvoReadonlyApprovalSummary | null
+  security_warning?: string
+  screen_not_ready?: boolean
+  screen_not_ready_reason?: string
 }
 
 // One file a call changed.
@@ -322,11 +395,28 @@ export interface ConvoQuotaWindow {
   resets_at: number // unix seconds
   at?: number // when it was said (unix seconds)
 }
+export interface AgyOtherAccountQuota {
+  account: string
+  plan?: string
+  active_on_host?: boolean
+  updated_at?: number
+  groups?: { name: string; five_hour?: ConvoQuotaWindow; weekly?: ConvoQuotaWindow }[]
+}
 export interface ConvoQuota {
   updated_at?: number // when the older of its windows was said (unix seconds)
   plan?: string
+  account?: string
+  remaining_credits?: number
   five_hour?: ConvoQuotaWindow
   weekly?: ConvoQuotaWindow
+  account_state?: 'confirmed' | 'unknown'
+  pre_login?: boolean
+  host_account?: string
+  host_signed_out?: boolean
+  account_mismatch?: boolean
+  shared_server?: boolean
+  account_count?: number
+  other_accounts?: AgyOtherAccountQuota[]
 }
 
 // What a session used so far, as Claude Code's log last said it (running
@@ -353,18 +443,39 @@ export interface ConvoBind {
   session_name?: string // (Claude Code) sessions/<pid>.json "name" used by SendMessage
   agent?: string // "claude", "codex", "opencode" or "agy": whose process it is
   title?: string
-  // via: the host its requests go to, where that is not the model maker's
-  // own (so absent for Anthropic's and OpenAI's own, and for an OpenCode,
-  // whose endpoint is not read). Only the host: what signs in stays on the
-  // host. auth: how it signs in — login, key, token, bedrock, vertex.
   via?: string
   auth?: string
+  transport?: 'terminal' | 'acp'
+  worker_instance_id?: string
+  sandbox?: 'enabled' | 'disabled' | 'unknown'
+}
+
+export interface ConvoAcpLiveTool {
+  tool_call_id: string
+  name: string
+  title?: string
+  kind?: string
+  status: string
+  locations?: string[]
+}
+
+export interface ConvoAcpLive {
+  worker_instance_id: string
+  turn_id: string
+  revision: number
+  phase: 'streaming' | 'draining'
+  thought?: string
+  text?: string
+  tools?: ConvoAcpLiveTool[]
 }
 
 export interface ConvoPermissionSuggestion {
-  type: string
+  type?: string
   mode?: string
   destination?: string
+  option_id?: string
+  name?: string
+  kind?: string
 }
 
 export interface ConvoPermissionRequest {
@@ -416,11 +527,15 @@ interface Answer {
   queued?: ConvoQueued[]
   running?: ConvoRunning[]
   ended_cmds?: ConvoEndedCmd[]
+  waiting_subagents?: ConvoWaitingSubagent[]
   default_changed?: boolean // (a model switch here left the default of new sessions changed)
   peers?: Record<string, ConvoPeerInfo> // resolved Corral peer identities keyed by "<pid>:<proc_start>"
   permission_request?: ConvoPermissionRequest
   permission_requests?: ConvoPermissionRequest[]
   permission_outcome?: ConvoPermissionOutcome
+  acp_live?: ConvoAcpLive
+  acp_auth_required?: boolean
+  acp_sandbox?: 'enabled' | 'disabled' | 'unknown'
   gen: number
   rev: number
   reset?: boolean
@@ -466,11 +581,15 @@ export interface Convo {
   queued?: ConvoQueued[] // (likewise)
   running?: ConvoRunning[] // (likewise)
   endedCmds?: ConvoEndedCmd[] // finished background commands from the conversation log
+  waitingSubagents?: ConvoWaitingSubagent[] // subagents waiting for user input/approval (reference-preserved across polls)
   defaultChanged?: boolean // (a model switch here left the default of new sessions changed, lately)
   peers?: Record<string, ConvoPeerInfo> // resolved Corral peer identities keyed by "<pid>:<proc_start>"
   permissionRequest?: ConvoPermissionRequest
   permissionRequests?: ConvoPermissionRequest[]
   permissionOutcome?: ConvoPermissionOutcome
+  acpLive?: ConvoAcpLive
+  acpAuthRequired?: boolean
+  acpSandbox?: 'enabled' | 'disabled' | 'unknown'
   // Reading has failed since okAt (ms): what shows may be out of date.
   failing: boolean
   okAt: number
@@ -658,10 +777,14 @@ function sameKeptFacts(prev: KeptFacts, next: KeptFacts): boolean {
     sameJsonValue(prev.queued, next.queued) &&
     sameJsonValue(prev.running, next.running) &&
     sameJsonValue(prev.ended_cmds, next.ended_cmds) &&
+    sameJsonValue(prev.waiting_subagents, next.waiting_subagents) &&
     sameJsonValue(prev.peers, next.peers) &&
     sameJsonValue(prev.permission_request, next.permission_request) &&
     sameJsonValue(prev.permission_requests, next.permission_requests) &&
-    sameJsonValue(prev.permission_outcome, next.permission_outcome)
+    sameJsonValue(prev.permission_outcome, next.permission_outcome) &&
+    sameJsonValue(prev.acp_live, next.acp_live) &&
+    prev.acp_auth_required === next.acp_auth_required &&
+    prev.acp_sandbox === next.acp_sandbox
   )
 }
 
@@ -943,7 +1066,7 @@ export function forgetConversations() {
 }
 
 const sameBind = (a?: ConvoBind, b?: ConvoBind) =>
-  a === b || (!!a && !!b && a.pane === b.pane && a.terminal_id === b.terminal_id && a.pid === b.pid && a.start === b.start && a.session === b.session && a.session_name === b.session_name && a.title === b.title && a.agent === b.agent && a.via === b.via && a.auth === b.auth)
+  a === b || (!!a && !!b && a.pane === b.pane && a.terminal_id === b.terminal_id && a.pid === b.pid && a.start === b.start && a.session === b.session && a.session_name === b.session_name && a.title === b.title && a.agent === b.agent && a.via === b.via && a.auth === b.auth && a.transport === b.transport && a.worker_instance_id === b.worker_instance_id && a.sandbox === b.sandbox)
 
 const sameMeta = (a?: ConvoMeta, b?: ConvoMeta) =>
   a === b ||
@@ -1011,7 +1134,7 @@ function convoFromKept(key: string, was: Kept): Convo {
       },
       key,
     )
-    return { ...initial(key), status: 'none', reason: k.reason, gen: was.gen, bind: k.bind, meta: k.meta, queued: k.queued?.length ? k.queued : undefined, agentStatus: k.agent_status, waitingFor: k.waiting_for, permissionRequest: permReqs?.[0], permissionRequests: permReqs, permissionOutcome: permOut, okAt: was.at, changedAt: was.at }
+    return { ...initial(key), status: 'none', reason: k.reason, gen: was.gen, bind: k.bind, meta: k.meta, queued: k.queued?.length ? k.queued : undefined, waitingSubagents: k.waiting_subagents?.length ? k.waiting_subagents : undefined, agentStatus: k.agent_status, waitingFor: k.waiting_for, permissionRequest: permReqs?.[0], permissionRequests: permReqs, permissionOutcome: permOut, acpLive: k.acp_live, acpAuthRequired: k.acp_auth_required, acpSandbox: k.acp_sandbox, okAt: was.at, changedAt: was.at }
   }
   const entries = was.entries ?? (was.byseq as Map<number, ConvoEntry> & { _sorted?: ConvoEntry[] })._sorted ?? Array.from(was.byseq.values()).sort((x, y) => x.seq - y.seq)
   const older = !!k.older || entries.length === MAX
@@ -1046,10 +1169,14 @@ function convoFromKept(key: string, was: Kept): Convo {
     queued: k.queued?.length ? k.queued : undefined,
     running: k.running?.length ? k.running : undefined,
     endedCmds: k.ended_cmds?.length ? k.ended_cmds : undefined,
+    waitingSubagents: k.waiting_subagents?.length ? k.waiting_subagents : undefined,
     peers: freshPeers,
     permissionRequest: permReqs?.[0],
     permissionRequests: permReqs,
     permissionOutcome: permOut,
+    acpLive: k.acp_live,
+    acpAuthRequired: k.acp_auth_required,
+    acpSandbox: k.acp_sandbox,
     failing: false,
     okAt: was.at,
     changedAt: was.at,
@@ -1057,7 +1184,7 @@ function convoFromKept(key: string, was: Kept): Convo {
   }
 }
 
-export function useConversation(sessionId: string, enabled: boolean, pane: string | undefined, hostId?: number): Convo {
+export function useConversation(sessionId: string, enabled: boolean, pane: string | undefined, hostId?: number, slowPoll = false): Convo {
   const initKey = enabled ? keyOf(sessionId, pane) : ''
   const initKept = initKey ? kept.get(initKey) : undefined
   const hydratedRef = useRef<{ key: string; kept: Kept } | null>(initKept ? { key: initKey, kept: initKept } : null)
@@ -1067,6 +1194,8 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
   const effectiveHostId = hostId ?? knownSession(sessionId)?.host_id
   const hostIdRef = useRef<number | undefined>(effectiveHostId)
   hostIdRef.current = effectiveHostId
+  const slowPollRef = useRef(slowPoll)
+  slowPollRef.current = slowPoll
   const poke = useRef<() => void>(() => {})
   const lastOk = useRef(initKept?.at ?? 0) // (ms) the last answer, whatever it brought
   // The part before asked for (by the reading of its gen), until an answer to that came.
@@ -1148,7 +1277,15 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
       // (Read only while shown — the agents page in front, its chat on
       // screen, the page not hidden: the agent is looked at, and the gateway
       // does not alert about it meanwhile.)
-      if (!look) look = crypto.randomUUID()
+      // (Use self-contained convoRandomUUID in app builds; keep safe fallback when unit tests slice useConversation standalone.)
+      if (!look) {
+        look =
+          typeof convoRandomUUID === 'function'
+            ? convoRandomUUID()
+            : typeof globalThis.crypto?.randomUUID === 'function'
+              ? globalThis.crypto.randomUUID()
+              : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
+      }
       q.set('look', look)
       if (pane) looked = { pane, look }
       const asksOlder = wantOlder.current !== null && wantOlder.current === gen
@@ -1200,6 +1337,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
           setConvo((c) => {
             const meta = a.meta ? (sameMeta(a.meta, c.meta) ? c.meta : a.meta) : undefined
             const queued = a.queued?.length ? (sameJsonValue(a.queued, c.queued) ? c.queued : a.queued) : undefined
+            const waitingSubagents = a.waiting_subagents?.length ? (sameJsonValue(a.waiting_subagents, c.waitingSubagents) ? c.waitingSubagents : a.waiting_subagents) : undefined
             const permReqs = nextPermRequests(c.permissionRequests, a.permission_requests, a.permission_request)
             const permReq = permReqs?.[0]
             const permOut = resolveActivePermissionOutcome(
@@ -1211,10 +1349,11 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
               },
               key,
             )
+            const acpLive = a.acp_live ? (sameJsonValue(a.acp_live, c.acpLive) ? c.acpLive : a.acp_live) : undefined
             // (A new conversation's agent says what it does too: a dialog of its own open, say, or its configured default model.)
-            return c.of === key && c.status === 'none' && c.reason === a.reason && c.gen === a.gen && sameBind(c.bind, a.bind) && c.meta === meta && c.queued === queued && !c.failing && c.defaultChanged === a.default_changed && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.permissionRequest === permReq && c.permissionRequests === permReqs && c.permissionOutcome === permOut
+            return c.of === key && c.status === 'none' && c.reason === a.reason && c.gen === a.gen && sameBind(c.bind, a.bind) && c.meta === meta && c.queued === queued && c.waitingSubagents === waitingSubagents && !c.failing && c.defaultChanged === a.default_changed && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.permissionRequest === permReq && c.permissionRequests === permReqs && c.permissionOutcome === permOut && c.acpLive === acpLive && c.acpAuthRequired === a.acp_auth_required && c.acpSandbox === a.acp_sandbox
               ? c
-              : { ...initial(key), status: 'none', reason: a.reason, gen: a.gen, bind: a.bind, meta, queued, agentStatus: a.agent_status, waitingFor: a.waiting_for, permissionRequest: permReq, permissionRequests: permReqs, permissionOutcome: permOut, okAt: now, changedAt: now, defaultChanged: a.default_changed }
+              : { ...initial(key), status: 'none', reason: a.reason, gen: a.gen, bind: a.bind, meta, queued, waitingSubagents, agentStatus: a.agent_status, waitingFor: a.waiting_for, permissionRequest: permReq, permissionRequests: permReqs, permissionOutcome: permOut, acpLive, acpAuthRequired: a.acp_auth_required, acpSandbox: a.acp_sandbox, okAt: now, changedAt: now, defaultChanged: a.default_changed }
           })
           if (keepForSidebar) remember(key, gen, rev, byseq, a, snapBefore)
         } else {
@@ -1242,6 +1381,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
             const queued = a.queued?.length ? (sameJsonValue(a.queued, c.queued) ? c.queued : a.queued) : undefined
             const running = a.running?.length ? (sameJsonValue(a.running, c.running) ? c.running : a.running) : undefined
             const endedCmds = a.ended_cmds?.length ? (sameJsonValue(a.ended_cmds, c.endedCmds) ? c.endedCmds : a.ended_cmds) : undefined
+            const waitingSubagents = a.waiting_subagents?.length ? (sameJsonValue(a.waiting_subagents, c.waitingSubagents) ? c.waitingSubagents : a.waiting_subagents) : undefined
             const told = a.quiet_ms !== undefined ? now - a.quiet_ms : undefined
             const fresh = cmdsOf(a)
             const bgCmds = fresh && sameJsonValue(fresh, c.bgCmds) ? c.bgCmds : fresh
@@ -1260,16 +1400,18 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
               },
               key,
             )
+            const acpLive = a.acp_live ? (sameJsonValue(a.acp_live, c.acpLive) ? c.acpLive : a.acp_live) : undefined
             const quietAt = told !== undefined && c.quietAt !== undefined && Math.abs(told - c.quietAt) < 3000 ? c.quietAt : told
-            if (!entries && c.of === key && c.status === 'ready' && c.quietAt === quietAt && c.gen === a.gen && c.older === older && c.olderCut === olderCut && c.loadingOlder === loadingOlder && sameBind(c.bind, a.bind) && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.bgCmds === bgCmds && c.bgAgents === bgAgents && c.title === a.title && c.tasks === tasks && c.meta === meta && c.queued === queued && c.running === running && c.endedCmds === endedCmds && c.peers === peers && c.permissionRequest === permReq && c.permissionRequests === permReqs && c.permissionOutcome === permOut && !c.failing && c.defaultChanged === a.default_changed) return c
-            return { ...initial(key), status: 'ready', entries: entries ?? c.entries, older, olderCut, loadingOlder, gen: a.gen, bind: a.bind, agentStatus: a.agent_status, waitingFor: a.waiting_for, bgCmds, bgAgents, quietAt, title: a.title || undefined, tasks, meta, queued, running, endedCmds, peers, permissionRequest: permReq, permissionRequests: permReqs, permissionOutcome: permOut, failing: false, okAt: now, changedAt: entries ? now : c.changedAt, of: key, defaultChanged: a.default_changed }
+            if (!entries && c.of === key && c.status === 'ready' && c.quietAt === quietAt && c.gen === a.gen && c.older === older && c.olderCut === olderCut && c.loadingOlder === loadingOlder && sameBind(c.bind, a.bind) && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.bgCmds === bgCmds && c.bgAgents === bgAgents && c.title === a.title && c.tasks === tasks && c.meta === meta && c.queued === queued && c.running === running && c.endedCmds === endedCmds && c.waitingSubagents === waitingSubagents && c.peers === peers && c.permissionRequest === permReq && c.permissionRequests === permReqs && c.permissionOutcome === permOut && c.acpLive === acpLive && c.acpAuthRequired === a.acp_auth_required && c.acpSandbox === a.acp_sandbox && !c.failing && c.defaultChanged === a.default_changed) return c
+            return { ...initial(key), status: 'ready', entries: entries ?? c.entries, older, olderCut, loadingOlder, gen: a.gen, bind: a.bind, agentStatus: a.agent_status, waitingFor: a.waiting_for, bgCmds, bgAgents, quietAt, title: a.title || undefined, tasks, meta, queued, running, endedCmds, waitingSubagents, peers, permissionRequest: permReq, permissionRequests: permReqs, permissionOutcome: permOut, acpLive, acpAuthRequired: a.acp_auth_required, acpSandbox: a.acp_sandbox, failing: false, okAt: now, changedAt: entries ? now : c.changedAt, of: key, defaultChanged: a.default_changed }
           })
           if (keepForSidebar) remember(key, gen, rev, byseq, a, snapBefore)
-          lastActive = a.entries.length > 0 && !fresh
+          lastActive = (a.entries.length > 0 && !fresh) || !!a.acp_live
           lastMore = !!a.more
           lastLocating = false
           next = convoNextPollDelay({ covered, active: lastActive, more: lastMore })
           if (wantOlder.current !== null) next = 0 // (asked for meanwhile)
+          else if (slowPollRef.current) next = Math.max(next, 12000)
         }
         completed = true
       } catch (e) {
@@ -1321,7 +1463,8 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
     })
     const offPushState = onPushStateChange(() => {
       if (stopped || document.hidden || ctl || timer === undefined || lastError) return
-      const want = lastLocating ? POLL : convoNextPollDelay({ covered: isPushHostCovered(currentHostId()), active: lastActive, more: lastMore })
+      const baseWant = lastLocating ? POLL : convoNextPollDelay({ covered: isPushHostCovered(currentHostId()), active: lastActive, more: lastMore })
+      const want = !lastLocating && slowPollRef.current ? Math.max(baseWant, 12000) : baseWant
       if (scheduledMs !== null && want !== scheduledMs) {
         schedule(want, 'poll')
       }

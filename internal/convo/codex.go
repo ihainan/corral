@@ -137,6 +137,16 @@ func NewCodex() *Codex { return &Codex{tools: map[string][]*Tool{}} }
 
 func (c *Codex) Rev() int      { return c.rev }
 func (c *Codex) Title() string { return c.title }
+
+// SetTitle supplies a fallback title from the head of a long log when reading
+// from the tail.
+func (c *Codex) SetTitle(t string) {
+	if c.title == "" {
+		if s := strings.TrimSpace(clip(clean(firstLineOf(t)), maxTitle)); s != "" {
+			c.title = s
+		}
+	}
+}
 func (c *Codex) Meta() Meta {
 	m := c.meta
 	if m.Window > 0 {

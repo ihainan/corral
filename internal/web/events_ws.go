@@ -630,6 +630,91 @@ func (h *eventHub) broadcastRawToUsers(userIDs []int64, payload []byte) {
 	}
 }
 
+// HasConnectedUser reports whether userID currently has at least one connected
+// /api/events/ws browser viewer.
+func (h *eventHub) HasConnectedUser(userID int64) bool {
+	if h == nil || userID <= 0 {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return false
+	}
+	return len(h.byUser[userID]) > 0
+}
+
+// BroadcastHostAgentsDelta pushes incremental HostObserver changes for hostID
+// over /api/events/ws so the frontend patches its in-memory session list
+// without triggering a full GET /api/sessions refetch storm.
+func (h *eventHub) BroadcastHostAgentsDelta(userID, hostID int64, upserts []term.Info, removed []string, shellCount int) {
+	if h == nil || userID <= 0 || hostID <= 0 {
+		return
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	subs := make([]*eventSub, 0, len(h.byUser[userID]))
+	for sub := range h.byUser[userID] {
+		subs = append(subs, sub)
+	}
+	h.mu.Unlock()
+	if len(subs) == 0 {
+		return
+	}
+	if upserts == nil {
+		upserts = []term.Info{}
+	}
+	if removed == nil {
+		removed = []string{}
+	}
+	payload, err := json.Marshal(struct {
+		T          string      `json:"t"`
+		Host       int64       `json:"host"`
+		Upserts    []term.Info `json:"upserts"`
+		Removed    []string    `json:"removed"`
+		ShellCount int         `json:"shell_count"`
+	}{
+		T:          "host_agents_delta",
+		Host:       hostID,
+		Upserts:    upserts,
+		Removed:    removed,
+		ShellCount: shellCount,
+	})
+	if err != nil {
+		return
+	}
+	for _, sub := range subs {
+		sub.trySendHint(payload)
+	}
+}
+
+// BroadcastInboxStateChanged notifies all connected /api/events/ws tabs for
+// userID that persisted Focus Inbox state (snooze, auto-wake, or batch outcome
+// read cursors) has changed so every device re-syncs immediately.
+func (h *eventHub) BroadcastInboxStateChanged(userID int64, reason string, hostID int64, pane string) {
+	if h == nil || userID <= 0 {
+		return
+	}
+	payload, err := json.Marshal(struct {
+		T      string `json:"t"`
+		Reason string `json:"reason,omitempty"`
+		Host   int64  `json:"host,omitempty"`
+		Pane   string `json:"pane,omitempty"`
+	}{
+		T:      "inbox_state_changed",
+		Reason: reason,
+		Host:   hostID,
+		Pane:   pane,
+	})
+	if err != nil {
+		return
+	}
+	h.broadcastRawToUsers([]int64{userID}, payload)
+}
+
 // BroadcastSessionState pushes a session's state transition (e.g. reconnecting
 // progress, reattach back to running, or final ended state) to every connected
 // /api/events/ws tab for userID, independent of corrald host coverage.
@@ -1081,7 +1166,7 @@ func (h *eventHub) onDeferredWake(bk convoBindKey, entry *deferredWakeEntry, gen
 
 	// Verify session is still running outside h.mu (matching HandleAgentChanged).
 	if h.s != nil && h.s.terms != nil {
-		sess, err := h.s.terms.Get(ownerID, sessionID)
+		sess, err := h.s.resolveWorkSession(ownerID, sessionID)
 		if err != nil || sess == nil || sess.State() != term.StateRunning {
 			h.mu.Lock()
 			if cur := h.bindings[bk]; cur != nil && cur.ownerID == ownerID && cur.hostID == hostID {
@@ -1187,8 +1272,10 @@ func (h *eventHub) removeSub(sub *eventSub) {
 	}
 	h.cancelDeferredWakesForUnwatchedLocked(sub.userID)
 	h.mu.Unlock()
-	if h.s != nil && h.s.corrald != nil {
-		h.s.corrald.RemoveWatcher(sub)
+	if h.s != nil {
+		if mgr := h.s.CorraldManager(); mgr != nil {
+			mgr.RemoveWatcher(sub)
+		}
 	}
 	if becameEmpty && h.s != nil {
 		h.s.onWebClientPresenceChanged(sub.userID, false)
@@ -1265,8 +1352,10 @@ func (h *eventHub) RecordBindingWithActivity(ownerID, hostID int64, sessionID, p
 	}
 	h.mu.Unlock()
 
-	if logPath != "" && h.s != nil && h.s.corrald != nil {
-		h.s.corrald.AddHostWatchLog(hostID, logPath)
+	if logPath != "" && h.s != nil {
+		if mgr := h.s.CorraldManager(); mgr != nil {
+			mgr.AddHostWatchLog(hostID, logPath)
+		}
 	}
 }
 
@@ -1294,12 +1383,13 @@ func (h *eventHub) computeCover(sub *eventSub) []int64 {
 	if h.coverFn != nil {
 		return h.coverFn(sub.userID, watched)
 	}
-	if len(watched) == 0 || h.s == nil || h.s.corrald == nil {
+	mgr := h.s.CorraldManager()
+	if len(watched) == 0 || mgr == nil {
 		return []int64{}
 	}
 	covered := make([]int64, 0, len(watched))
 	for _, hid := range watched {
-		if h.s.corrald.IsWatchCovered(sub.userID, hid) {
+		if mgr.IsWatchCovered(sub.userID, hid) {
 			covered = append(covered, hid)
 		}
 	}
@@ -1423,7 +1513,7 @@ func (h *eventHub) HandleAgentChanged(hostIDs []int64, ev proto.AgentChangedEven
 	var staleKeys []convoBindKey
 	for _, b := range bindings {
 		if h.s != nil && h.s.terms != nil {
-			sess, err := h.s.terms.Get(b.ownerID, b.sessionID)
+			sess, err := h.s.resolveWorkSession(b.ownerID, b.sessionID)
 			if err != nil || sess == nil || sess.State() != term.StateRunning {
 				staleKeys = append(staleKeys, convoBindKey{sessionID: b.sessionID, pane: b.pane})
 				continue
@@ -1668,7 +1758,7 @@ func (h *eventHub) NotifyAgentsChanged(ownerID, hostID int64) {
 	if h == nil || ownerID <= 0 || hostID <= 0 {
 		return
 	}
-	if h.s == nil || h.s.corrald == nil || !h.s.corrald.IsWatchCovered(ownerID, hostID) {
+	if mgr := h.s.CorraldManager(); mgr == nil || !mgr.IsWatchCovered(ownerID, hostID) {
 		return
 	}
 	h.mu.Lock()
@@ -1859,6 +1949,9 @@ func (s *Server) apiEventsSocket(w http.ResponseWriter, r *http.Request) {
 	sub := newEventSub(u.ID)
 	s.events.addSub(sub)
 	defer s.events.removeSub(sub)
+	if s.observer != nil {
+		s.observer.WakeUserViewers(u.ID)
+	}
 
 	// Always send initial coverage snapshot upon connect.
 	s.events.sendCoverIfChanged(sub, true)
@@ -1960,8 +2053,8 @@ func (s *Server) apiEventsSocket(w http.ResponseWriter, r *http.Request) {
 		case "watch":
 			owned := s.filterOwnedHosts(ctx, u.ID, msg.Hosts)
 			s.events.handleSubWatch(sub, owned)
-			if s.corrald != nil {
-				s.corrald.SetWatcher(sub, u.ID, owned)
+			if mgr := s.CorraldManager(); mgr != nil {
+				mgr.SetWatcher(sub, u.ID, owned)
 			}
 			s.events.sendCoverIfChanged(sub, false)
 		}

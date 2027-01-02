@@ -200,7 +200,7 @@ func TestConnLaneDeleteHost(t *testing.T) {
 			},
 		})
 		t.Cleanup(mgr.Close)
-		h.srv.corrald = mgr
+		h.srv.setCorraldManager(mgr)
 
 		mgr.OnHostConnected(ctx, u.ID, hostID, u.Username, fp, "alice", sshClient)
 		if mgr.SharedConnCount() != 1 {

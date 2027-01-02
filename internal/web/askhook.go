@@ -58,6 +58,7 @@ for m in /etc/claude-code/managed-settings.json "/Library/Application Support/Cl
   if [ -f "$m" ] && [ -r "$m" ]; then printf 'managed='; base64 < "$m" | tr -d '\n'; echo; break; fi
 done
 PATH="$HOME/.local/bin:$HOME/bin:$HOME/.claude/local:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+` + agentSupplementPathBody + `
 if command -v claude >/dev/null 2>&1; then
   to=""; command -v timeout >/dev/null 2>&1 && to="timeout 5" # (a claude that hangs must not hold the settings read)
   if cv=$(DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 $to claude --version </dev/null 2>/dev/null); then

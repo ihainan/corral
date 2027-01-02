@@ -473,20 +473,17 @@ func changeTool(path string, ch codexChange) *Tool {
 }
 
 // codexTitle: the name a conversation of Codex's goes by (Codex names none):
-// its first message's first line, what looks like a secret in it (a key,
-// a token) cut to its start, at most codexTitleLen characters.
+// its first substantive message's first line, cleaned of upload paths and
+// terse follow-ups, with what looks like a secret in it (a key, a token) cut
+// to its start, at most codexTitleLen characters.
 func codexTitle(text string) string {
 	if s := strings.TrimSpace(text); strings.HasPrefix(s, "<send_user_message_question_reply>") || strings.HasPrefix(s, "<task-notification>") {
 		return ""
 	}
-	line := ""
-	for _, l := range strings.Split(text, "\n") {
-		if l = strings.TrimSpace(l); l != "" {
-			line = l
-			break
-		}
+	line := CleanPromptTitle(text)
+	if line == "" {
+		return ""
 	}
-	line = strings.Join(strings.Fields(line), " ")
 	cut := func(s string) string { return s[:7] + "…" }
 	line = secretKey.ReplaceAllStringFunc(line, cut)
 	line = secretRun.ReplaceAllStringFunc(line, func(s string) string {

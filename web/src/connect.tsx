@@ -74,7 +74,7 @@ export function useConnect(onOpen: (s: SessionInfo) => void): {
   const toast = useToast()
   const [busyHost, setBusyHost] = useState<number | null>(null)
   const [pending, setPending] = useState<Pending>(null)
-  const [keepCorrald, setKeepCorrald] = useState(true)
+  const [keepCorrald, setKeepCorrald] = useState<boolean | null>(null)
   // Each attempt gets a number; cancelling bumps it so a late success is undone
   // instead of navigating the user somewhere they backed out of.
   const attempt = useRef(0)
@@ -182,7 +182,7 @@ export function useConnect(onOpen: (s: SessionInfo) => void): {
           return 'done'
         }
         if (e.code === 'host_key_changed') {
-          setKeepCorrald(true)
+          setKeepCorrald(null)
           setPending({
             kind: 'hostkey',
             host: h,
@@ -333,7 +333,7 @@ export function useConnect(onOpen: (s: SessionInfo) => void): {
         onConfirm={() => {
           // Retry with the exact fingerprint shown above: the gateway re-pins
           // only if the host presents that very key.
-          const keepOpt = p.corraldEnabled ? keepCorrald : undefined
+          const keepOpt = p.corraldEnabled ? (keepCorrald ?? false) : undefined
           void confirmHostKey(p.host, p.got, p.password, p.choice, keepOpt)
         }}
       />

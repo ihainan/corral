@@ -77,24 +77,25 @@ type Server struct {
 	static        fs.FS
 
 	herdrSocks               herdrSockets
-	herdrCmds                cmdHostHub         // shared per-host herdr background-command scanner (herdr_bgcmd.go)
-	tmuxWatch                tmuxWatchManager   // shared per-host tmux per-pane watcher (tmux_watch.go)
-	herdrSeenSync            sync.Map           // herdr server key → *sync.Mutex (serializes Chat→CLI seen focus sync)
-	paneAttaches             paneAttachSlots    // active single-pane PTY attaches per SSH client/terminal (api_pane_ws.go)
-	gitCalls                 gitCalls           // the session card's git state, per folder (git_info.go)
-	agentWorktrees           agentWorktreeCache // background read-only git worktree recognition per (owner, host, dir) (agent_worktree.go)
-	codexPanes               codexPaneLooks     // what each herdr server's Codex panes run, looked at shortly (codex_panes.go)
-	codexThreadLooks         sync.Map           // session id → a look begun for cmdSession (herdr_bgcmd.go)
-	convoClaimed             convoClaims        // (which Codex each conversation was found to be of)
-	ocContested              ocContests         // (folders where two OpenCodes ran at once)
-	herdrTimes               herdrServers       // when each herdr server's agents last changed (shared by its watchers)
-	replies                  paneReplies        // answers to agents in herdr panes
-	countdowns               screenCountdowns   // remembered countdown prompt digests for host-side replycd gate
-	lookCountdowns           screenCountdowns   // remembered live panel-screen countdown digests for lookcd / herdr panel gate
-	semScreens               semScreenStore     // remembered semantic prompt + tool_use instance per screen digest
-	codexScreens             codexScreenStore   // remembered Codex prompt screens per digest for resize-tolerant reply verification
-	permHooks                permHookStore      // pending & recently resolved structured permission requests
-	codexPerms               codexPermWatcher   // active Corral-known Codex threads synced to corrald
+	herdrCmds                cmdHostHub           // shared per-host herdr background-command scanner (herdr_bgcmd.go)
+	tmuxWatch                tmuxWatchManager     // shared per-host tmux per-pane watcher (tmux_watch.go)
+	observer                 *hostObserverManager // per-host multi-instance herdr+tmux auto-discovery (host_observer.go)
+	herdrSeenSync            sync.Map             // herdr server key → *sync.Mutex (serializes Chat→CLI seen focus sync)
+	paneAttaches             paneAttachSlots      // active single-pane PTY attaches per SSH client/terminal (api_pane_ws.go)
+	gitCalls                 gitCalls             // the session card's git state, per folder (git_info.go)
+	agentWorktrees           agentWorktreeCache   // background read-only git worktree recognition per (owner, host, dir) (agent_worktree.go)
+	codexPanes               codexPaneLooks       // what each herdr server's Codex panes run, looked at shortly (codex_panes.go)
+	codexThreadLooks         sync.Map             // session id → a look begun for cmdSession (herdr_bgcmd.go)
+	convoClaimed             convoClaims          // (which Codex each conversation was found to be of)
+	ocContested              ocContests           // (folders where two OpenCodes ran at once)
+	herdrTimes               herdrServers         // when each herdr server's agents last changed (shared by its watchers)
+	replies                  paneReplies          // answers to agents in herdr panes
+	countdowns               screenCountdowns     // remembered countdown prompt digests for host-side replycd gate
+	lookCountdowns           screenCountdowns     // remembered live panel-screen countdown digests for lookcd / herdr panel gate
+	semScreens               semScreenStore       // remembered semantic prompt + tool_use instance per screen digest
+	codexScreens             codexScreenStore     // remembered Codex prompt screens per digest for resize-tolerant reply verification
+	permHooks                permHookStore        // pending & recently resolved structured permission requests
+	codexPerms               codexPermWatcher     // active Corral-known Codex threads synced to corrald
 	ocBridgeNudge            openCodeBridgeNudger
 	verifyOCSessionLiveFn    func(ctx context.Context, sess *term.Session, pane, wantSID string) error // test-only override
 	replyRefusals            replyRefusalStore                                                         // bounded async worker for DB-backed answer-card refusal evidence (admin only)
@@ -121,6 +122,7 @@ type Server struct {
 	recentTestCaps           recentTestCapsCache // short-lived verified capability results from POST /api/hosts/test (B19)
 	opening                  openSlots           // opens connecting or asking a host, per user
 	files                    *sftpPool           // shared SFTP channels of the file panel
+	hostSFTPs                hostSFTPLimiter     // per-host concurrency cap for host-scoped SFTP ops
 	rec                      *recState           // recordings being made, and their pruning
 	notifier                 *notify.Notifier    // nil disables push
 	doneSettleDelay          time.Duration       // quiet settle delay before sending turn-done notifications (0 uses default 5s)
@@ -142,6 +144,10 @@ type Server struct {
 	translateFlight          translateFlightState
 	translateClient          *http.Client // test hook; nil uses translateDefaultClient
 	translateClientOnce      sync.Once
+	restartSup               restartSuppressor  // short-lived intentional in-place restart exit suppression (agents_restart.go)
+	restartOps               *restartTestOps    // optional test-only override hooks for apiRestartAgent
+	convertAgyLocks          strKeyedMutex      // per-(owner, host, sid) serialization for ACP<->Terminal conversion
+	convertOps               *convertAgyTestOps // optional test-only override hooks for apiConvertAgentMode
 	translateDefaultClient   *http.Client
 	adminAuxClient           *http.Client // test hook; nil uses adminAuxDefaultClient
 	adminAuxClientOnce       sync.Once
@@ -164,6 +170,10 @@ type Server struct {
 	quotaRuns                quotaRuns                                                                                        // when Claude Code was last asked for its quota (convo_quota.go)
 	claudePlan               claudePlanCache                                                                                  // cached Claude Code subscription tier from `claude auth status`
 	agyQuota                 agyQuotaCache                                                                                    // on-demand Antigravity quota cache & 15-min throttle (no background polling)
+	agyAuthProbe             agyAuthProbeTracker                                                                              // debounced lightweight host token/proc auth probes for multi-account agy
+	agyPendingLaunch         agyPendingLaunchStore                                                                            // short-lived (90s) launch/restart account bindings for agy sessions
+	agySwitches              agySwitchManager                                                                                 // constrained in-browser agy login --no-browser switch flows
+	agySwitchOps             *agySwitchTestOps                                                                                // optional test-only seams for agy account switch
 	codexQuotaSeen           codexQuotaRecorded                                                                               // deduplicates passive Codex rollout quota writes to SQLite
 	devinQuota               devinQuotaTracker                                                                                // throttles & singleflights Devin local cache reads per (owner, host)
 	opencodeRefresh          openCodeRefreshTracker                                                                           // singleflights OpenCode quota fetches per (owner, host)
@@ -205,7 +215,7 @@ type Server struct {
 	loginRevokeMu       sync.RWMutex    // orders last-login revocation against Reattach installation
 	perf                *perf.Tracker
 	perfDaily           *corraldPerfDaily
-	corrald             *gw.Manager
+	corrald             atomic.Pointer[gw.Manager]
 	corraldHints        corraldHintTracker
 	corraldNotify       corraldNotifier
 	onCorraldNotifySend func(userID int64, note notify.Note) // test hook, nil in production
@@ -291,6 +301,8 @@ func New(d Deps) *Server {
 	s.startScreenFallbackWorker()
 	s.initReconnects()
 	s.events = newEventHub(s)
+	s.observer = newHostObserverManager(s)
+	s.observer.Begin()
 	s.herdrCmds.setViewer(s.events.HasActiveHostViewer)
 	s.events.SetOnHostViewerActive(s.herdrCmds.onViewerActive)
 	s.auth.SetLocalLogin(s.cfg.LocalLogin)
@@ -328,7 +340,7 @@ func New(d Deps) *Server {
 		if sessionID == "" {
 			return false
 		}
-		sess, err := s.terms.Get(user, sessionID)
+		sess, err := s.resolveWorkSession(user, sessionID)
 		return err != nil || !sessRunning(sess)
 	}
 	s.terms.SetReconnectWindow(s.cfg.EffectiveReconnectWindow())
@@ -351,6 +363,9 @@ func New(d Deps) *Server {
 		s.broadcastSessionState(sess)
 		s.events.ForgetSession(sess.ID)
 		s.tabEnded(sess)
+		if s.observer != nil {
+			s.observer.NotifyAttached(sess.OwnerID, sess.HostID)
+		}
 		if prevEnd != nil {
 			prevEnd(sess, state, d)
 		}
@@ -369,6 +384,7 @@ func New(d Deps) *Server {
 		s.closeUserForwards(userID)
 		s.forgetUserCode(userID)
 		s.forgetUserHerdrInstall(userID)
+		s.agySwitches.cancelUser(userID)
 		s.corraldHints.forgetUser(userID)
 		s.permHooks.forgetUser(userID)
 		s.ocBridgeNudge.forgetUser(userID)
@@ -381,6 +397,9 @@ func New(d Deps) *Server {
 		}
 		s.dropCorraldUser(userID)
 		s.reconcileCorraldWatchForUser(userID)
+		if s.observer != nil {
+			s.observer.ForgetUser(userID)
+		}
 		s.terms.CloseUser(userID, "access revoked")
 	}
 	prevDisabled := s.auth.OnUserDisabled
@@ -389,7 +408,7 @@ func New(d Deps) *Server {
 			prevDisabled(userID)
 		}
 		s.dropCorraldUser(userID)
-		if mgr := s.corrald; mgr != nil {
+		if mgr := s.CorraldManager(); mgr != nil {
 			go func(m *gw.Manager, uid int64) {
 				cctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				defer cancel()
@@ -487,9 +506,16 @@ func (s *Server) registerRoutes() {
 	s.handle("DELETE /api/hosts/{id}", SignedIn, s.apiDeleteHost)
 	s.handle("GET /api/hosts/{id}/hostkey", SignedIn, s.apiGetHostKey)
 	s.handle("POST /api/hosts/{id}/probe", SignedIn, s.apiProbeHost)
+	s.handle("GET /api/hosts/{id}/discovered-sessions", SignedIn, s.apiHostDiscoveredSessions)
 	s.handle("PUT /api/hosts/{id}/install-hints", SignedIn, s.apiSetHostInstallHints)
 	s.handle("GET /api/hosts/{id}/install-herdr", SignedIn, s.apiGetHerdrInstall)
 	s.handle("POST /api/hosts/{id}/install-herdr", SignedIn, s.apiInstallHerdr)
+	s.handle("GET /api/hosts/{id}/agy-switch/preview", SignedIn, s.apiAgySwitchPreview)
+	s.handle("POST /api/hosts/{id}/agy-switch/start", SignedIn, s.apiAgySwitchStart)
+	s.handle("GET /api/hosts/{id}/agy-switch/status", SignedIn, s.apiAgySwitchStatus)
+	s.handle("POST /api/hosts/{id}/agy-switch/submit", SignedIn, s.apiAgySwitchSubmit)
+	s.handle("POST /api/hosts/{id}/agy-switch/cancel", SignedIn, s.apiAgySwitchCancel)
+	s.handle("POST /api/hosts/{id}/agy-switch/batch-restart", SignedIn, s.apiAgySwitchBatchRestart)
 
 	s.handle("GET /api/credentials", SignedIn, s.apiListCredentials)
 	s.handle("POST /api/credentials", SignedIn, s.apiCreateCredential)
@@ -497,6 +523,11 @@ func (s *Server) registerRoutes() {
 	s.handle("DELETE /api/credentials/{id}", SignedIn, s.apiDeleteCredential)
 
 	s.handle("GET /api/sessions", SignedIn, s.apiListSessions)
+	s.handle("GET /api/discovered-shells", SignedIn, s.apiListDiscoveredShells)
+	s.handle("GET /api/inbox/state", SignedIn, s.apiGetInboxState)
+	s.handle("POST /api/inbox/snooze", SignedIn, s.apiInboxSnooze)
+	s.handle("POST /api/inbox/mark-outcomes-read", SignedIn, s.apiInboxMarkOutcomesRead)
+	s.handle("POST /api/inbox/deliveries/update", SignedIn, s.apiInboxDeliveriesUpdate)
 	if s.exitedAgentsEnabled() {
 		s.handle("GET /api/exited-agents", SignedIn, s.apiListExitedAgents)
 		s.handle("POST /api/exited-agents/seen", SignedIn, s.apiExitedAgentSeen)
@@ -504,6 +535,7 @@ func (s *Server) registerRoutes() {
 		s.handle("POST /api/exited-agents/dismiss", SignedIn, s.apiExitedAgentDismiss)
 	}
 	s.handle("POST /api/sessions", SignedIn, s.apiOpenSession)
+	s.handle("POST /api/sessions/{id}/attach", SignedIn, s.apiAttachSession)
 	s.handle("PUT /api/sessions/{id}/name", SignedIn, s.apiRenameSession)
 	s.handle("POST /api/sessions/{id}/reconnect", SignedIn, s.apiReconnectSession)
 	s.handle("POST /api/sessions/{id}/end", SignedIn, s.apiEndSession)
@@ -545,11 +577,13 @@ func (s *Server) registerRoutes() {
 	s.handle("POST /api/sessions/{id}/conversation/box-draft", SignedIn, s.apiConversationBoxDraft)
 	s.handle("POST /api/sessions/{id}/conversation/agy-dismiss-survey", SignedIn, s.apiConversationAgyDismissSurvey)
 	s.handle("POST /api/sessions/{id}/conversation/agy-trust", SignedIn, s.apiConversationAgyTrust)
+	s.handle("POST /api/sessions/{id}/conversation/skip-update", SignedIn, s.apiConversationSkipUpdate)
 	s.handle("POST /api/sessions/{id}/conversation/suggestion", SignedIn, s.apiConversationSuggestion)
 	s.handle("POST /api/sessions/{id}/conversation/screen", SignedIn, s.apiConversationScreen)
 	s.handle("POST /api/sessions/{id}/conversation/reply", SignedIn, s.apiConversationReply)
 	s.handle("POST /api/sessions/{id}/conversation/permission", SignedIn, s.apiConversationPermission)
 	s.handle("POST /api/sessions/{id}/conversation/permission/release", SignedIn, s.apiConversationPermissionRelease)
+	s.handle("POST /api/sessions/{id}/conversation/acp-retry-auth", SignedIn, s.apiConversationACPRetryAuth)
 	s.handle("POST /api/sessions/{id}/conversation/send", SignedIn, s.apiConversationSend)
 	s.handle("POST /api/sessions/{id}/conversation/rewind", SignedIn, s.apiConversationRewind)
 	s.handle("POST /api/sessions/{id}/conversation/command", SignedIn, s.apiConversationCommand)
@@ -557,10 +591,16 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/sessions/{id}/conversation/subagents", SignedIn, s.apiConversationSubagents)
 	s.handle("GET /api/sessions/{id}/conversation/turns", SignedIn, s.apiConversationTurns)
 	s.handle("GET /api/sessions/{id}/conversation/quota", SignedIn, s.apiConversationQuota)
+	s.handle("POST /api/sessions/{id}/conversation/agy-account-ack", SignedIn, s.apiConversationAgyAccountAck)
 	s.handle("GET /api/sessions/{id}/conversation/image", SignedIn, s.apiConversationImage)
+	s.handle("POST /api/hosts/{id}/agents", SignedIn, s.apiHostNewAgent)
 	s.handle("POST /api/sessions/{id}/agents", SignedIn, s.apiNewAgent)
 	s.handle("POST /api/sessions/{id}/agents/check", SignedIn, s.apiCheckNewAgent)
 	s.handle("POST /api/sessions/{id}/agents/preflight", SignedIn, s.apiPreflightNewAgent)
+	s.handle("POST /api/sessions/{id}/agents/restart", SignedIn, s.apiRestartAgent)
+	s.handle("POST /api/sessions/{id}/agents/convert-mode", SignedIn, s.apiConvertAgentMode)
+	s.handle("POST /api/launch-intents", SignedIn, s.apiCreateLaunchIntent)
+	s.handle("GET /api/launch-intents/{id}", SignedIn, s.apiGetLaunchIntent)
 	s.handle("GET /api/sessions/{id}/agent-launch-info", SignedIn, s.apiAgentLaunchInfo)
 	s.handle("GET /api/sessions/{id}/agent-models", SignedIn, s.apiAgentModels)
 	s.handle("GET /api/sessions/{id}/agent-sessions", SignedIn, s.apiAgentSessions)
@@ -609,6 +649,9 @@ func (s *Server) registerRoutes() {
 	s.handle("PUT /api/forwards/{id}", SignedIn, s.apiUpdateForward)
 	s.handle("DELETE /api/forwards/{id}", SignedIn, s.apiDeleteForward)
 	s.handle("GET /api/hosts/{id}/ports", SignedIn, s.apiHostPorts)
+	s.handle("GET /api/hosts/{id}/files", SignedIn, s.apiHostFilesList)
+	s.handle("POST /api/hosts/{id}/files/mkdir", SignedIn, s.apiHostFilesMkdir)
+	s.handle("GET /api/hosts/{id}/git/worktrees", SignedIn, s.apiHostGitWorktrees)
 	s.handle("GET /api/hosts/{id}/ask-hook", SignedIn, s.apiAskHook)
 	s.handle("POST /api/hosts/{id}/ask-hook", SignedIn, s.apiSetAskHook)
 	s.handle("GET /api/hosts/{id}/devin-hook", SignedIn, s.apiGetDevinHook)

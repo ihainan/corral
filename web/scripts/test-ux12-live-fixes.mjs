@@ -7,10 +7,10 @@
 // 3. SwitchToKeyDialog defers key generation to POST /api/hosts/install-key so
 //    cancelling first-use host fingerprint confirmation leaves no orphan key.
 import assert from 'node:assert/strict'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import http from 'node:http'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { testBrowserFlags, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
@@ -438,6 +438,7 @@ window.__measureLiveFixes = function(cfg) {
   await new Promise((r) => server.listen(0, '127.0.0.1', r))
   const port = server.address().port
 
+  const profileDir = mkdtempSync(join(tmpdir(), 'corral-ux12-live-'))
   const proc = spawn(
     bin,
     [
@@ -446,30 +447,30 @@ window.__measureLiveFixes = function(cfg) {
       '--disable-gpu',
       '--disable-dev-shm-usage',
       ...testBrowserFlags,
+      `--user-data-dir=${profileDir}`,
       '--remote-debugging-port=0',
       'about:blank',
     ],
     { stdio: ['ignore', 'ignore', 'pipe'] },
   )
 
-  const wsUrl = await new Promise((resolveWs, rejectWs) => {
-    let stderr = ''
-    const timer = setTimeout(() => rejectWs(new Error(`Chromium CDP timed out: ${stderr}`)), 60000)
-    proc.stderr.on('data', (chunk) => {
-      stderr += chunk.toString()
-      const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderr)
-      if (m) {
-        clearTimeout(timer)
-        resolveWs(m[1])
-      }
-    })
-    proc.on('exit', (code) => {
-      clearTimeout(timer)
-      rejectWs(new Error(`Chromium exited early (${code}): ${stderr}`))
-    })
-  })
-
   try {
+    const wsUrl = await new Promise((resolveWs, rejectWs) => {
+      let stderr = ''
+      const timer = setTimeout(() => rejectWs(new Error(`Chromium CDP timed out: ${stderr}`)), 60000)
+      proc.stderr.on('data', (chunk) => {
+        stderr += chunk.toString()
+        const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderr)
+        if (m) {
+          clearTimeout(timer)
+          resolveWs(m[1])
+        }
+      })
+      proc.on('exit', (code) => {
+        clearTimeout(timer)
+        rejectWs(new Error(`Chromium exited early (${code}): ${stderr}`))
+      })
+    })
     const cdpPort = new URL(wsUrl).port
     const pageTarget = await waitPageTarget(cdpPort)
     const ws = new WebSocket(pageTarget.webSocketDebuggerUrl)
@@ -626,8 +627,9 @@ window.__measureLiveFixes = function(cfg) {
     ws.close()
     console.log('browser geometry checks: passed (2 pointer modes x 4 widths x 2 themes x 2 ctx states x 3 locales/agents)')
   } finally {
-    proc.kill('SIGKILL')
+    try { proc.kill('SIGKILL') } catch {}
     server.close()
+    try { rmSync(profileDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) } catch {}
   }
 }
 

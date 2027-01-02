@@ -59,6 +59,8 @@ type AgentLaunchInfo struct {
 	Preflight          AgentPreflightResult         `json:"preflight"`
 	InferredFromConfig bool                         `json:"inferred_from_config"`
 	ClaudeEnvUnknown   bool                         `json:"claude_env_unknown,omitempty"`
+	AgyACPAvailable    bool                         `json:"agy_acp_available"`
+	AgyACPReason       string                       `json:"agy_acp_reason,omitempty"`
 }
 
 type agentLaunchCacheKey struct {
@@ -1949,6 +1951,12 @@ func (s *Server) apiAgentLaunchInfo(w http.ResponseWriter, r *http.Request) {
 	dir := strings.TrimSpace(r.URL.Query().Get("dir"))
 	refresh := r.URL.Query().Get("refresh") == "1"
 	info := s.fetchAgentLaunchInfo(r.Context(), sess, dir, refresh)
+	avail, reason := s.agyACPReadinessForHostID(r.Context(), sess.OwnerID, sess.HostID)
+	if avail && info.Preflight.Agents["agy"] == store.CapMissing {
+		avail, reason = false, "agy_not_installed"
+	}
+	info.AgyACPAvailable = avail
+	info.AgyACPReason = reason
 	writeJSON(w, http.StatusOK, info)
 }
 
@@ -1990,21 +1998,29 @@ func (s *Server) apiPreflightNewAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	info := s.fetchAgentLaunchInfo(r.Context(), sess, dir, b.Refresh)
+	acpAvail, acpReason := s.agyACPReadinessForHostID(r.Context(), sess.OwnerID, sess.HostID)
+	if acpAvail && info.Preflight.Agents["agy"] == store.CapMissing {
+		acpAvail, acpReason = false, "agy_not_installed"
+	}
 	if info.Preflight.PreflightFailed {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":      true,
-			"skipped": true,
-			"models":  info.Models,
+			"ok":                true,
+			"skipped":           true,
+			"models":            info.Models,
+			"agy_acp_available": acpAvail,
+			"agy_acp_reason":    acpReason,
 		})
 		return
 	}
 	if kind != "terminal" && info.Preflight.Agents[kind] == store.CapMissing {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":        false,
-			"reason":    "agent_not_installed",
-			"kind":      kind,
-			"preflight": info.Preflight,
-			"models":    info.Models,
+			"ok":                false,
+			"reason":            "agent_not_installed",
+			"kind":              kind,
+			"preflight":         info.Preflight,
+			"models":            info.Models,
+			"agy_acp_available": acpAvail,
+			"agy_acp_reason":    acpReason,
 		})
 		return
 	}
@@ -2019,11 +2035,13 @@ func (s *Server) apiPreflightNewAgent(w http.ResponseWriter, r *http.Request) {
 			reason = "dir_not_accessible"
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":        false,
-			"reason":    reason,
-			"dir_error": info.Preflight.DirError,
-			"preflight": info.Preflight,
-			"models":    info.Models,
+			"ok":                false,
+			"reason":            reason,
+			"dir_error":         info.Preflight.DirError,
+			"preflight":         info.Preflight,
+			"models":            info.Models,
+			"agy_acp_available": acpAvail,
+			"agy_acp_reason":    acpReason,
 		})
 		return
 	}
@@ -2033,18 +2051,22 @@ func (s *Server) apiPreflightNewAgent(w http.ResponseWriter, r *http.Request) {
 			reason = "backend_unavailable"
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":            false,
-			"reason":        reason,
-			"backend":       info.Preflight.Backend,
-			"backend_error": info.Preflight.BackendError,
-			"preflight":     info.Preflight,
-			"models":        info.Models,
+			"ok":                false,
+			"reason":            reason,
+			"backend":           info.Preflight.Backend,
+			"backend_error":     info.Preflight.BackendError,
+			"preflight":         info.Preflight,
+			"models":            info.Models,
+			"agy_acp_available": acpAvail,
+			"agy_acp_reason":    acpReason,
 		})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":        true,
-		"preflight": info.Preflight,
-		"models":    info.Models,
+		"ok":                true,
+		"preflight":         info.Preflight,
+		"models":            info.Models,
+		"agy_acp_available": acpAvail,
+		"agy_acp_reason":    acpReason,
 	})
 }

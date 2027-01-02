@@ -247,10 +247,67 @@ assert.equal(nbEdit.fields.find((f) => f.key === 'cell_type')?.value, 'code')
 assert.equal(nbEdit.fields.find((f) => f.key === 'edit_mode')?.value, 'replace')
 assert.equal(nbEdit.fields.find((f) => f.key === 'new_source')?.value, 'print("hello")')
 
-// Unknown tool with huge deeply nested input shows complete collapsible raw JSON.
-const deepUnknown = formatToolApprovalView({
+// MCP tool with deeply nested input surfaces server/tool identity and keeps complete collapsible JSON args.
+const deepMcp = formatToolApprovalView({
   id: 'r6',
   tool_name: 'mcp__custom__deploy',
+  tool_input: {
+    env: { prod: { region: { cluster: { payload: 'Z'.repeat(5000) + '_END_DEEP' } } } },
+  },
+  created_at_ms: 1,
+  expires_at_ms: 2,
+})
+assert.equal(deepMcp.isRawJson, false)
+assert.equal(deepMcp.fields.find((f) => f.key === 'mcp_server')?.value, 'custom')
+assert.equal(deepMcp.fields.find((f) => f.key === 'mcp_tool')?.value, 'deploy')
+const deepArgsField = deepMcp.fields.find((f) => f.key === 'arguments')
+assert.equal(deepArgsField?.collapsible, true)
+assert.ok(deepArgsField?.value.includes('_END_DEEP'), 'MCP tool nested arguments must not truncate')
+
+// R2 P1-3: Native Claude Code mcp__<server>__<tool> MUST derive identity strictly from tool_name
+// and preserve raw business keys server_name / tool_name (string or non-string) without spoofing.
+const nativeMcpBusiness = formatToolApprovalView({
+  id: 'r6-native-mcp',
+  tool_name: 'mcp__catalog__inspect',
+  tool_input: { server_name: 'local', tool_name: 'list', arguments: { depth: 2 } },
+  created_at_ms: 1,
+  expires_at_ms: 2,
+})
+assert.equal(nativeMcpBusiness.fields.find((f) => f.key === 'mcp_server')?.value, 'catalog')
+assert.equal(nativeMcpBusiness.fields.find((f) => f.key === 'mcp_tool')?.value, 'inspect')
+assert.equal(nativeMcpBusiness.fields.find((f) => f.key === 'server_name')?.value, 'local')
+assert.equal(nativeMcpBusiness.fields.find((f) => f.key === 'tool_name')?.value, 'list')
+assert.ok(nativeMcpBusiness.fields.find((f) => f.key === 'arguments')?.value.includes('"depth": 2'))
+
+const nativeMcpNonStr = formatToolApprovalView({
+  id: 'r6-native-mcp-num',
+  tool_name: 'mcp__catalog__inspect',
+  tool_input: { server_name: 123 },
+  created_at_ms: 1,
+  expires_at_ms: 2,
+})
+assert.equal(nativeMcpNonStr.fields.find((f) => f.key === 'mcp_server')?.value, 'catalog')
+assert.equal(nativeMcpNonStr.fields.find((f) => f.key === 'mcp_tool')?.value, 'inspect')
+assert.equal(nativeMcpNonStr.fields.find((f) => f.key === 'server_name')?.value, '123')
+
+// R2 P1-3: AGY _agy_mcp wrapper unwraps server_name/tool_name/arguments and never leaks _agy_mcp.
+const agyMcpWrap = formatToolApprovalView({
+  id: 'r6-agy-mcp',
+  tool_name: 'mcp__notion__notion-delete-pages',
+  tool_input: { _agy_mcp: true, server_name: 'notion', tool_name: 'notion-delete-pages', arguments: { page_id: 'p1' } },
+  created_at_ms: 1,
+  expires_at_ms: 2,
+})
+assert.equal(agyMcpWrap.fields.find((f) => f.key === 'mcp_server')?.value, 'notion')
+assert.equal(agyMcpWrap.fields.find((f) => f.key === 'mcp_tool')?.value, 'notion-delete-pages')
+assert.equal(agyMcpWrap.fields.find((f) => f.key === 'page_id')?.value, 'p1')
+assert.equal(agyMcpWrap.fields.some((f) => f.key === '_agy_mcp'), false)
+assert.equal(agyMcpWrap.rawJson.includes('_agy_mcp'), false, 'rawJson must not leak internal _agy_mcp flag')
+
+// Non-MCP unknown tool with huge deeply nested input shows complete collapsible raw JSON.
+const deepUnknown = formatToolApprovalView({
+  id: 'r6b',
+  tool_name: 'custom_unknown_deploy',
   tool_input: {
     env: { prod: { region: { cluster: { payload: 'Z'.repeat(5000) + '_END_DEEP' } } } },
   },
@@ -603,11 +660,29 @@ for (const key of [
     assert.equal(grepV.fields.find((f) => f.key === 'multiline')?.label, 'multiline')
     assert.equal(grepV.fields.find((f) => f.key === 'multiline')?.value, expected.yes)
 
-    // Unknown tool keeps raw JSON and raw keys.
+    // MCP tool surfaces server & tool identity while keeping raw argument keys.
+    const mcpV = formatToolApprovalView(
+      {
+        id: `tr-mcp-${lang}`,
+        tool_name: 'mcp__foo__bar',
+        tool_input: { command: 'not-bash', enabled: true },
+        created_at_ms: 1,
+        expires_at_ms: 2,
+      },
+      i18n.t,
+    )
+    assert.equal(mcpV.isRawJson, false)
+    assert.equal(mcpV.fields.find((f) => f.key === 'mcp_server')?.value, 'foo')
+    assert.equal(mcpV.fields.find((f) => f.key === 'mcp_tool')?.value, 'bar')
+    assert.equal(mcpV.fields.find((f) => f.key === 'command')?.isRawLabel, true)
+    assert.equal(mcpV.fields.find((f) => f.key === 'command')?.value, 'not-bash')
+    assert.equal(mcpV.fields.find((f) => f.key === 'enabled')?.value, expected.yes)
+
+    // Truly unknown non-MCP tool keeps raw JSON and raw keys.
     const unknownV = formatToolApprovalView(
       {
         id: `tr-unknown-${lang}`,
-        tool_name: 'mcp__foo__bar',
+        tool_name: 'custom_unknown_tool',
         tool_input: { command: 'not-bash', enabled: true },
         created_at_ms: 1,
         expires_at_ms: 2,
@@ -1017,7 +1092,9 @@ export function errorText(e) { return String(e) }
 `,
   ).toString('base64')}`
   const noopCompUrl = `data:text/javascript;base64,${Buffer.from(
-    `export function CodexPermissionCard() { return null }
+    `export function AgyAcpPermissionCard() { return null }
+export function isAgyAcpPermissionRequest() { return false }
+export function CodexPermissionCard() { return null }
 export function DevinPermissionCard() { return null }
 export function OpenCodePermissionCard() { return null }
 export function StructuredPlanCard() { return null }
@@ -1057,7 +1134,7 @@ export function normalizeInlineText(s) { return s }
       .replace(/from '\.\/askText'/g, `from '${askTextUrl}'`)
       .replace(/from '\.\/structuredPermLogic'/g, `from '${logicUrl}'`)
       .replace(/from '\.\/approvalReceiptLogic'/g, `from '${receiptLogicUrl}'`)
-      .replace(/from '\.\/(?:codexPermCard|codexPermLogic|devinPermCard|devinPermLogic|opencodePermCard|opencodePermLogic|sendText|structuredPlanCard|structuredPlanLogic)'/g, `from '${noopCompUrl}'`)
+      .replace(/from '\.\/(?:agyAcpPermCard|agyAcpPermLogic|codexPermCard|codexPermLogic|devinPermCard|devinPermLogic|opencodePermCard|opencodePermLogic|sendText|structuredPlanCard|structuredPlanLogic)'/g, `from '${noopCompUrl}'`)
   const { StructuredPermissionCard } = await import(toDataUrl(cardRewritten, true))
 
   function createHarness() {
@@ -1292,9 +1369,12 @@ export function normalizeInlineText(s) { return s }
   const structEnd = replySrc.indexOf('const q = cx ?', structStart)
   const structBlock = replySrc.slice(structStart, structEnd)
   assert.ok(
-    structBlock.indexOf('{shown && screenBox}') < structBlock.indexOf('<div className="convo-ask-more">') &&
-      structBlock.indexOf('{hookHint}') < structBlock.indexOf('<div className="convo-ask-more">'),
-    'ReplyDialog structured card must render screenBox and hookHint before .convo-ask-more',
+    structBlock.indexOf('{shown && screenBox}') < structBlock.indexOf('<div className="convo-ask-more">'),
+    'ReplyDialog structured card must render screenBox before .convo-ask-more',
+  )
+  assert.ok(
+    !replySrc.includes('AskHookHint'),
+    'ReplyDialog must not nag with AskHookHint on manual Claude sessions',
   )
   const genericBlock = replySrc.slice(structEnd)
   assert.ok(

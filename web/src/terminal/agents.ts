@@ -3,6 +3,7 @@ import { api, authGen, onAuthChange, type HerdrAgent, type HerdrSummary, type Ho
 import type { ExitedAgentItem } from '../api'
 import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRetry'
 import { getPrefs, usePrefs } from '../prefs'
+import type { HostAgentsDeltaMsg } from './observerDeltaLogic'
 import { isPushConnected, isPushHostCovered, onPushAgents, onPushStateChange, watchPushHosts } from './pushEvents'
 import {
   AGENTS_COVER_GAIN_THROTTLE_MS,
@@ -140,10 +141,50 @@ export const paneTitle = (s: string) => s.replace(/^[\s·✢✳✶✻✽*⠀-⣿
 // <folder>", or the folder alone); none where the title names only the
 // folder (a row says that already, or need not); else the pane's title.
 // (Nor where it is only the command the agent was started by — "claude
-// --enable-auto-mode" — as its pane shows it till the agent names it: 11-15.)
-const LAUNCH = /^(?:claude|codex|opencode|gemini|agy|devin|pi)(?:\s+-\S+(?:\s+[^-\s]\S*)?)*$/
+// --enable-auto-mode", "aswap run ...", "codex resume <uuid>" — or bare brand /
+// greeting strings like "✳ Claude Code", "Antigravity CLI", "OC | Greeting".)
+const LAUNCH =
+  /^(?:(?:claude|codex|opencode|gemini|agy|antigravity|devin|pi)(?:\s+(?:resume|continue|run|-\S+)(?:\s+\S+)*)?|aswap\s+run(?:\s+\S+)*)$/i
+const BARE_BRAND_TITLE = new Set([
+  'claude',
+  'claude code',
+  'antigravity',
+  'antigravity cli',
+  'agy',
+  'codex',
+  'openai codex',
+  'opencode',
+  'oc',
+  'devin',
+  'pi',
+  'greeting',
+  'new chat',
+  'untitled',
+  '新对话',
+])
+const BRAND_TITLE_PREFIXES: readonly RegExp[] = [
+  /^antigravity(?:\s+cli)?\s*[·|]\s*/i,
+  /^(?:opencode|oc)\s*[·|]\s*/i,
+  /^claude\s+code\s*[·|]\s*/i,
+  /^codex\s*[·|]\s*/i,
+]
+function cleanAgentPaneTitle(raw: string): string {
+  let t = paneTitle(raw)
+  if (!t || LAUNCH.test(t)) return ''
+  for (const rx of BRAND_TITLE_PREFIXES) {
+    if (rx.test(t)) {
+      t = t.replace(rx, '').trim()
+      break
+    }
+  }
+  if (!t || LAUNCH.test(t) || BARE_BRAND_TITLE.has(t.toLowerCase())) return ''
+  return t
+}
 export const paneName = (a: HerdrAgent, hostShort?: string) => {
-  if (a.thread_title) return a.thread_title
+  if (a.thread_title) {
+    const tt = cleanAgentPaneTitle(a.thread_title)
+    if (tt) return tt
+  }
   // (Devin titles its pane "devin: <its session's title>", the folder's name till it has one.)
   let t = a.bare_title ? '' : paneTitle(a.title)
   if (isDefaultShellTitle(t, hostShort)) return ''
@@ -151,7 +192,7 @@ export const paneName = (a: HerdrAgent, hostShort?: string) => {
     t = t.replace(/^devin:\s*/i, '')
     if (t === a.cwd.split('/').filter(Boolean).pop()) t = ''
   }
-  return LAUNCH.test(t) ? '' : t
+  return cleanAgentPaneTitle(t)
 }
 
 function isMuxSummary(m: SessionInfo['meta']): m is HerdrSummary | TmuxSummary {
@@ -248,7 +289,10 @@ function listAgentsCached(
   }
   for (const s of sessions) {
     const m = s.meta
-    const hasSummary = (s.persistence === 'herdr' && m?.t === 'herdr') || (s.persistence === 'tmux' && m?.t === 'tmux')
+    const hasSummary =
+      (s.persistence === 'herdr' && m?.t === 'herdr') ||
+      (s.persistence === 'tmux' && m?.t === 'tmux') ||
+      (s.persistence === 'acp' && m?.t === 'herdr')
     if (!hasSummary || !isMuxSummary(m)) {
       if (s.persistence === 'tmux' || s.persistence === 'herdr') others.push(s)
       continue
@@ -652,6 +696,8 @@ export function forgetSessions() {
   listFailed = false
   persistedTitlesCache = null
   persistedTitlesCacheKey = ''
+  discoveredShellCountsByHost.clear()
+  shellCountListeners.forEach((f) => f())
   told()
   visibleHostListeners.forEach((f) => f())
 }
@@ -849,6 +895,105 @@ export function applySessionStatePush(msg: {
   listViewSeq++
   told()
   readSessionsFromPush()
+}
+
+const discoveredShellCountsByHost = new Map<number, number>()
+const shellCountListeners = new Set<() => void>()
+
+export function getTotalDiscoveredShellCount(): number {
+  let n = 0
+  for (const v of discoveredShellCountsByHost.values()) n += v
+  return n
+}
+
+export function useDiscoveredShellCount(): number {
+  const [n, setN] = useState(getTotalDiscoveredShellCount)
+  useEffect(() => {
+    const on = () => setN(getTotalDiscoveredShellCount())
+    shellCountListeners.add(on)
+    on()
+    return () => void shellCountListeners.delete(on)
+  }, [])
+  return n
+}
+
+function isObsSession(s: SessionInfo): boolean {
+  return s.observed === true || s.id.startsWith('obs_')
+}
+
+function obsCoveredByReal(obs: SessionInfo, real: SessionInfo): boolean {
+  if (obs.host_id !== real.host_id || obs.persistence !== real.persistence) return false
+  if (obs.persistence === 'tmux') {
+    const obsSid = obs.tmux_session_id || obs.identity_tuple?.session_id || (obs.meta?.t === 'tmux' ? obs.meta.session_id : '')
+    const realSid = real.tmux_session_id || (real.meta?.t === 'tmux' ? real.meta.session_id : '')
+    const obsSock = obs.identity_tuple?.socket_path || obs.tmux_socket || ''
+    const realSock = (real.meta?.t === 'tmux' ? real.meta.socket_path : '') || real.tmux_socket || ''
+    if (obsSid && realSid) {
+      if (obsSid !== realSid) return false
+      if (obsSock && realSock && obsSock !== realSock) return false
+      return true
+    }
+    return !!obs.mux_session && obs.mux_session === real.mux_session && obsSock === realSock
+  }
+  if (obs.persistence === 'herdr') {
+    const a = (obs.mux_session ?? '').trim() || 'default'
+    const b = (real.mux_session ?? '').trim() || 'default'
+    return a === b
+  }
+  return false
+}
+
+// Applies an incremental HostObserver `host_agents_delta` frame directly to
+// the in-memory session cache without triggering a GET /api/sessions refetch storm.
+export function applyHostAgentsDeltaPush(msg: {
+  t: 'host_agents_delta'
+  host: number
+  upserts?: unknown[]
+  removed?: string[]
+  shell_count?: number
+}) {
+  if (typeof msg.shell_count === 'number' && Number.isFinite(msg.shell_count)) {
+    const prev = discoveredShellCountsByHost.get(msg.host) ?? 0
+    if (prev !== msg.shell_count) {
+      if (msg.shell_count > 0) discoveredShellCountsByHost.set(msg.host, msg.shell_count)
+      else discoveredShellCountsByHost.delete(msg.host)
+      shellCountListeners.forEach((fn) => fn())
+    }
+  }
+  const delta: HostAgentsDeltaMsg = {
+    t: 'host_agents_delta',
+    host: msg.host,
+    upserts: Array.isArray(msg.upserts) ? (msg.upserts as SessionInfo[]) : [],
+    removed: Array.isArray(msg.removed) ? msg.removed : [],
+    shell_count: msg.shell_count,
+  }
+  const removed = new Set(delta.removed ?? [])
+  const next: SessionInfo[] = []
+  const byId = new Map<string, number>()
+  for (const s of rawList ?? []) {
+    if (removed.has(s.id) && isObsSession(s)) continue
+    byId.set(s.id, next.length)
+    next.push(s)
+  }
+  for (const u of delta.upserts ?? []) {
+    if (!u || typeof u.id !== 'string' || !u.id) continue
+    const idx = byId.get(u.id)
+    if (idx !== undefined) next[idx] = u
+    else {
+      byId.set(u.id, next.length)
+      next.push(u)
+    }
+  }
+  const reals = next.filter((s) => !isObsSession(s))
+  const patched = reals.length === 0 ? next : next.filter((s) => !isObsSession(s) || !reals.some((r) => obsCoveredByReal(s, r)))
+  serverRawList = patched
+  rawList = patched
+  lastList = withExpected(rawList)
+  observeHerdrGenerations(lastList)
+  listViewSeq++
+  listFailed = false
+  lastListError = null
+  told()
 }
 
 // A change asked for here and answered, shown at once — not when the next
@@ -1056,10 +1201,40 @@ function loadPersistedTitles(): Map<string, string> {
   return map
 }
 
+const PERSIST_FALLBACK_RE = /^.+ · (?:Claude Code|Codex|OpenCode|Antigravity|Devin|pi)$/
+const PERSIST_SLASH_OR_OPT_RE = /^(?:\/[a-z0-9:_-]+(?:\s+\S{0,32})?|[A-F]|\d{1,2}|(?:选|选择|方案|option|choice)\s*[A-F0-9]+)$/i
+const PERSIST_TERSE_EXACT = new Set([
+  'yes', 'yeah', 'yep', 'no', 'ok', 'okay', 'sure', 'fine', 'lgtm', 'ship it', 'do it',
+  'go ahead', 'proceed', 'continue', 'keep going', 'resume', 'commit', 'push',
+  'commit + push', 'commit and push', 'deploy', 'deploy to prod', 'deploy to production',
+  'delete', 'cancel', 'stop', 'retry',
+  '好', '好的', '行', '可以', '嗯', '收到', '明白', '同意', '确认',
+  '做', '做吧', '全部做', '全部做吧', '都做', '都做吧', '修改', '修改吧', '改吧',
+  '继续', '继续吧', '继续你的工作', '提交', '提交吧', '推送', '部署', '部署吧',
+  '部署到生产环境', '删除', '删除吧', '汇报进度', '汇报一下当前的进度',
+  '好的，你来整理和设计方案', '可以，做吧', '你被 kill 了', '你被kill了',
+])
+
+function isPersistableAgentTitle(raw: string): boolean {
+  const t = cleanAgentPaneTitle(raw)
+  if (!t) return false
+  if (PERSIST_FALLBACK_RE.test(t)) return false
+  if (PERSIST_SLASH_OR_OPT_RE.test(t)) return false
+  const stripped = t.replace(/[.!?,;~…？！。，；、]+$/g, '').trim()
+  if (!stripped) return false
+  if (PERSIST_TERSE_EXACT.has(stripped.toLowerCase()) || PERSIST_TERSE_EXACT.has(stripped.replace(/\s+/g, ''))) {
+    return false
+  }
+  return true
+}
+
 export function persistAgentTitle(sessionId: string | undefined, title: string | undefined): void {
   const sid = (sessionId ?? '').trim()
-  const t = (title ?? '').trim()
-  if (!sid || !t || sid === '00000000-0000-0000-0000-000000000000') return
+  const raw = (title ?? '').trim()
+  if (!sid || !raw || sid === '00000000-0000-0000-0000-000000000000') return
+  if (!isPersistableAgentTitle(raw)) return
+  const t = cleanAgentPaneTitle(raw)
+  if (!t) return
   const storageKey = scopedUserKey(PERSISTED_TITLES_KEY)
   const map = loadPersistedTitles()
   if (map.get(sid) === t) return
@@ -1082,7 +1257,17 @@ export function persistAgentTitle(sessionId: string | undefined, title: string |
 export function readPersistedAgentTitle(sessionId: string | undefined): string | undefined {
   const sid = (sessionId ?? '').trim()
   if (!sid || sid === '00000000-0000-0000-0000-000000000000') return undefined
-  return loadPersistedTitles().get(sid)
+  const v = loadPersistedTitles().get(sid)
+  return v && isPersistableAgentTitle(v) ? cleanAgentPaneTitle(v) : undefined
+}
+
+// Whether a herdr subagent shares the same workspace as its parent pane, so
+// tabs, palette, status bar, and alerts avoid echoing the parent workspace name.
+export function hasSameWsParent(r: AgentRow, rows: readonly AgentRow[]): boolean {
+  if (r.lost || !r.a.parent_pane || !r.wsId) return false
+  const parentKey = agentKey(r.s, r.a.parent_pane)
+  const parent = rows.find((x) => x.key === parentKey)
+  return !!parent && parent.wsId === r.wsId
 }
 
 // Single shared agent naming function used across sidebar, tabs, status bar
@@ -1093,15 +1278,26 @@ export function unifiedAgentTitle(
   opts?: { cachedTitle?: string; sameWsParent?: boolean },
 ): string {
   const hostShort = r.s.meta?.t === 'tmux' ? r.s.meta.host_short : undefined
+  const threadNamed =
+    (isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title ? cleanAgentPaneTitle(r.a.thread_title) : ''
+  const cachedNamed = opts?.cachedTitle ? cleanAgentPaneTitle(opts.cachedTitle) : ''
+  const readNamed = titleRead(r) ? cleanAgentPaneTitle(titleRead(r)!) : ''
   const named =
-    ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) ||
-    opts?.cachedTitle ||
-    titleRead(r) ||
+    threadNamed ||
+    cachedNamed ||
+    readNamed ||
     paneName(r.a, hostShort) ||
     readPersistedAgentTitle(r.a.session) ||
     ''
   if (r.s.persistence === 'tmux') {
-    return tmuxRowTitle({ sessionTitle: named, cwd: r.a.cwd, agent: r.a.agent })
+    return tmuxRowTitle({
+      sessionTitle: named,
+      windowName: r.ws,
+      autoRename: r.wsAutoRename,
+      currentCmd: r.a.current_cmd,
+      cwd: r.a.cwd,
+      agent: r.a.agent,
+    })
   }
   const said = named || fallbackAgentTitle(r.a.cwd, r.a.agent) || r.a.agent
   return herdrRowTitle({
@@ -1118,7 +1314,7 @@ export function unifiedAgentTitle(
 // What an agent is called where it is listed alone (the palette, the status
 // bar's list, in-page alerts): delegates to unifiedAgentTitle so it matches
 // the sidebar and tabs.
-export const rowTitle = (r: AgentRow) => unifiedAgentTitle(r)
+export const rowTitle = (r: AgentRow, opts?: { sameWsParent?: boolean }) => unifiedAgentTitle(r, opts)
 
 // Resolve the unified display title for an /agents?s=...&pane=... alert URL
 // using the exact same resolveAgentDeepLink rules as clicking the alert (so
@@ -1138,7 +1334,7 @@ export function resolveAlertAgentTitle(url?: string): string | undefined {
       const hitInst =
         rows.find((r) => r.a.instance_id === inst && (r.s.id === sid || r.s.standalone_exited)) ??
         rows.find((r) => r.a.instance_id === inst)
-      if (hitInst) return rowTitle(hitInst)
+      if (hitInst) return rowTitle(hitInst, { sameWsParent: hasSameWsParent(hitInst, rows) })
     }
     const entries = rows.map((r) => ({ key: r.key, s: r.s, pane: r.a.pane_id, row: r }))
     const stable = parseStableSessionIdentity(u.searchParams)
@@ -1148,7 +1344,7 @@ export function resolveAlertAgentTitle(url?: string): string | undefined {
       { s: sid, pane, ...(inst ? { inst } : {}), ...(stable ? { stable } : {}) },
       { exitedAgentsOn: exitedAgentsEnabledFlag || rows.some((r) => !!r.a.exited) },
     )
-    return hit ? rowTitle(hit.row) : undefined
+    return hit ? rowTitle(hit.row, { sameWsParent: hasSameWsParent(hit.row, rows) }) : undefined
   } catch {
     return undefined
   }
@@ -1190,6 +1386,7 @@ export function sessionAgents(
   s: SessionInfo,
   opts?: CountAgentsOpts,
 ): { waiting: number; working: number; done: number; lost: boolean } | null {
+  if (s.ephemeral || s.host_id <= 0) return null
   // (A herdr session herdr has said nothing of yet, as it starts: not known —
   // told so, not as all well — review b006ffd.)
   if (!isMuxSummary(s.meta)) return s.persistence === 'herdr' ? { waiting: 0, working: 0, done: 0, lost: true } : null
@@ -1771,7 +1968,7 @@ export function currentHerdrSnapshot(sessionId: string, pane: string | undefined
   const cacheKey = `${sessionId}\0${pane}`
   if (cache.snapshots.has(cacheKey)) return cache.snapshots.get(cacheKey)
   const s = cache.sessionsById.get(sessionId)
-  if (!s || (s.persistence !== 'herdr' && s.persistence !== 'tmux')) {
+  if (!s || (s.persistence !== 'herdr' && s.persistence !== 'tmux' && s.persistence !== 'acp')) {
     cache.snapshots.set(cacheKey, undefined)
     return undefined
   }

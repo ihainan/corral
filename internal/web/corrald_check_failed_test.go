@@ -390,7 +390,7 @@ func TestRound3GatewaySendRetryOnExit24(t *testing.T) {
 			out, status := sshFn(cmd)
 			return sshExecReply(out, status)
 		})
-		env.sess.Persistence = "tmux"
+		env.sess.SetPersistence("tmux")
 		env.sess.TmuxSession = "s1"
 		env.sess.SetTmuxIdentity("$0", "99", "")
 		env.srv.cfg = &config.Config{}

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"os"
@@ -894,11 +895,13 @@ func TestHostProbeEndpointAndDiagnosticsResponse(t *testing.T) {
 	}
 
 	// Ask-password host without open session returns 409 on probe.
-	r = alice.do("POST", "/api/hosts", map[string]any{
-		"name": "ask-box", "address": "127.0.0.1", "port": srv.Addr.Port, "username": "alice", "auth": "ask",
+	askSeed, err := h.store.CreateHost(context.Background(), &store.Host{
+		OwnerID: h.userID(alice), Name: "ask-box", Address: "127.0.0.1", Port: srv.Addr.Port, Username: "alice", Auth: store.AuthAsk, Persistence: store.PersistTmux,
 	})
-	mustStatus(t, r, http.StatusCreated, "create ask host")
-	askID := int64(r.json()["id"].(float64))
+	if err != nil {
+		t.Fatalf("seed legacy ask host: %v", err)
+	}
+	askID := askSeed.ID
 	r = alice.do("POST", "/api/hosts/"+strconv.FormatInt(askID, 10)+"/probe", nil)
 	mustStatus(t, r, http.StatusConflict, "probe ask host without session")
 	if r.json()["error"] != "ask_auth_requires_session" {

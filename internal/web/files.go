@@ -336,7 +336,7 @@ func channelLost(err error) bool {
 // runningSession resolves the {id} of a file request to one of the user's
 // running sessions, or writes the error.
 func (s *Server) runningSession(w http.ResponseWriter, r *http.Request) (*term.Session, bool) {
-	sess, err := s.terms.Get(currentUser(r).ID, r.PathValue("id"))
+	sess, err := s.resolveWorkSession(currentUser(r).ID, r.PathValue("id"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return nil, false
@@ -421,6 +421,71 @@ func entryType(m fs.FileMode) string {
 	return "other"
 }
 
+// listRemoteDir lists dir over SFTP, resolving "." via RealPath when dir is empty.
+func listRemoteDir(c *sftplite.Client, dir string) (string, []fileEntry, bool, error) {
+	if dir == "" {
+		home, err := c.Getwd()
+		if err != nil {
+			return "", nil, false, err
+		}
+		var ok bool
+		if dir, ok = cleanRemotePath(home); !ok {
+			return "", nil, false, errors.New("unusable home folder")
+		}
+	}
+	// At most maxListEntries are read: a huge folder is never read whole
+	// (the entries shown are the first ones the host lists, sorted).
+	infos, more, err := c.ReadDirLimit(dir, maxListEntries)
+	if err != nil {
+		if fi, serr := c.Stat(dir); serr == nil && !fi.IsDir() {
+			return "", nil, false, errNotDir
+		}
+		return "", nil, false, err
+	}
+	var entries []fileEntry
+	for _, fi := range infos {
+		name := fi.Name()
+		if name == "." || name == ".." || !validName(name) {
+			continue // a name we could not address again
+		}
+		e := fileEntry{Name: name, Type: entryType(fi.Mode()), Size: fi.Size(), Mtime: fi.ModTime().Unix(), Mode: fi.Mode().String()}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			e.Link, e.Type = true, "other"
+		}
+		entries = append(entries, e)
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+	// Links are looked up after sorting so the first ones shown get a type.
+	var links []int
+	for i := range entries {
+		if entries[i].Link {
+			links = append(links, i)
+		}
+	}
+	if len(links) > maxLinkStats {
+		links = links[:maxLinkStats]
+	}
+	statLinks(c, dir, entries, links)
+	return dir, entries, more, nil
+}
+
+// mkdirRemoteDir creates a single directory level at full, returning fs.ErrExist
+// when an entry already exists at that path.
+func mkdirRemoteDir(c *sftplite.Client, full string) error {
+	if _, err := c.Lstat(full); err == nil {
+		return fs.ErrExist
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	err := c.Mkdir(full)
+	if err != nil && !errors.Is(err, fs.ErrExist) && !errors.Is(err, fs.ErrPermission) && !errors.Is(err, fs.ErrNotExist) {
+		if _, lerr := c.Lstat(full); lerr == nil {
+			return fs.ErrExist
+		}
+	}
+	return err
+}
+
 // apiFilesList lists a folder; without a path, the remote home folder.
 func (s *Server) apiFilesList(w http.ResponseWriter, r *http.Request) {
 	sess, ok := s.runningSession(w, r)
@@ -437,49 +502,9 @@ func (s *Server) apiFilesList(w http.ResponseWriter, r *http.Request) {
 	var entries []fileEntry
 	truncated := false
 	err := s.withSFTP(r.Context(), sess, fileOpTimeout, func(c *sftplite.Client) error {
-		if dir == "" {
-			home, err := c.Getwd()
-			if err != nil {
-				return err
-			}
-			if dir, ok = cleanRemotePath(home); !ok {
-				return errors.New("unusable home folder")
-			}
-		}
-		// At most maxListEntries are read: a huge folder is never read whole
-		// (the entries shown are the first ones the host lists, sorted).
-		infos, more, err := c.ReadDirLimit(dir, maxListEntries)
-		if err != nil {
-			if fi, serr := c.Stat(dir); serr == nil && !fi.IsDir() {
-				return errNotDir
-			}
-			return err
-		}
-		for _, fi := range infos {
-			name := fi.Name()
-			if name == "." || name == ".." || !validName(name) {
-				continue // a name we could not address again
-			}
-			e := fileEntry{Name: name, Type: entryType(fi.Mode()), Size: fi.Size(), Mtime: fi.ModTime().Unix(), Mode: fi.Mode().String()}
-			if fi.Mode()&fs.ModeSymlink != 0 {
-				e.Link, e.Type = true, "other"
-			}
-			entries = append(entries, e)
-		}
-		sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
-		// Links are looked up after sorting so the first ones shown get a type.
-		var links []int
-		for i := range entries {
-			if entries[i].Link {
-				links = append(links, i)
-			}
-		}
-		if len(links) > maxLinkStats {
-			links = links[:maxLinkStats]
-		}
-		statLinks(c, dir, entries, links)
-		truncated = more
-		return nil
+		var lerr error
+		dir, entries, truncated, lerr = listRemoteDir(c, dir)
+		return lerr
 	})
 	if err != nil {
 		writeFileError(w, err)
@@ -535,10 +560,7 @@ func (s *Server) apiFilesMkdir(w http.ResponseWriter, r *http.Request) {
 	}
 	full := path.Join(dir, b.Name)
 	err := s.withSFTP(r.Context(), sess, fileOpTimeout, func(c *sftplite.Client) error {
-		if _, err := c.Lstat(full); err == nil {
-			return fs.ErrExist
-		}
-		return c.Mkdir(full)
+		return mkdirRemoteDir(c, full)
 	})
 	if err != nil {
 		writeFileError(w, err)
@@ -1370,6 +1392,8 @@ func (s *Server) pathPrefix(ctx context.Context, sess *term.Session) string {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	switch sess.CurrentPersistence() {
+	case persistACP:
+		return "@"
 	case "herdr":
 		socket := s.herdrSocks.get(sess.ID)
 		if socket == "" {

@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, ApiError, errorText } from '../api'
 import { relTime, t } from '../i18n'
+import { AgyAcpPermissionCard } from './agyAcpPermCard'
+import { isAgyAcpPermissionRequest } from './agyAcpPermLogic'
 import { formatReceiptText, receiptMatchesStructuredRequest } from './approvalReceiptLogic'
 import { choiceText } from './askText'
 import type { PushApprovalReceipt } from './pushEventsLogic'
@@ -161,6 +163,22 @@ export function StructuredPermissionCard({
   onAct,
   onDone,
 }: StructuredPermissionCardProps) {
+  if (isAgyAcpPermissionRequest(request)) {
+    return (
+      <AgyAcpPermissionCard
+        sessionId={sessionId}
+        pane={pane}
+        agentSession={agentSession}
+        request={request}
+        externalReceipt={externalReceipt}
+        latestEntryMs={latestEntryMs}
+        agentRunning={agentRunning}
+        onReceiptConfirmed={onReceiptConfirmed}
+        onAct={onAct}
+        onDone={onDone}
+      />
+    )
+  }
   if (isOpenCodePermissionRequest(request)) {
     return (
       <OpenCodePermissionCard

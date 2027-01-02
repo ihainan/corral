@@ -2303,6 +2303,176 @@ func TestAPIAgentModelsOpenCodeExecRefreshErrorsAndSingleflight(t *testing.T) {
 	}
 }
 
+func TestAPIAgentModelsOpenCodeCLIFallbackOnColdV25(t *testing.T) {
+	// Unit-check parseOpenCodeModelsCLI edge cases (blank/ANSI/non-ref/dedup/empty).
+	if _, _, err := parseOpenCodeModelsCLI([]byte("  \n\x1b[2Kloading...\nnot-a-model\nhttps://opencode.ai/docs\n/usr/local/bin\n")); !errors.Is(err, errOCModelsEmpty) {
+		t.Fatalf("parseOpenCodeModelsCLI non-refs err = %v, want errOCModelsEmpty", err)
+	}
+	parsed, provs, err := parseOpenCodeModelsCLI([]byte("\n\x1b[32mopencode-go/deepseek-v4.1-flash\x1b[0m\n\x1b[2Kbad/line\nplain heading\nopencode-go/deepseek-v4.1-flash\ngoogle-ai-plan/gemini-4-carbon\n"))
+	if err != nil {
+		t.Fatalf("parseOpenCodeModelsCLI valid err = %v", err)
+	}
+	if len(parsed) != 2 ||
+		parsed[0].ProviderID != "opencode-go" || parsed[0].ID != "deepseek-v4.1-flash" || parsed[0].Name != "deepseek-v4.1-flash" ||
+		parsed[1].ProviderID != "google-ai-plan" || parsed[1].ID != "gemini-4-carbon" || parsed[1].Name != "gemini-4-carbon" ||
+		!provs["opencode-go"] || !provs["google-ai-plan"] || len(provs) != 2 {
+		t.Fatalf("parseOpenCodeModelsCLI = models:%+v provs:%+v", parsed, provs)
+	}
+
+	modelCmd := ocAPICommand("GET", "/api/model", "")
+	provCmd := ocAPICommand("GET", "/api/provider", "")
+	cliCmd := ocModelsCLICommand()
+
+	t.Run("empty_api_data_falls_back_to_cli", func(t *testing.T) {
+		h := newHarness(t)
+		adm := h.admin()
+		hd := newFakeHerdr(t)
+
+		var (
+			modelCalls atomic.Int32
+			provCalls  atomic.Int32
+			cliCalls   atomic.Int32
+		)
+		sessID := herdrExecEnv(t, h, adm, hd, t.TempDir(), func(cmd string) func(ssh.Channel) {
+			switch cmd {
+			case modelCmd:
+				modelCalls.Add(1)
+				return sshExecReply(`{"location":{"directory":"/home/dev"},"data":[]}`, 0)
+			case provCmd:
+				provCalls.Add(1)
+				return sshExecReply(`{"data":[]}`, 0)
+			case cliCmd:
+				cliCalls.Add(1)
+				return sshExecReply("opencode-go/deepseek-v4.1-flash\ngoogle-ai-plan/gemini-4-carbon\n", 0)
+			}
+			return nil
+		})
+		sess, err := h.terms.GetAny(sessID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			ocModelCache.mu.Lock()
+			delete(ocModelCache.m, sess.HostID)
+			delete(ocModelCache.flight, sess.HostID)
+			ocModelCache.mu.Unlock()
+		})
+
+		r := adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=opencode&refresh=1", nil)
+		mustStatus(t, r, http.StatusOK, "opencode cold empty fallback")
+		body := r.json()
+		if body["refreshed"] != true || body["source"] != "detected" {
+			t.Fatalf("cold empty fallback = %+v", body)
+		}
+		if modelCalls.Load() != 1 || cliCalls.Load() != 1 || provCalls.Load() != 0 {
+			t.Fatalf("exec counts model=%d cli=%d prov=%d, want 1/1/0", modelCalls.Load(), cliCalls.Load(), provCalls.Load())
+		}
+		models := body["models"].([]any)
+		if len(models) != 2 ||
+			models[0].(map[string]any)["value"] != "opencode-go/deepseek-v4.1-flash" ||
+			models[1].(map[string]any)["value"] != "google-ai-plan/gemini-4-carbon" {
+			t.Fatalf("unexpected fallback models = %+v", models)
+		}
+
+		// Verify in-memory cache populated.
+		ocModelCache.mu.Lock()
+		ent, ok := ocModelCache.m[sess.HostID]
+		ocModelCache.mu.Unlock()
+		if !ok || len(ent.models) != 2 || !ent.providers["opencode-go"] || !ent.providers["google-ai-plan"] {
+			t.Fatalf("in-memory cache after fallback = ok:%v ent:%+v", ok, ent)
+		}
+
+		// Verify SQLite cache survives clearing memory cache without new SSH execs.
+		ocModelCache.mu.Lock()
+		delete(ocModelCache.m, sess.HostID)
+		ocModelCache.mu.Unlock()
+		r = adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=opencode", nil)
+		mustStatus(t, r, http.StatusOK, "opencode fallback cached in sqlite")
+		body = r.json()
+		if body["source"] != "detected" || len(body["models"].([]any)) != 2 || modelCalls.Load() != 1 || cliCalls.Load() != 1 {
+			t.Fatalf("sqlite cache after fallback = %+v modelCalls=%d cliCalls=%d", body, modelCalls.Load(), cliCalls.Load())
+		}
+	})
+
+	t.Run("api_sub_timeout_falls_back_to_cli", func(t *testing.T) {
+		origFetch := ocModelsFetchTimeout
+		origSub := ocModelsAPISubTimeout
+		ocModelsFetchTimeout = 500 * time.Millisecond
+		ocModelsAPISubTimeout = 40 * time.Millisecond
+		t.Cleanup(func() {
+			ocModelsFetchTimeout = origFetch
+			ocModelsAPISubTimeout = origSub
+		})
+
+		h := newHarness(t)
+		adm := h.admin()
+		hd := newFakeHerdr(t)
+
+		releaseHang := make(chan struct{})
+		t.Cleanup(func() {
+			select {
+			case <-releaseHang:
+			default:
+				close(releaseHang)
+			}
+		})
+
+		var (
+			modelCalls atomic.Int32
+			provCalls  atomic.Int32
+			cliCalls   atomic.Int32
+		)
+		sessID := herdrExecEnv(t, h, adm, hd, t.TempDir(), func(cmd string) func(ssh.Channel) {
+			switch cmd {
+			case modelCmd:
+				modelCalls.Add(1)
+				return func(ch ssh.Channel) {
+					select {
+					case <-releaseHang:
+					case <-time.After(2 * time.Second):
+					}
+					_ = ch.CloseWrite()
+					_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+				}
+			case provCmd:
+				provCalls.Add(1)
+				return sshExecReply(`{"data":[]}`, 0)
+			case cliCmd:
+				cliCalls.Add(1)
+				return sshExecReply("opencode-go/deepseek-v4.1-flash\ngoogle-ai-plan/gemini-4-carbon\n", 0)
+			}
+			return nil
+		})
+		sess, err := h.terms.GetAny(sessID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			ocModelCache.mu.Lock()
+			delete(ocModelCache.m, sess.HostID)
+			delete(ocModelCache.flight, sess.HostID)
+			ocModelCache.mu.Unlock()
+		})
+
+		r := adm.do("GET", "/api/sessions/"+sessID+"/agent-models?kind=opencode&refresh=1", nil)
+		mustStatus(t, r, http.StatusOK, "opencode api sub-timeout fallback")
+		body := r.json()
+		if body["refreshed"] != true || body["source"] != "detected" {
+			t.Fatalf("api sub-timeout fallback = %+v", body)
+		}
+		if modelCalls.Load() != 1 || cliCalls.Load() != 1 || provCalls.Load() != 0 {
+			t.Fatalf("exec counts model=%d cli=%d prov=%d, want 1/1/0", modelCalls.Load(), cliCalls.Load(), provCalls.Load())
+		}
+		models := body["models"].([]any)
+		if len(models) != 2 ||
+			models[0].(map[string]any)["value"] != "opencode-go/deepseek-v4.1-flash" ||
+			models[1].(map[string]any)["value"] != "google-ai-plan/gemini-4-carbon" {
+			t.Fatalf("unexpected sub-timeout fallback models = %+v", models)
+		}
+		close(releaseHang)
+	})
+}
+
 func TestOpenCodeLongModelRefConversationPreservedNewAgentFiltered(t *testing.T) {
 	h := newHarness(t)
 	adm := h.admin()
@@ -2660,7 +2830,7 @@ func TestDevinInitialPromptNotInCmdline(t *testing.T) {
 	// 1. Waits through non-idle startup, retries once on pre-send exit 3, then delivers via gated paste.
 	var procCalls, sendCalls int
 	var gotPrompt, gotDigest, gotSID string
-	okSent := deliverDevinInitialPrompt(context.Background(), secret, devinInitialPromptIO{
+	resSent := deliverDevinInitialPrompt(context.Background(), secret, devinInitialPromptIO{
 		findProc: func(context.Context) (int64, int64, string, bool) {
 			procCalls++
 			if procCalls == 1 {
@@ -2683,13 +2853,13 @@ func TestDevinInitialPromptNotInCmdline(t *testing.T) {
 			return nil
 		},
 	}, 2*time.Second, 5*time.Millisecond)
-	if !okSent || sendCalls != 2 || gotPrompt != secret || gotDigest != wantDigest || gotSID != "cuddly-dime" {
-		t.Fatalf("deliverDevinInitialPrompt: ok=%v sendCalls=%d prompt=%q digest=%q sid=%q", okSent, sendCalls, gotPrompt, gotDigest, gotSID)
+	if resSent != promptSucceeded || sendCalls != 2 || gotPrompt != secret || gotDigest != wantDigest || gotSID != "cuddly-dime" {
+		t.Fatalf("deliverDevinInitialPrompt: res=%v sendCalls=%d prompt=%q digest=%q sid=%q", resSent, sendCalls, gotPrompt, gotDigest, gotSID)
 	}
 
-	// 2. Non-idle (approval/picker) screen never pastes and returns false on timeout.
+	// 2. Non-idle (approval/picker) screen never pastes and returns promptNotRun on timeout.
 	sendCalls = 0
-	okSent = deliverDevinInitialPrompt(context.Background(), secret, devinInitialPromptIO{
+	resSent = deliverDevinInitialPrompt(context.Background(), secret, devinInitialPromptIO{
 		findProc: func(context.Context) (int64, int64, string, bool) {
 			return 42, 9001, convoNoSession, true
 		},
@@ -2701,13 +2871,13 @@ func TestDevinInitialPromptNotInCmdline(t *testing.T) {
 			return nil
 		},
 	}, 30*time.Millisecond, 5*time.Millisecond)
-	if okSent || sendCalls != 0 {
-		t.Fatalf("non-idle screen must not send: ok=%v sendCalls=%d", okSent, sendCalls)
+	if resSent != promptNotRun || sendCalls != 0 {
+		t.Fatalf("non-idle screen must not send: res=%v sendCalls=%d", resSent, sendCalls)
 	}
 
-	// 3. Uncertain / post-send error stops immediately without retrying.
+	// 3. Uncertain / post-send error stops immediately without retrying and returns promptUnknown.
 	sendCalls = 0
-	okSent = deliverDevinInitialPrompt(context.Background(), secret, devinInitialPromptIO{
+	resSent = deliverDevinInitialPrompt(context.Background(), secret, devinInitialPromptIO{
 		findProc: func(context.Context) (int64, int64, string, bool) {
 			return 42, 9001, convoNoSession, true
 		},
@@ -2719,8 +2889,8 @@ func TestDevinInitialPromptNotInCmdline(t *testing.T) {
 			return errors.New("connection dropped after paste")
 		},
 	}, 200*time.Millisecond, 5*time.Millisecond)
-	if okSent || sendCalls != 1 {
-		t.Fatalf("uncertain error must not retry: ok=%v sendCalls=%d", okSent, sendCalls)
+	if resSent != promptUnknown || sendCalls != 1 {
+		t.Fatalf("uncertain error must not retry and return promptUnknown: res=%v sendCalls=%d", resSent, sendCalls)
 	}
 }
 
@@ -2862,4 +3032,92 @@ exit 0
 	if !strings.Contains(outStr, "pane %12 4321") || !strings.HasSuffix(strings.TrimSpace(outStr), "started") {
 		t.Fatalf("unexpected inSession output: %q", outStr)
 	}
+}
+
+func TestHerdrSpawnPathInjectedAndCached(t *testing.T) {
+	t.Run("injected_and_cached", func(t *testing.T) {
+		h := newHarness(t)
+		adm := h.admin()
+		hd := newFakeHerdr(t)
+		const wantPath = "/home/user/.nvm/versions/node/v24.21.0/bin:/usr/bin"
+		var pathCalls atomic.Int32
+		sessID := herdrExecEnv(t, h, adm, hd, t.TempDir(), func(cmd string) func(ssh.Channel) {
+			if cmd == herdrSpawnPathCommand {
+				pathCalls.Add(1)
+				return sshExecReply(herdrSpawnPathMarker+wantPath+"\n", 0)
+			}
+			if strings.Contains(cmd, "herdr agent start") {
+				return sshExecReply(`{"result":{"ok":true}}`+"\n", 0)
+			}
+			return nil
+		})
+
+		r1 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  "/tmp",
+			"kind": "opencode",
+			"key":  "herdr-path-1111",
+		})
+		mustStatus(t, r1, http.StatusOK, "first herdr opencode launch")
+
+		r2 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  "/tmp",
+			"kind": "opencode",
+			"key":  "herdr-path-2222",
+		})
+		mustStatus(t, r2, http.StatusOK, "second herdr opencode launch")
+
+		if got := pathCalls.Load(); got != 1 {
+			t.Fatalf("herdrSpawnPathCommand exec count = %d, want 1 (cached across launches)", got)
+		}
+
+		var creates []map[string]any
+		for _, ev := range hd.typed() {
+			if ev["method"] == "workspace.create" {
+				creates = append(creates, ev)
+			}
+		}
+		if len(creates) != 2 {
+			t.Fatalf("workspace.create count = %d, want 2", len(creates))
+		}
+		for i, c := range creates {
+			envMap, _ := c["env"].(map[string]any)
+			if envMap == nil || envMap["PATH"] != wantPath {
+				t.Fatalf("workspace.create[%d] env = %+v, want PATH=%q", i, c["env"], wantPath)
+			}
+		}
+	})
+
+	t.Run("unhandled_exec_gracefully_omits_path", func(t *testing.T) {
+		h := newHarness(t)
+		adm := h.admin()
+		hd := newFakeHerdr(t)
+		sessID := herdrExecEnv(t, h, adm, hd, t.TempDir(), func(cmd string) func(ssh.Channel) {
+			if strings.Contains(cmd, "herdr agent start") {
+				return sshExecReply(`{"result":{"ok":true}}`+"\n", 0)
+			}
+			return nil
+		})
+
+		r := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  "/tmp",
+			"kind": "opencode",
+			"key":  "herdr-path-3333",
+		})
+		mustStatus(t, r, http.StatusOK, "herdr launch when spawn path exec is unhandled")
+
+		var creates []map[string]any
+		for _, ev := range hd.typed() {
+			if ev["method"] == "workspace.create" {
+				creates = append(creates, ev)
+			}
+		}
+		if len(creates) != 1 {
+			t.Fatalf("workspace.create count = %d, want 1", len(creates))
+		}
+		if envMap, ok := creates[0]["env"].(map[string]any); ok {
+			if _, hasPath := envMap["PATH"]; hasPath {
+				t.Fatalf("expected no PATH in workspace.create env when exec unhandled, got %+v", envMap)
+			}
+		}
+	})
 }

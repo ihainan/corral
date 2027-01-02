@@ -185,9 +185,15 @@ export interface Host {
   shared_account?: boolean // true when another Corral user binds the same host account
   capabilities?: HostCapabilities
   install_hints_muted?: boolean
+  auto_discover_agents?: boolean
+  access_reason?: string
+  credential_kind?: 'private_key' | 'password' | 'none'
+  access_state?: 'ready' | 'needs_credential' | 'legacy_ask' | 'credential_unreadable' | 'host_key_unverified' | 'jump_unavailable'
   credential_unreadable?: boolean
   host_key_trusted?: boolean
   corrald_running?: boolean
+  agy_acp_available?: boolean
+  agy_acp_reason?: string
   experience_level?: ExperienceLevel
   diagnostics?: HostDiagnostics
 }
@@ -209,6 +215,39 @@ export interface SessionMetaNotice {
   no_mux?: boolean
 }
 
+export interface ObservedIdentity {
+  host_id: number
+  mux_kind: 'herdr' | 'tmux' | string
+  socket_path?: string
+  server_id?: string
+  session_id?: string
+  session_name?: string
+  session_dir?: string
+}
+
+export interface GitLandedInfo {
+  state: 'dirty' | 'ahead' | 'landed' | 'unknown'
+  branch?: string
+  base_branch?: string
+  ahead?: number
+  dirty_count?: number
+  checked_at: number
+}
+
+export interface DiscoveredShell {
+  host_id: number
+  host_name: string
+  mux_kind: 'herdr' | 'tmux'
+  session_name: string
+  session_id?: string
+  socket_path?: string
+  server_id?: string
+  session_dir?: string
+  source_label?: string
+  panes: number
+  attached_session_id?: string
+}
+
 export interface SessionInfo {
   id: string
   host_id: number
@@ -228,11 +267,16 @@ export interface SessionInfo {
   // Client-only exact corrald alert tag ("herdr-<8hex>-<pane>") propagated from
   // /api/exited-agents for standalone exited herdr records.
   alert_tag?: string
-  persistence?: 'none' | 'tmux' | 'herdr' // what the shell runs in
+  persistence?: 'none' | 'tmux' | 'herdr' | 'acp' // what the shell runs in
   mux_session?: string // the tmux or herdr session ('' for herdr's default)
   tmux_session_id?: string // immutable tmux #{session_id} ($N)
   tmux_socket?: string // actual tmux socket recorded for this terminal ('' = default)
   no_mux?: boolean // plain shell opened because tmux/herdr is missing on the host
+  ephemeral?: boolean // standalone /t ad-hoc SSH terminal (not backed by a saved host)
+  observed?: boolean // lightweight HostObserver session (zero PTY, zero ring buffer)
+  source_label?: string // human-readable multiplexer instance label (e.g. "herdr:default", "tmux:main")
+  inbox_server_key?: string // collision-free canonical server key for Focus Inbox persistence
+  identity_tuple?: ObservedIdentity // verified remote identity tuple for on-demand PTY attach
   display_name?: string // optional Corral display name (e.g. herdr alias or plain shell name)
   tmux_prefix?: string // detected tmux prefix key (e.g. "C-a", "M-a"); defaults to "C-b"
   preview_rev?: number // counts the screens windows sent (see SessionPreview)
@@ -514,6 +558,8 @@ export interface SavedPasswordJumpHostImpact {
 
 export interface SavedPasswordImpact {
   total_hosts: number
+  downstream_blocked_count?: number
+  active_session_count?: number
   by_user: SavedPasswordUserImpact[]
   jump_hosts: SavedPasswordJumpHostImpact[]
 }
@@ -521,6 +567,7 @@ export interface SavedPasswordImpact {
 export interface ClearedPasswordsSummary {
   hosts_cleared: number
   credentials_deleted: number
+  disconnected_sessions?: number
   jump_hosts?: SavedPasswordJumpHostImpact[]
 }
 
@@ -673,7 +720,11 @@ export function setMFARequiredHandler(fn: () => void) {
 // if no sign-in or sign-out happened since its request was sent: a late
 // answer to a request of an earlier sign-in must not end the current one.
 let authGeneration = 0
-export const authGen = () => authGeneration
+let requestAuthGeneration = 0
+export const authGen: (() => number) & { req?: () => number } = Object.assign(() => authGeneration, {
+  req: () => requestAuthGeneration,
+})
+export const reqAuthGen = () => requestAuthGeneration
 // startup: who is signed in learnt as the page starts, which changes no
 // one: what was asked for early was asked as them, and is kept.
 // onAuthChange: told of each sign-in and sign-out (what was kept of the one before let go).
@@ -684,9 +735,14 @@ export function onAuthChange(f: () => void): () => void {
 }
 export function bumpAuthGen(startup = false) {
   authGeneration++
+  requestAuthGeneration++
   if (!startup) for (const f of authListeners) f()
   if (!startup) clearEarly() // (asked for as another sign-in, or none)
-  else for (const e of early.values()) e.gen = authGeneration
+  else for (const e of early.values()) e.gen = requestAuthGeneration
+}
+export function bumpSameUserAuthGen() {
+  requestAuthGeneration++
+  clearEarly()
 }
 
 // What every page asks for first, asked for as the page starts (askEarly),
@@ -701,7 +757,7 @@ export function askEarly(paths: string[]) {
     const ctl = new AbortController()
     const res = fetch(p, { credentials: 'same-origin', signal: ctl.signal })
     res.catch(() => {}) // (one never taken may fail unseen; the one taking it asks again)
-    early.set(p, { at: Date.now(), gen: authGeneration, res, ctl })
+    early.set(p, { at: Date.now(), gen: requestAuthGeneration, res, ctl })
   }
 }
 export function clearEarly() {
@@ -712,13 +768,13 @@ function takeEarly(path: string): Early | undefined {
   const e = early.get(path)
   if (!e) return undefined
   early.delete(path)
-  return e.gen === authGeneration && Date.now() - e.at <= EARLY_MS ? e : undefined
+  return e.gen === requestAuthGeneration && Date.now() - e.at <= EARLY_MS ? e : undefined
 }
 export function unauthorized(sentAt: number) {
-  if (sentAt === authGeneration && onUnauthorized) onUnauthorized()
+  if (sentAt === requestAuthGeneration && onUnauthorized) onUnauthorized()
 }
 export function mfaRequired(sentAt: number) {
-  if (sentAt === authGeneration && onMFARequired) onMFARequired()
+  if (sentAt === requestAuthGeneration && onMFARequired) onMFARequired()
 }
 
 export const VERSION_EVENT = 'corral.gatewayVersion'
@@ -746,7 +802,7 @@ export interface ApiOptions {
 
 export async function api<T>(method: string, path: string, body?: unknown, opts: ApiOptions = {}): Promise<T> {
   let res: Response
-  const sentAt = authGeneration
+  const sentAt = requestAuthGeneration
   const ctl = new AbortController()
   const onAbort = () => ctl.abort()
   if (opts.signal?.aborted) ctl.abort() // (cancelled before it was asked: not asked at all)
@@ -822,7 +878,7 @@ export function beginActiveUpload(): () => void {
 // postFile sends one file as a multipart upload, reporting progress; aborting
 // the signal stops it (and rejects with code 'aborted').
 export async function postFile<T = { path: string }>(url: string, file: Blob, onProgress?: (p: number) => void, signal?: AbortSignal): Promise<T> {
-  const sentAt = authGeneration
+  const sentAt = requestAuthGeneration
   if (signal?.aborted) throw new ApiError(0, 'aborted', '')
   const endUpload = beginActiveUpload()
   try {
@@ -877,12 +933,14 @@ export interface AgentWorktree {
 export interface HerdrAgent {
   pane_id: string
   agent: string
+  agy_transport?: 'terminal' | 'acp'
   status: string
   title: string
   cwd: string
   session?: string // what runs there, as herdr says (Claude Code's session id)
   since?: number // (unix ms) when its status last changed, as the gateway saw it
   round?: number // which round of its status (what marking it seen names)
+  turn_mark?: string // deterministic per-turn marker matching inbox_deliveries.turn_mark
   // Claude Code done or idle: what it left running (subagents out: "running", bg_n of them, since bg_since).
   bg?: 'checking' | 'none' | 'running' | 'unknown'
   bg_n?: number
@@ -928,6 +986,9 @@ export interface HerdrAgent {
   created_at?: number // (unix ms) when this pane or its lineage edge was created
   // When status === 'blocked', the classified wait kind matching askTextData.json.
   wait_kind?: 'approve' | 'question' | 'plan' | 'confirm' | 'relogin' | 'waiting'
+  // Optional sanitized single-paragraph summary of the current wait prompt or last completed turn.
+  wait_summary?: string
+  last_summary?: string
   // True when the pane's latest ended turn was interrupted by the user.
   interrupted?: boolean
   // Tmux-only pane metadata (omitted for herdr panes).
@@ -936,6 +997,8 @@ export interface HerdrAgent {
   // Linked git worktree metadata resolved by the gateway in the background
   // (omitted for main checkouts, non-repos, or while unknown).
   worktree?: AgentWorktree
+  // Local-only (zero-network) git landed classification resolved by HostObserver.
+  git_landed?: GitLandedInfo
 }
 
 export interface ExitedAgentItem {
@@ -977,6 +1040,7 @@ export interface HerdrSummary {
   lost_reason?: string // optional reason (e.g. "streamlocal_prohibited")
   keys?: Record<string, string> // bindings the host's herdr config sets (the shortcut panel's)
   keys_unknown?: boolean // not read (yet, or it failed): the panel presses none of herdr's keys
+  git_landed_by_cwd?: Record<string, GitLandedInfo>
 }
 
 export interface TmuxSummary {
@@ -996,6 +1060,7 @@ export interface TmuxSummary {
   fg_input_seq?: number
   lost?: boolean
   lost_at?: number
+  git_landed_by_cwd?: Record<string, GitLandedInfo>
 }
 
 export interface Forward {

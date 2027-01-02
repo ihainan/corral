@@ -4,12 +4,18 @@ export interface SendErrorSnapshot {
   bind: string
   endSeq: number
   entryCount: number
+  blockerBacked?: boolean
+  code?: string
+  stage?: string
 }
 
 export interface ModelSwitchErrorSnapshot {
   bind: string
   model: string
   effort: string
+  endSeq?: number
+  entryCount?: number
+  blockerBacked?: boolean
 }
 
 export interface PostAnswerGraceSnapshot {
@@ -48,8 +54,10 @@ export function shouldShowStartingCanvas(input: {
   composerBlock: Pick<ComposerBlockState, 'disabled' | 'reasonCode'>
   entryCount: number
   pendingCount: number
+  pendingAutoSendActive?: boolean
 }): boolean {
   if (input.starting && !input.hasRow && !input.hasBind) return true
+  if (input.pendingAutoSendActive && input.entryCount === 0 && input.pendingCount === 0) return true
   if (
     input.composerBlock.disabled &&
     (input.composerBlock.reasonCode === 'starting' || input.composerBlock.reasonCode === 'session_catching_up') &&
@@ -74,25 +82,74 @@ export function shouldShowToolbarTerminalButton(input: {
 }
 
 /**
+ * Returns true for pre-submit typed send errors whose draft can be recovered
+ * directly by the inline SentNote recovery card ("Submit now" / "Withdraw").
+ * Post-submit `typed_check_failed` (`stage === 'after_enter'`) is excluded
+ * because the message may already have been submitted.
+ */
+export function isPreSubmitTypedSendError(code?: string, stage?: string): boolean {
+  if (code === 'typed_not_sent' || code === 'enter_not_taken') return true
+  if (code === 'typed_check_failed' && stage !== 'after_enter') return true
+  return false
+}
+
+/**
+ * Returns true when at least one pending bubble for the active binding is
+ * actively rendering the inline unsent-draft recovery card (SentNote stuck /
+ * confirmed in-input state, excluding unknownResult and subagent-routed went).
+ */
+export function hasActiveInlineRecoveryCard(
+  pending: readonly { state: string; unknownResult?: boolean; look?: unknown }[],
+): boolean {
+  return pending.some((p) => {
+    if (p.unknownResult) return false
+    const lookObj = p.look && typeof p.look === 'object' ? (p.look as { went?: unknown; inInput?: boolean }) : null
+    if (lookObj?.went) return false
+    return p.state === 'stuck' || Boolean(lookObj?.inInput)
+  })
+}
+
+/**
  * #2.1: Automatically clear a sticky send error once the conversation changes
- * binding or advances past the snapshot captured when the error happened.
+ * binding, advances past the snapshot captured when the error happened, clears
+ * its backing terminal blocker, or hands off a pre-submit typed error to an
+ * active inline recovery card.
  */
 export function shouldClearSendError(
   err: SendErrorSnapshot | null | undefined,
-  current: { bindKey: string; endSeq: number; entryCount: number },
+  current: {
+    bindKey: string
+    endSeq: number
+    entryCount: number
+    hasActiveBlocker?: boolean
+    sawBlockerClear?: boolean
+    hasInlineRecoveryCard?: boolean
+  },
 ): boolean {
   if (!err) return false
   if (err.bind !== current.bindKey) return true
-  return current.endSeq > err.endSeq || current.entryCount > err.entryCount
+  if (current.endSeq > err.endSeq || current.entryCount > err.entryCount) return true
+  if (err.blockerBacked && current.hasActiveBlocker === false && current.sawBlockerClear === true) return true
+  if (current.hasInlineRecoveryCard && isPreSubmitTypedSendError(err.code, err.stage)) return true
+  return false
 }
 
 /**
  * #2.2: Automatically clear a sticky model/effort switch error once the
- * conversation changes binding or reports a different non-empty model or effort.
+ * conversation changes binding, advances past the error turn, clears its
+ * backing terminal blocker, or reports a different non-empty model or effort.
  */
 export function shouldClearModelSwitchError(
   err: ModelSwitchErrorSnapshot | null | undefined,
-  current: { bindKey: string; model?: string; effort?: string },
+  current: {
+    bindKey: string
+    model?: string
+    effort?: string
+    endSeq?: number
+    entryCount?: number
+    hasActiveBlocker?: boolean
+    sawBlockerClear?: boolean
+  },
 ): boolean {
   if (!err) return false
   if (err.bind !== current.bindKey) return true
@@ -100,6 +157,9 @@ export function shouldClearModelSwitchError(
   const curEffort = current.effort ?? ''
   if (curModel && curModel !== err.model) return true
   if (curEffort && curEffort !== err.effort) return true
+  if (err.endSeq !== undefined && current.endSeq !== undefined && current.endSeq > err.endSeq) return true
+  if (err.entryCount !== undefined && current.entryCount !== undefined && current.entryCount > err.entryCount) return true
+  if (err.blockerBacked && current.hasActiveBlocker === false && current.sawBlockerClear === true) return true
   return false
 }
 

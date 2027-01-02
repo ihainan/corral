@@ -26,7 +26,8 @@ func mustCreateTestHost(t *testing.T, cli *client, name, addr string) int64 {
 		"address":  addr,
 		"port":     22,
 		"username": "alice",
-		"auth":     "ask",
+		"auth":     "password",
+		"password": "test-pass",
 	})
 	if r.Status != 200 && r.Status != 201 {
 		t.Fatalf("POST /api/hosts (%s) = %d %s", name, r.Status, r.Body)

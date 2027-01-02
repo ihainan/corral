@@ -1,4 +1,4 @@
-import type { ConvoPermissionOutcome, ConvoPermissionRequest } from './conversation'
+import type { ConvoAsk, ConvoPermissionOutcome, ConvoPermissionRequest } from './conversation'
 
 // Pure helpers for structured Claude Code PermissionRequest cards (phase 2a).
 
@@ -42,6 +42,11 @@ export type PermFieldI18nKey =
   | 'permHook.field.query'
   | 'permHook.field.pattern'
   | 'permHook.field.path'
+  | 'permHook.field.cwd'
+  | 'permHook.field.bypass_sandbox'
+  | 'permHook.field.mcp_server'
+  | 'permHook.field.mcp_tool'
+  | 'permHook.field.arguments'
 
 export type PermApprovalI18nKey = PermFieldI18nKey | 'permHook.yes' | 'permHook.no'
 export type PermApprovalTranslate = (key: PermApprovalI18nKey) => string
@@ -68,6 +73,11 @@ const DEFAULT_APPROVAL_TEXT: Record<PermApprovalI18nKey, string> = {
   'permHook.field.query': 'Query',
   'permHook.field.pattern': 'Pattern',
   'permHook.field.path': 'Path',
+  'permHook.field.cwd': 'Working directory',
+  'permHook.field.bypass_sandbox': 'Bypass sandbox',
+  'permHook.field.mcp_server': 'MCP server',
+  'permHook.field.mcp_tool': 'MCP tool',
+  'permHook.field.arguments': 'Arguments',
 }
 
 const defaultTranslate: PermApprovalTranslate = (key) => DEFAULT_APPROVAL_TEXT[key]
@@ -509,29 +519,122 @@ function finalizeToolView(
 // long values start collapsed with an expand toggle. Unknown or deeply nested
 // inputs fall back to the full collapsible raw JSON.
 export function formatToolApprovalView(
-  req: ConvoPermissionRequest,
-  tr: PermApprovalTranslate = defaultTranslate,
+  req: Pick<ConvoPermissionRequest, 'tool_name' | 'tool_input'>,
+  tr?: PermApprovalTranslate,
+): ToolApprovalView
+export function formatToolApprovalView(
+  toolName: string,
+  toolInput: unknown,
+  tr?: PermApprovalTranslate,
+): ToolApprovalView
+export function formatToolApprovalView(
+  reqOrName: Pick<ConvoPermissionRequest, 'tool_name' | 'tool_input'> | string,
+  inputOrTr?: unknown,
+  maybeTr?: PermApprovalTranslate,
 ): ToolApprovalView {
-  const rawJson = safeJSON(req.tool_input)
-  if (!isPlainObject(req.tool_input)) {
-    return rawJsonFallback(req.tool_name, rawJson)
+  const toolName = typeof reqOrName === 'string' ? reqOrName : reqOrName.tool_name
+  const toolInput = typeof reqOrName === 'string' ? inputOrTr : reqOrName.tool_input
+  const tr: PermApprovalTranslate =
+    typeof reqOrName === 'string'
+      ? (typeof maybeTr === 'function' ? maybeTr : defaultTranslate)
+      : (typeof inputOrTr === 'function' ? (inputOrTr as PermApprovalTranslate) : defaultTranslate)
+  const rawJson = safeJSON(toolInput)
+  const isAgyMcpWrapper = toolName === 'call_mcp_tool' || (isPlainObject(toolInput) && toolInput._agy_mcp === true)
+  const isNativeMcp = !isAgyMcpWrapper && toolName.startsWith('mcp__')
+  if ((isAgyMcpWrapper || isNativeMcp) && (isPlainObject(toolInput) || toolInput == null)) {
+    const inputObj: Record<string, unknown> = isPlainObject(toolInput) ? toolInput : {}
+    let parsedServer = ''
+    let parsedTool = ''
+    if (toolName.startsWith('mcp__')) {
+      const rest = toolName.slice(5)
+      const sep = rest.indexOf('__')
+      parsedServer = sep > 0 ? rest.slice(0, sep) : ''
+      parsedTool = sep > 0 ? rest.slice(sep + 2) : rest
+    }
+    const mcpFields: ToolApprovalField[] = []
+    if (isAgyMcpWrapper) {
+      const cleanRawObj: Record<string, unknown> = { ...inputObj }
+      delete cleanRawObj._agy_mcp
+      const cleanRawJson = safeJSON(cleanRawObj)
+      const serverVal =
+        typeof inputObj.server_name === 'string' && inputObj.server_name.trim()
+          ? inputObj.server_name.trim()
+          : parsedServer
+      const toolVal =
+        typeof inputObj.tool_name === 'string' && inputObj.tool_name.trim()
+          ? inputObj.tool_name.trim()
+          : parsedTool
+      const mcpConsumed = new Set<string>(['_agy_mcp'])
+      if (typeof inputObj.server_name === 'string') mcpConsumed.add('server_name')
+      if (typeof inputObj.tool_name === 'string') mcpConsumed.add('tool_name')
+      const description = extractSubtitle(inputObj, mcpConsumed)
+      if (serverVal) mcpFields.push(buildApprovalField('mcp_server', tr('permHook.field.mcp_server'), serverVal, true))
+      if (toolVal) mcpFields.push(buildApprovalField('mcp_tool', tr('permHook.field.mcp_tool'), toolVal, true))
+      if (hasOwn(inputObj, 'arguments')) {
+        mcpConsumed.add('arguments')
+        const args = inputObj.arguments
+        if (isPlainObject(args)) {
+          if (Object.keys(args).length === 0) {
+            mcpFields.push(buildApprovalField('arguments', tr('permHook.field.arguments'), '{}', true))
+          } else if (!exceedsDepth(args, MAX_STRUCTURED_DEPTH)) {
+            pushRemainingFields(args, mcpFields, new Set<string>(), tr)
+          } else {
+            mcpFields.push(buildApprovalField('arguments', tr('permHook.field.arguments'), safeJSON(args), true))
+          }
+        } else {
+          const fmt = formatFieldValue(args, tr)
+          mcpFields.push(
+            buildApprovalField('arguments', tr('permHook.field.arguments'), fmt.text, true, {
+              isBoolean: fmt.isBoolean,
+            }),
+          )
+        }
+        pushRemainingFields(inputObj, mcpFields, mcpConsumed, tr)
+      } else {
+        const before = mcpFields.length
+        pushRemainingFields(inputObj, mcpFields, mcpConsumed, tr)
+        if (mcpFields.length === before && Object.keys(cleanRawObj).length === 0) {
+          mcpFields.push(buildApprovalField('arguments', tr('permHook.field.arguments'), '{}', true))
+        }
+      }
+      return finalizeToolView(toolName, toolName, description, mcpFields, cleanRawJson)
+    }
+    // Native mcp__<server>__<tool> (e.g. Claude Code PermissionRequest hook):
+    // derive identity strictly from toolName and preserve every business key losslessly.
+    if (parsedServer) mcpFields.push(buildApprovalField('mcp_server', tr('permHook.field.mcp_server'), parsedServer, true))
+    if (parsedTool) mcpFields.push(buildApprovalField('mcp_tool', tr('permHook.field.mcp_tool'), parsedTool, true))
+    const inputKeys = Object.keys(inputObj)
+    if (inputKeys.length === 0) {
+      mcpFields.push(buildApprovalField('arguments', tr('permHook.field.arguments'), '{}', true))
+    } else if (exceedsDepth(inputObj, MAX_STRUCTURED_DEPTH)) {
+      mcpFields.push(buildApprovalField('arguments', tr('permHook.field.arguments'), rawJson, true))
+    } else {
+      pushRemainingFields(inputObj, mcpFields, new Set<string>(), tr)
+    }
+    return finalizeToolView(toolName, toolName, undefined, mcpFields, rawJson)
   }
-  const input = req.tool_input
+  if (!isPlainObject(toolInput)) {
+    return rawJsonFallback(toolName, rawJson)
+  }
+  const input = toolInput
   const keys = Object.keys(input)
   if (keys.length === 0) {
-    return rawJsonFallback(req.tool_name, rawJson)
+    return rawJsonFallback(toolName, rawJson)
   }
 
   const fields: ToolApprovalField[] = []
   const consumed = new Set<string>()
 
-  switch (req.tool_name) {
-    case 'Bash': {
+  switch (toolName) {
+    case 'Bash':
+    case 'run_command': {
       const description = extractSubtitle(input, consumed)
       pushOrderedFields(
         input,
         [
           { key: 'command', labelKey: 'permHook.field.command', code: true },
+          { key: 'cwd', labelKey: 'permHook.field.cwd', code: true },
+          { key: 'bypass_sandbox', labelKey: 'permHook.field.bypass_sandbox' },
           { key: 'description', labelKey: 'permHook.field.description', code: false },
           { key: 'timeout', labelKey: 'permHook.field.timeout', code: true },
           { key: 'run_in_background', labelKey: 'permHook.field.run_in_background' },
@@ -542,7 +645,7 @@ export function formatToolApprovalView(
         tr,
       )
       pushRemainingFields(input, fields, consumed, tr)
-      return finalizeToolView(req.tool_name, 'Bash', description, fields, rawJson)
+      return finalizeToolView(toolName, toolName, description, fields, rawJson)
     }
 
     case 'exec': {
@@ -551,7 +654,8 @@ export function formatToolApprovalView(
         input,
         [
           { key: 'command', labelKey: 'permHook.field.command', code: true },
-          { key: 'cwd', labelKey: 'permHook.field.path', code: true },
+          { key: 'cwd', labelKey: 'permHook.field.cwd', code: true },
+          { key: 'bypass_sandbox', labelKey: 'permHook.field.bypass_sandbox' },
           { key: 'description', labelKey: 'permHook.field.description', code: false },
           { key: 'timeout', labelKey: 'permHook.field.timeout', code: true },
         ],
@@ -560,15 +664,17 @@ export function formatToolApprovalView(
         tr,
       )
       pushRemainingFields(input, fields, consumed, tr)
-      return finalizeToolView(req.tool_name, 'exec', description, fields, rawJson)
+      return finalizeToolView(toolName, 'exec', description, fields, rawJson)
     }
 
-    case 'Edit': {
+    case 'Edit':
+    case 'edit_file': {
       const description = extractSubtitle(input, consumed)
       pushOrderedFields(
         input,
         [
           { key: 'file_path', labelKey: 'permHook.field.file_path', code: true },
+          { key: 'edit_mode', labelKey: 'permHook.field.edit_mode', code: true },
           { key: 'replace_all', labelKey: 'permHook.field.replace_all' },
           { key: 'old_string', labelKey: 'permHook.field.old_string', code: true },
           { key: 'new_string', labelKey: 'permHook.field.new_string', code: true },
@@ -578,15 +684,17 @@ export function formatToolApprovalView(
         tr,
       )
       pushRemainingFields(input, fields, consumed, tr)
-      return finalizeToolView(req.tool_name, 'Edit', description, fields, rawJson)
+      return finalizeToolView(toolName, toolName, description, fields, rawJson)
     }
 
-    case 'Write': {
+    case 'Write':
+    case 'write_file': {
       const description = extractSubtitle(input, consumed)
       pushOrderedFields(
         input,
         [
           { key: 'file_path', labelKey: 'permHook.field.file_path', code: true },
+          { key: 'edit_mode', labelKey: 'permHook.field.edit_mode', code: true },
           { key: 'content', labelKey: 'permHook.field.content', code: true },
         ],
         fields,
@@ -594,17 +702,21 @@ export function formatToolApprovalView(
         tr,
       )
       pushRemainingFields(input, fields, consumed, tr)
-      return finalizeToolView(req.tool_name, 'Write', description, fields, rawJson)
+      return finalizeToolView(toolName, toolName, description, fields, rawJson)
     }
 
-    case 'MultiEdit': {
+    case 'MultiEdit':
+    case 'multi_edit': {
       if (hasOwn(input, 'edits') && !Array.isArray(input.edits)) {
-        return rawJsonFallback(req.tool_name, rawJson)
+        return rawJsonFallback(toolName, rawJson)
       }
       const description = extractSubtitle(input, consumed)
       pushOrderedFields(
         input,
-        [{ key: 'file_path', labelKey: 'permHook.field.file_path', code: true }],
+        [
+          { key: 'file_path', labelKey: 'permHook.field.file_path', code: true },
+          { key: 'edit_mode', labelKey: 'permHook.field.edit_mode', code: true },
+        ],
         fields,
         consumed,
         tr,
@@ -641,7 +753,7 @@ export function formatToolApprovalView(
         }
       }
       pushRemainingFields(input, fields, consumed, tr)
-      return finalizeToolView(req.tool_name, 'MultiEdit', description, fields, rawJson)
+      return finalizeToolView(toolName, toolName, description, fields, rawJson)
     }
 
     case 'NotebookEdit': {
@@ -664,7 +776,7 @@ export function formatToolApprovalView(
         tr,
       )
       pushRemainingFields(input, fields, consumed, tr)
-      return finalizeToolView(req.tool_name, 'NotebookEdit', description, fields, rawJson)
+      return finalizeToolView(toolName, 'NotebookEdit', description, fields, rawJson)
     }
 
     case 'Read': {
@@ -682,7 +794,7 @@ export function formatToolApprovalView(
         tr,
       )
       pushRemainingFields(input, fields, consumed, tr)
-      return finalizeToolView(req.tool_name, 'Read', description, fields, rawJson)
+      return finalizeToolView(toolName, 'Read', description, fields, rawJson)
     }
 
     case 'WebFetch': {
@@ -698,7 +810,7 @@ export function formatToolApprovalView(
         tr,
       )
       pushRemainingFields(input, fields, consumed, tr)
-      return finalizeToolView(req.tool_name, 'WebFetch', description, fields, rawJson)
+      return finalizeToolView(toolName, 'WebFetch', description, fields, rawJson)
     }
 
     case 'WebSearch': {
@@ -715,7 +827,7 @@ export function formatToolApprovalView(
         tr,
       )
       pushRemainingFields(input, fields, consumed, tr)
-      return finalizeToolView(req.tool_name, 'WebSearch', description, fields, rawJson)
+      return finalizeToolView(toolName, 'WebSearch', description, fields, rawJson)
     }
 
     case 'Glob': {
@@ -731,7 +843,7 @@ export function formatToolApprovalView(
         tr,
       )
       pushRemainingFields(input, fields, consumed, tr)
-      return finalizeToolView(req.tool_name, 'Glob', description, fields, rawJson)
+      return finalizeToolView(toolName, 'Glob', description, fields, rawJson)
     }
 
     case 'Grep': {
@@ -747,18 +859,226 @@ export function formatToolApprovalView(
         tr,
       )
       pushRemainingFields(input, fields, consumed, tr)
-      return finalizeToolView(req.tool_name, 'Grep', description, fields, rawJson)
+      return finalizeToolView(toolName, 'Grep', description, fields, rawJson)
     }
 
     default: {
       // Unknown tools (including huge or deeply nested inputs): show full
       // collapsible raw JSON rather than summarizing.
       if (exceedsDepth(input, MAX_STRUCTURED_DEPTH) || keys.length > 0) {
-        return rawJsonFallback(req.tool_name, rawJson)
+        return rawJsonFallback(toolName, rawJson)
       }
-      return rawJsonFallback(req.tool_name, rawJson)
+      return rawJsonFallback(toolName, rawJson)
     }
   }
+}
+
+export interface AgyActiveAskResult {
+  ask: ConvoAsk
+  index: number
+  total: number
+}
+
+const AGY_OPTION_START_RE = /^[ \t│┃║|]*(?:(?:[>❯›●◉][ \t]*)?\d+[.)][ \t]|Your answer:)/i
+const AGY_QUESTION_HDR_RE = /^[ \t│┃║|]*(?:─+[ \t]+)?Question[ \t]+(\d+)\s*\/\s*(\d+)(?:[ \t]+─+|[ \t]*:(?:[ \t].*)?)?[ \t│┃║|]*$/i
+
+// Resolve the active question from AGY log_asks strictly from structural
+// Question N/M header lines above numbered options in activePromptLines (never
+// full scrollback or option labels) and/or server-verified question index.
+// Fails closed (returns null) when multi-question log_asks cannot be matched
+// unambiguously to the active prompt on screen.
+export function resolveAgyActiveAsk(
+  screen: {
+    text?: string
+    log_asks?: ConvoAsk[]
+    log_question_cur?: number
+    log_question_total?: number
+  } | null | undefined,
+  activePromptLines: readonly string[],
+): AgyActiveAskResult | null {
+  const asks = screen?.log_asks
+  if (!Array.isArray(asks) || asks.length === 0) return null
+
+  let parsedCur = 0
+  let parsedTotal = 0
+  for (const line of activePromptLines) {
+    if (AGY_OPTION_START_RE.test(line)) break
+    const m = AGY_QUESTION_HDR_RE.exec(line)
+    if (m) {
+      const c = Number(m[1])
+      const tot = Number(m[2])
+      if (Number.isInteger(c) && Number.isInteger(tot) && c > 0 && tot > 0) {
+        parsedCur = c
+        parsedTotal = tot
+      }
+    }
+  }
+
+  const hasBackend =
+    typeof screen?.log_question_cur === 'number' &&
+    Number.isInteger(screen.log_question_cur) &&
+    screen.log_question_cur > 0 &&
+    typeof screen?.log_question_total === 'number' &&
+    Number.isInteger(screen.log_question_total) &&
+    screen.log_question_total > 0
+
+  const cur = hasBackend ? screen!.log_question_cur! : parsedCur
+  const total = hasBackend ? screen!.log_question_total! : parsedTotal
+
+  if (asks.length === 1) {
+    if (total > 1 || cur > 1) return null
+    return { ask: asks[0], index: 0, total: 1 }
+  }
+
+  if (total !== asks.length || cur < 1 || cur > asks.length) return null
+  if (hasBackend && parsedTotal > 0 && (parsedTotal !== total || parsedCur !== cur)) return null
+  return { ask: asks[cur - 1], index: cur - 1, total: asks.length }
+}
+
+const AGY_FILE_TOOLS =
+  /^(?:Write|Edit|MultiEdit|Read|NotebookEdit|write_file|edit_file|multi_edit|read_file|replace_file_content|multi_replace_file_content)$/i
+const AGY_NON_TARGET_KEYS = new Set([
+  'cwd',
+  'description',
+  'bypass_sandbox',
+  'run_in_background',
+  'edit_mode',
+  'mcp_server',
+  'mcp_tool',
+])
+
+export function hasAgyPrimaryTargetField(view: ToolApprovalView | null | undefined): boolean {
+  return Boolean(view && view.fields.some((f) => !AGY_NON_TARGET_KEYS.has(f.key)))
+}
+
+export function enrichAgyAskOptions<T extends { label: string; desc?: string }>(
+  activeOpts: T[],
+  agyAskInfo: AgyActiveAskResult | null,
+): T[] {
+  const askOpts = agyAskInfo?.ask.options
+  if (!askOpts?.length) return activeOpts
+  const stripOpt = (s: string) => s.replace(/^\[[ ✔✓xX]\]\s+/, '').trim()
+  const matchOpt = (optLabel: string, askOptLabel: string) => {
+    const a = stripOpt(optLabel).toLowerCase()
+    const b = askOptLabel.trim().toLowerCase()
+    if (!a || !b) return false
+    if (a === b) return true
+    const p = a.replace(/(?:\.\.\.|…)+$/, '').trim()
+    return p.length >= 2 && (a.endsWith('…') || a.endsWith('...')) && b.startsWith(p)
+  }
+  return activeOpts.map((o, i) => {
+    const atI = askOpts[i]
+    const matched = (atI && matchOpt(o.label, atI.label) ? atI : null) ?? askOpts.find((c) => matchOpt(o.label, c.label))
+    if (!matched?.description) return o
+    if (!o.desc || o.desc.endsWith('…') || o.desc.endsWith('...') || matched.description.length > o.desc.length) {
+      return { ...o, desc: matched.description }
+    }
+    return o
+  })
+}
+
+export function resolveAgyStructuredState(
+  agent: string | undefined,
+  screen: {
+    text?: string
+    instance_id?: string
+    log_tool_name?: string
+    log_command?: string
+    log_command_kind?: string
+    log_cwd?: string
+    log_bypass_sandbox?: boolean
+    log_tool_input?: Record<string, unknown>
+    log_tool_input_truncated?: boolean
+    log_asks?: ConvoAsk[]
+    log_question_cur?: number
+    log_question_total?: number
+  } | null | undefined,
+  promptLines: readonly string[],
+  hasBlockLines: boolean,
+  tr: PermApprovalTranslate,
+) {
+  const agyBound = agent === 'agy' && Boolean(screen?.instance_id)
+  const agyLogAsks = agyBound && Array.isArray(screen?.log_asks) && screen.log_asks.length > 0 ? screen.log_asks : null
+  const agyAskInfo = agyLogAsks && screen ? resolveAgyActiveAsk(screen, promptLines) : null
+  const agyHasToolPayload =
+    agyBound &&
+    !agyLogAsks &&
+    (isPlainObject(screen?.log_tool_input) || screen?.log_tool_input_truncated === true)
+  const agyToolInput = agyHasToolPayload && screen ? resolveEffectiveAgyToolInput(screen) : null
+  const agyToolView = agyToolInput ? formatToolApprovalView(screen?.log_tool_name || 'tool', agyToolInput, tr) : null
+  const agyVisibleFields = agyToolView
+    ? agyToolView.fields.filter((f) => !(screen?.log_bypass_sandbox && f.key === 'bypass_sandbox'))
+    : []
+  const agyTruncatedTargetless =
+    agyBound &&
+    !agyLogAsks &&
+    screen?.log_tool_input_truncated === true &&
+    !hasAgyPrimaryTargetField(agyToolView) &&
+    !hasBlockLines
+  return {
+    agyAskInfo,
+    agyHasToolPayload,
+    agyToolView,
+    agyVisibleFields,
+    agyTruncatedTargetless,
+    hasAgyStructured: Boolean(agyHasToolPayload || agyAskInfo),
+  }
+}
+
+// Resolve effective structured tool input for an AGY prompt: merges top-level
+// log_cwd into log_tool_input, backfills missing command/file_path from
+// log_command on compact/truncated payloads, and synthesizes target fields when
+// log_tool_input was omitted due to >64 KiB truncation.
+export function resolveEffectiveAgyToolInput(
+  screen: {
+    log_tool_name?: string
+    log_command?: string
+    log_command_kind?: string
+    log_cwd?: string
+    log_tool_input?: Record<string, unknown>
+    log_tool_input_truncated?: boolean
+  } | null | undefined,
+): Record<string, unknown> | null {
+  if (!screen) return null
+  const cwd = typeof screen.log_cwd === 'string' && screen.log_cwd.trim() ? screen.log_cwd.trim() : ''
+  const cmd = typeof screen.log_command === 'string' ? screen.log_command.trim() : ''
+  const toolName = typeof screen.log_tool_name === 'string' ? screen.log_tool_name.trim() : ''
+  const isMcp = toolName === 'call_mcp_tool' || toolName.startsWith('mcp__')
+  const isFile =
+    screen.log_command_kind === 'file' ||
+    screen.log_command_kind === 'edit' ||
+    screen.log_command_kind === 'write' ||
+    (!!toolName && AGY_FILE_TOOLS.test(toolName))
+
+  if (isPlainObject(screen.log_tool_input)) {
+    const merged: Record<string, unknown> = { ...screen.log_tool_input }
+    if (cwd && !hasOwn(merged, 'cwd')) merged.cwd = cwd
+    if (cmd && !isMcp) {
+      if (isFile) {
+        if (!hasOwn(merged, 'file_path') || typeof merged.file_path !== 'string' || !merged.file_path.trim()) {
+          merged.file_path = cmd
+        }
+      } else if (
+        (screen.log_command_kind === 'command' ||
+          screen.log_tool_input_truncated === true ||
+          /^(?:Bash|run_command|exec)$/i.test(toolName)) &&
+        (!hasOwn(merged, 'command') || typeof merged.command !== 'string' || !merged.command.trim())
+      ) {
+        merged.command = cmd
+      }
+    }
+    return merged
+  }
+  if (screen.log_tool_input_truncated === true) {
+    const synthesized: Record<string, unknown> = {}
+    if (cmd && !isMcp) {
+      if (isFile) synthesized.file_path = cmd
+      else synthesized.command = cmd
+    }
+    if (cwd) synthesized.cwd = cwd
+    if (Object.keys(synthesized).length > 0) return synthesized
+  }
+  return null
 }
 
 export function createQuestionDrafts(): Map<number, QuestionAnswerDraft> {

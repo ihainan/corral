@@ -1541,12 +1541,17 @@ func (s *Server) paneParentWait(ctx context.Context, sessionID, pane string) (st
 type waitKindTracker struct {
 	mu              sync.Mutex
 	kinds           map[string]string
+	summaries       map[string]string
 	overrideBlocked map[string]string
 	poke            func()
 }
 
 func newWaitKindTracker() *waitKindTracker {
-	return &waitKindTracker{kinds: map[string]string{}, overrideBlocked: map[string]string{}}
+	return &waitKindTracker{
+		kinds:           map[string]string{},
+		summaries:       map[string]string{},
+		overrideBlocked: map[string]string{},
+	}
 }
 
 func (w *waitKindTracker) setPoke(fn func()) {
@@ -1568,17 +1573,29 @@ func normalizeWaitKindWire(kind waitKind) string {
 }
 
 func (w *waitKindTracker) set(pane string, kind waitKind) {
+	w.setWithSummary(pane, kind, "")
+}
+
+func (w *waitKindTracker) setWithSummary(pane string, kind waitKind, summary string) {
 	if w == nil || pane == "" {
 		return
 	}
 	v := normalizeWaitKindWire(kind)
+	sumText := sanitizeInboxSummary(summary)
 	w.mu.Lock()
 	if w.kinds == nil {
 		w.kinds = map[string]string{}
 	}
+	if w.summaries == nil {
+		w.summaries = map[string]string{}
+	}
 	changed := w.kinds[pane] != v
 	if changed {
 		w.kinds[pane] = v
+	}
+	if sumText != "" && w.summaries[pane] != sumText {
+		w.summaries[pane] = sumText
+		changed = true
 	}
 	poke := w.poke
 	w.mu.Unlock()
@@ -1595,6 +1612,10 @@ func (w *waitKindTracker) clear(pane string) {
 	_, had := w.kinds[pane]
 	if had {
 		delete(w.kinds, pane)
+	}
+	if _, hadSum := w.summaries[pane]; hadSum {
+		delete(w.summaries, pane)
+		had = true
 	}
 	poke := w.poke
 	w.mu.Unlock()
@@ -1665,7 +1686,7 @@ func (w *waitKindTracker) decorate(sum *herdrSummary) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if len(w.kinds) == 0 && len(w.overrideBlocked) == 0 {
+	if len(w.kinds) == 0 && len(w.overrideBlocked) == 0 && len(w.summaries) == 0 {
 		return
 	}
 	for wi := range sum.Workspaces {
@@ -1675,6 +1696,9 @@ func (w *waitKindTracker) decorate(sum *herdrSummary) {
 				if a.Status == herdr.StatusWorking || a.Status == herdr.StatusDone || a.Status == herdr.StatusIdle {
 					a.Status = herdr.StatusBlocked
 					a.WaitKind = k
+					if s := w.summaries[a.PaneID]; s != "" && a.WaitSummary == "" {
+						a.WaitSummary = s
+					}
 					continue
 				}
 				// Real forward transitions (StatusGone) and live screen probes
@@ -1684,8 +1708,12 @@ func (w *waitKindTracker) decorate(sum *herdrSummary) {
 				if k := w.kinds[a.PaneID]; k != "" {
 					a.WaitKind = k
 				}
+				if s := w.summaries[a.PaneID]; s != "" && a.WaitSummary == "" {
+					a.WaitSummary = s
+				}
 			} else {
 				delete(w.kinds, a.PaneID)
+				delete(w.summaries, a.PaneID)
 			}
 		}
 	}
@@ -1710,11 +1738,15 @@ func (s *Server) clearPaneBlockedOverride(sessionID, paneID string) {
 }
 
 func (s *Server) setPaneWaitKind(sessionID, paneID string, kind waitKind) {
+	s.setPaneWaitKindSummary(sessionID, paneID, kind, "")
+}
+
+func (s *Server) setPaneWaitKindSummary(sessionID, paneID string, kind waitKind, summary string) {
 	if s == nil || sessionID == "" || paneID == "" {
 		return
 	}
 	if wt := s.herdrSocks.waitKindsOf(sessionID); wt != nil {
-		wt.set(paneID, kind)
+		wt.setWithSummary(paneID, kind, summary)
 	}
 }
 
@@ -1833,7 +1865,7 @@ func (s *Server) probeSubagentWaitKind(sess *term.Session, tr herdr.Transition, 
 	if !s.waitAlerts.current(tag, wait) || !sessRunning(sess) {
 		return
 	}
-	s.setPaneWaitKind(sess.ID, tr.Pane.ID, w.kind)
+	s.setPaneWaitKindSummary(sess.ID, tr.Pane.ID, w.kind, waitAskSummaryText(w, tr.Pane.Agent))
 }
 
 // onHerdrTransition alerts on "needs you", error stops, and finishing work,
@@ -1880,7 +1912,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 		if tr.To == herdr.StatusBlocked {
 			wait := s.waitAlerts.begin(tag)
 			if logAsk, ok := s.pendingLogAsk(sess.ID, tr.Pane); ok {
-				s.setPaneWaitKind(sess.ID, tr.Pane.ID, logAsk.kind)
+				s.setPaneWaitKindSummary(sess.ID, tr.Pane.ID, logAsk.kind, waitAskSummaryText(logAsk, tr.Pane.Agent))
 			}
 			if _, isSub := s.paneParent(sess.ID, tr.Pane.ID); isSub {
 				s.notifyWg.Add(1)
@@ -2079,6 +2111,9 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 						if strings.TrimSpace(rawSaid) == "" {
 							rawSaid = s.lastConvoAssistantReply(sess.ID, tr.Pane, roundStart)
 						}
+						if strings.TrimSpace(rawSaid) != "" {
+							s.enrichInboxDeliverySummaryFromTurn(sess, tr.Pane.ID, statusMark(tr.Pane), agentSession(tr.Pane), rawSaid)
+						}
 						detail := doneDetailFromSaid(rawSaid, tr.Pane.Title, tr.Pane.Agent)
 						detailEn, detailZh = detail, detail
 					}
@@ -2181,7 +2216,7 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 	if tr.To == herdr.StatusBlocked {
 		wait := s.waitAlerts.begin(tag) // (also while looked at: a later alert must not be for this wait)
 		if logAsk, ok := s.pendingLogAsk(sess.ID, tr.Pane); ok {
-			s.setPaneWaitKind(sess.ID, tr.Pane.ID, logAsk.kind)
+			s.setPaneWaitKindSummary(sess.ID, tr.Pane.ID, logAsk.kind, waitAskSummaryText(logAsk, tr.Pane.Agent))
 		}
 		_, isSub := s.paneParent(sess.ID, tr.Pane.ID)
 		watched := s.paneWatched(sess.ID, tr.Pane.ID)
@@ -2388,6 +2423,9 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				rawSaid := outcome.said
 				if strings.TrimSpace(rawSaid) == "" {
 					rawSaid = s.lastConvoAssistantReply(sess.ID, tr.Pane, roundStart)
+				}
+				if strings.TrimSpace(rawSaid) != "" {
+					s.enrichInboxDeliverySummaryFromTurn(sess, tr.Pane.ID, statusMark(tr.Pane), agentSession(tr.Pane), rawSaid)
 				}
 				detail := doneDetailFromSaid(rawSaid, tr.Pane.Title, tr.Pane.Agent)
 				tEn, tZh, bEn, bZh := alertText(alertDone, isSub, who.taskEn, who.taskZh, reason, reason, who.ctxEn, who.ctxZh)
@@ -2963,7 +3001,7 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 					w0 = logAsk
 				}
 			}
-			s.setPaneWaitKind(sess.ID, tr.Pane.ID, w0.kind)
+			s.setPaneWaitKindSummary(sess.ID, tr.Pane.ID, w0.kind, waitAskSummaryText(w0, tr.Pane.Agent))
 		}
 		if s.paneWatched(sess.ID, tr.Pane.ID) {
 			return false
@@ -3034,12 +3072,12 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 		parentPane, isSub = s.paneParent(sess.ID, tr.Pane.ID)
 		w, digest, rawScreen = s.readWaitAskScreen(sess, tr.Pane)
 		if s.waitAlerts.current(tag, wait) {
-			s.setPaneWaitKind(sess.ID, tr.Pane.ID, w.kind)
+			s.setPaneWaitKindSummary(sess.ID, tr.Pane.ID, w.kind, waitAskSummaryText(w, tr.Pane.Agent))
 		}
 	} else {
 		w, digest, rawScreen = s.readWaitAskScreen(sess, tr.Pane)
 		if s.waitAlerts.current(tag, wait) {
-			s.setPaneWaitKind(sess.ID, tr.Pane.ID, w.kind)
+			s.setPaneWaitKindSummary(sess.ID, tr.Pane.ID, w.kind, waitAskSummaryText(w, tr.Pane.Agent))
 		}
 		if w.kind == waitKindUnknown {
 			for _, d := range timing.confirmDelays {

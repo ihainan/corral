@@ -206,7 +206,7 @@ func extractV1Panes(meta json.RawMessage) []v1Pane {
 // GET /api/v1/sessions
 func (s *Server) apiV1ListSessions(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	infos := s.terms.List(u.ID)
+	infos := s.listMergedSessions(u.ID)
 	out := make([]v1Session, 0, len(infos))
 	for _, info := range infos {
 		persistence := info.Persistence
@@ -380,7 +380,7 @@ func (s *Server) verifyV1Target(sessID, pane string, bind *convoBind, target str
 
 func (s *Server) v1RunningSession(w http.ResponseWriter, r *http.Request, action string) (*term.Session, bool) {
 	u := currentUser(r)
-	sess, err := s.terms.Get(u.ID, r.PathValue("id"))
+	sess, err := s.resolveWorkSession(u.ID, r.PathValue("id"))
 	if err != nil {
 		s.audit(r, action, u.Username, map[string]any{
 			"status":  http.StatusNotFound,

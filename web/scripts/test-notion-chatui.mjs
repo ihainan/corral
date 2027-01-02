@@ -54,7 +54,7 @@ function runSourceAndUnitChecks() {
   assert.match(agentTabsSrc, /export const dispatchOpenPicker\s*=/, 'agentTabs.tsx must export dispatchOpenPicker')
   assert.match(agentTabsSrc, /onClick=\{\(e\)\s*=>\s*p\.onNew\(e\.currentTarget\)\}/, 'AgentTabBar [+] button must pass e.currentTarget to onNew')
   assert.match(agentsChatSrc, /onNew=\{\(el\)\s*=>\s*newTab\(g\.id,\s*el\)\}/, 'AgentsChat must pass group id and button element to newTab')
-  assert.match(agentsChatSrc, /dispatchOpenPicker\(\{\s*groupId,\s*anchorEl:/, 'AgentsChat newTab must dispatchOpenPicker with groupId and anchorEl')
+  assert.match(agentsChatSrc, /const newTab\s*=\s*\(groupId\?: string,\s*_anchor\?: HTMLElement \| null\)\s*=>\s*\{\s*openDraftTab\(groupId\)/, 'AgentsChat newTab must open inline draft tab for groupId')
   assert.match(convoSrc, /createPortal\(content,\s*portalHost\)/, 'Picker must portal into .agents-chat host when present')
   assert.match(convoSrc, /querySelectorAll<HTMLElement>\('\[data-agent-group\]'\)/, 'Picker ResizeObserver must observe [data-agent-group] bars for split ratio changes')
   assert.match(convoSrc, /querySelectorAll<HTMLElement>\('\[data-agent-group-body\]'\)/, 'Picker ResizeObserver must observe [data-agent-group-body] slots for vertical split changes')

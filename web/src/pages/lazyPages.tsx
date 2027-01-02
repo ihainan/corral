@@ -24,6 +24,7 @@ type HostDiagnosticsModule = typeof import('./HostDiagnostics')
 type HostsModule = typeof import('./Hosts')
 type TwoStepModule = typeof import('./TwoStep')
 type AuthModule = typeof import('./Auth')
+type MobileTerminalsModule = typeof import('./MobileTerminalsPage')
 
 function createLazyLoader<M>(importer: () => Promise<M>) {
   let cached: M | null = null
@@ -54,6 +55,7 @@ const hostDiagnosticsLoader = createLazyLoader<HostDiagnosticsModule>(() => impo
 const hostsLoader = createLazyLoader<HostsModule>(() => import('./Hosts'))
 const twoStepLoader = createLazyLoader<TwoStepModule>(() => import('./TwoStep'))
 const authLoader = createLazyLoader<AuthModule>(() => import('./Auth'))
+const mobileTerminalsLoader = createLazyLoader<MobileTerminalsModule>(() => import('./MobileTerminalsPage'))
 
 export const preloadTerminal = terminalLoader.load
 export const preloadAdmin = adminLoader.load
@@ -126,14 +128,25 @@ export function LoadFailed() {
 }
 
 export function TerminalPage(props: ComponentProps<TerminalModule['TerminalPage']>) {
-  usePrefs() // (its colours, should they change meanwhile)
+  const prefs = usePrefs() // (its colours, should they change meanwhile)
   const { mod: m, failed } = useModule(terminalLoader.get(), terminalLoader.load)
-  // (Its place held, in the terminal's colours, while it loads.)
+  // (Outer shell follows app theme; inner terminal stage holds the terminal palette while loading.)
   if (m) return <m.TerminalPage {...props} />
   const scheme = termScheme()
+  const uiDark =
+    prefs.theme === 'dark' ||
+    (prefs.theme !== 'light' &&
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches)
   return (
-    <div className={'term-root ' + (scheme.dark ? 'dark' : 'light') + (props.active === false ? ' inactive' : '')} style={chromeVars(scheme) as CSSProperties} aria-busy={!failed}>
-      {failed && <LoadFailed />}
+    <div className={'term-root ' + (uiDark ? 'dark' : 'light') + (props.active === false ? ' inactive' : '')} aria-busy={!failed}>
+      <div
+        className={'term-body' + ' term-stage term-vars ' + (scheme.dark ? 'dark' : 'light')}
+        style={{ background: scheme.theme?.background, ...chromeVars(scheme) } as CSSProperties}
+      >
+        {failed && <LoadFailed />}
+      </div>
     </div>
   )
 }
@@ -214,9 +227,9 @@ export function HostDiagnosticsPage(props: ComponentProps<HostDiagnosticsModule[
   return m ? <m.HostDiagnosticsPage {...props} /> : failed ? <LoadFailed /> : <p className="loading">{t('common.loading')}</p>
 }
 
-export function HostsPage() {
+export function HostsPage(props: ComponentProps<HostsModule['HostsPage']>) {
   const { mod: m, failed } = useModule(hostsLoader.get(), hostsLoader.load)
-  return m ? <m.HostsPage /> : failed ? <LoadFailed /> : <p className="loading">{t('common.loading')}</p>
+  return m ? <m.HostsPage {...props} /> : failed ? <LoadFailed /> : <p className="loading">{t('common.loading')}</p>
 }
 
 export function RequireTwoStepPage() {
@@ -242,4 +255,9 @@ export function SetupPage() {
 export function InvitePage(props: ComponentProps<AuthModule['InvitePage']>) {
   const { mod: m, failed } = useModule(authLoader.get(), authLoader.load)
   return m ? <m.InvitePage {...props} /> : failed ? <LoadFailed /> : <p className="loading">{t('common.loading')}</p>
+}
+
+export function MobileTerminalsPage() {
+  const { mod: m, failed } = useModule(mobileTerminalsLoader.get(), mobileTerminalsLoader.load)
+  return m ? <m.MobileTerminalsPage /> : failed ? <LoadFailed /> : <p className="loading">{t('common.loading')}</p>
 }

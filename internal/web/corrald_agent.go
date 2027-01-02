@@ -81,8 +81,8 @@ func (s *Server) tryCorraldLocateBudget(ctx context.Context, sess *term.Session,
 	}
 	cl, ok := s.CorraldClient(sess.OwnerID, sess.HostID, "locate")
 	if !ok {
-		if s.corrald != nil {
-			s.corrald.MaybeRetryPendingCleanup(sess.OwnerID, sess.HostID, "", sess.Client())
+		if mgr := s.CorraldManager(); mgr != nil {
+			mgr.MaybeRetryPendingCleanup(sess.OwnerID, sess.HostID, "", sess.Client())
 		}
 		return nil, false
 	}
@@ -142,19 +142,19 @@ func (s *Server) tryCorraldLocateBudget(ctx context.Context, sess *term.Session,
 	out, err := cl.Locate(rpcCtx, params)
 	cancel()
 	if err != nil {
-		if s.corrald != nil && ctx.Err() == nil {
-			s.corrald.ReportCapFailure(sess.HostID, cl, "locate", err)
+		if mgr := s.CorraldManager(); mgr != nil && ctx.Err() == nil {
+			mgr.ReportCapFailure(sess.HostID, cl, "locate", err)
 		}
 		return nil, false
 	}
 	if locateTmuxEmpty(params, out) {
-		if s.corrald != nil {
-			s.corrald.ReportCapFailure(sess.HostID, cl, "locate", errCorraldTmuxEmpty)
+		if mgr := s.CorraldManager(); mgr != nil {
+			mgr.ReportCapFailure(sess.HostID, cl, "locate", errCorraldTmuxEmpty)
 		}
 		return nil, false
 	}
-	if s.corrald != nil {
-		s.corrald.ReportCapSuccess(sess.HostID, cl, "locate")
+	if mgr := s.CorraldManager(); mgr != nil {
+		mgr.ReportCapSuccess(sess.HostID, cl, "locate")
 	}
 	if params.Times {
 		out = appendHostNowRecord(out)
@@ -200,8 +200,8 @@ func (s *Server) tryCorraldTailsWith(ctx context.Context, sess *term.Session, lo
 	}
 	cl, ok := s.CorraldClient(sess.OwnerID, sess.HostID, "tails")
 	if !ok {
-		if s.corrald != nil {
-			s.corrald.MaybeRetryPendingCleanup(sess.OwnerID, sess.HostID, "", sess.Client())
+		if mgr := s.CorraldManager(); mgr != nil {
+			mgr.MaybeRetryPendingCleanup(sess.OwnerID, sess.HostID, "", sess.Client())
 		}
 		return nil, false
 	}
@@ -215,13 +215,13 @@ func (s *Server) tryCorraldTailsWith(ctx context.Context, sess *term.Session, lo
 	}
 	cancel()
 	if err != nil {
-		if s.corrald != nil && ctx.Err() == nil {
-			s.corrald.ReportCapFailure(sess.HostID, cl, "tails", err)
+		if mgr := s.CorraldManager(); mgr != nil && ctx.Err() == nil {
+			mgr.ReportCapFailure(sess.HostID, cl, "tails", err)
 		}
 		return nil, false
 	}
-	if s.corrald != nil {
-		s.corrald.ReportCapSuccess(sess.HostID, cl, "tails")
+	if mgr := s.CorraldManager(); mgr != nil {
+		mgr.ReportCapSuccess(sess.HostID, cl, "tails")
 	}
 	if len(splitTails(string(out), logs)) != len(logs) {
 		return nil, false

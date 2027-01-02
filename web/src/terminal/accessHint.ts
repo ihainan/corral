@@ -145,7 +145,7 @@ export function restorePlainHintHost(hostId: number, store: StorageLike = browse
 
 export interface PlainHintSession {
   host_id: number
-  persistence?: 'none' | 'tmux' | 'herdr'
+  persistence?: 'none' | 'tmux' | 'herdr' | 'acp'
   no_mux?: boolean
 }
 
@@ -212,11 +212,12 @@ function capsTmuxUsable(caps: NonNullable<HostTierInput['capabilities']>): boole
   return true
 }
 
-// Compute the highest experience tier a host can reach. Mirrors Go's
+// Compute the environment capability tier a host supports. Mirrors Go's
 // HostExperienceLevel (internal/web/host_caps.go) so server and client agree.
+// Credential/access state (auth mode, unreadable vault ciphertext) is decoupled
+// onto Host.access_state and does not force the environment tier down to basic.
 export function hostExperienceLevel(h: HostTierInput | null | undefined): ExperienceLevel {
   if (!h) return ''
-  if (h.auth === 'ask' || h.credential_unreadable) return 'basic'
   const caps = h.capabilities
   if (!caps) return h.experience_level ?? ''
   if (isNonLinuxOS(caps.os) || caps.proc_stat === 'missing' || caps.proc_stat === 'unreadable') {
@@ -235,7 +236,7 @@ export function hostExperienceLevel(h: HostTierInput | null | undefined): Experi
 // Compute the active experience tier of an opened terminal session from how
 // it was actually opened plus the host's credential and helper daemon state.
 export function sessionExperienceLevel(opts: {
-  persistence?: 'none' | 'tmux' | 'herdr'
+  persistence?: 'none' | 'tmux' | 'herdr' | 'acp'
   auth?: 'password' | 'key' | 'ask'
   credential_unreadable?: boolean
   corrald_running?: boolean
@@ -339,7 +340,7 @@ export interface TierMissingInput {
   herdr_version?: string
   corrald_running?: boolean
   corrald_admin_disabled?: boolean
-  sessionPersistence?: 'none' | 'tmux' | 'herdr'
+  sessionPersistence?: 'none' | 'tmux' | 'herdr' | 'acp'
   isPlainSession?: boolean
 }
 
@@ -350,7 +351,6 @@ export interface TierMissingInput {
 // session simply opened in a lower mode; never suggests enabling corrald when
 // globally disabled by the administrator.
 export function tierMissingItems(ctx: TierMissingInput): TierMissingItem[] {
-  if (ctx.level === 'full' || ctx.level === '') return []
   const items: TierMissingItem[] = []
   const isPlain = ctx.isPlainSession || ctx.sessionPersistence === 'none'
   const herdrBroken = ctx.herdr === 'broken'
@@ -362,6 +362,8 @@ export function tierMissingItems(ctx: TierMissingInput): TierMissingItem[] {
   } else if (ctx.auth === 'ask') {
     items.push({ id: 'ask', descKey: 'access.missing.askAuth', action: 'switch_to_key' })
   }
+
+  if (ctx.level === 'full' || ctx.level === '') return items
 
   if (ctx.level === 'basic') {
     if (isNonLinuxOS(ctx.os)) {
@@ -544,7 +546,7 @@ export type AgentsEmptyKind = 'none' | 'plain_only' | 'mux_empty'
 
 export function classifyAgentsEmptyState(sessions: { persistence?: string }[]): AgentsEmptyKind {
   if (sessions.length === 0) return 'none'
-  if (sessions.some((s) => s.persistence === 'herdr' || s.persistence === 'tmux')) return 'mux_empty'
+  if (sessions.some((s) => s.persistence === 'herdr' || s.persistence === 'tmux' || s.persistence === 'acp')) return 'mux_empty'
   return 'plain_only'
 }
 

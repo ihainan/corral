@@ -65,7 +65,7 @@ func TestCodexPermissionStrictThreadAndWebSessionIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, s := range []*term.Session{s1, s2} {
-		s.Persistence = store.PersistTmux
+		s.SetPersistence(store.PersistTmux)
 		s.TmuxSession = "codex-work"
 		s.TmuxSocket = "/tmp/tmux-1000/default"
 		s.SetTmuxSessionID("$42")
@@ -609,7 +609,7 @@ func TestCodexPermissionExpiryRejectedOnReadAndSubmit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = store.PersistTmux
+	sess.SetPersistence(store.PersistTmux)
 	sess.TmuxSession = "codex-work"
 	sess.TmuxSocket = "/tmp/tmux-1000/default"
 	sess.SetTmuxSessionID("$77")
@@ -749,7 +749,7 @@ func TestCodexElicitationHTTPBigIntValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = store.PersistTmux
+	sess.SetPersistence(store.PersistTmux)
 	sess.TmuxSession = "codex-work"
 	sess.TmuxSocket = "/tmp/tmux-1000/default"
 	sess.SetTmuxSessionID("$99")

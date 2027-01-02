@@ -378,7 +378,7 @@ func TestGitPane(t *testing.T) {
 		ok   bool
 	}{{tmux, "%3", "%3", true}, {tmux, "anything", "", true}, {hd, "w1:p2", "w1:p2", true}, {hd, "w1 p2", "", false}, {hd, strings.Repeat("a", gitPaneMax+1), "", false}, {hd, "", "", true}} {
 		if got, ok := gitPane(c.s, c.in); got != c.want || ok != c.ok {
-			t.Errorf("%s %q: %q %v", c.s.Persistence, c.in, got, ok)
+			t.Errorf("%s %q: %q %v", c.s.CurrentPersistence(), c.in, got, ok)
 		}
 	}
 }

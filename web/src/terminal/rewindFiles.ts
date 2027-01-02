@@ -150,6 +150,10 @@ export function canRewindUserEntry(
 const ATTACH_LEGACY_SRC = String.raw`\[(?:图片|文件|Attached (?:image|file)) #[0-9a-zA-Z_-]+[：:] ?[^\]\n]{1,60}\]`
 const ATTACH_NUM_SRC = String.raw`\d+(?:-[0-9a-z]+)?`
 export const ATTACH_FILE_LABEL_RE = new RegExp(`${ATTACH_LEGACY_SRC}|\\[(?:文件|File) ${ATTACH_NUM_SRC}\\]`, 'g')
+export const ATTACH_GUARD_LABEL_RE = new RegExp(
+  `${ATTACH_LEGACY_SRC}|\\[(?:文件|File) ${ATTACH_NUM_SRC}\\]|\\[(?:图片|Picture) \\d+-[0-9a-z]+\\]`,
+  'g',
+)
 export const ATTACH_ALL_LABEL_RE = new RegExp(`${ATTACH_LEGACY_SRC}|\\[(?:图片|Picture|文件|File) ${ATTACH_NUM_SRC}\\]`, 'g')
 
 function normLinesRtrim(s: string): string[] {

@@ -185,3 +185,101 @@ export function isTerminalBeforeInput(e: { inputType?: string; data?: string | n
   if (inputType === 'insertCompositionText' || inputType === 'deleteCompositionText') return false
   return !!e.data || inputType.startsWith('insert') || inputType.startsWith('delete')
 }
+
+const SGR_MOUSE_SINGLE_RE = /^\x1b\[<(\d+);(\d+);(\d+)M$/
+const SGR_MOUSE_MULTI_RE = /^(?:\x1b\[<\d+;\d+;\d+[Mm])+$/
+const X10_MOUSE_RE = /^\x1b\[M[\s\S]{3}$/
+const URXVT_MOUSE_RE = /^\x1b\[\d+;\d+;\d+M$/
+const FOCUS_REPORT_RE = /^\x1b\[[IO]$/
+
+// Returns true iff `data` is a single SGR mouse motion report with no button
+// held (`0x20` motion bit set, low 2 bits === 3 for no button, `0x40` wheel bit
+// unset; Shift/Alt/Ctrl modifier bits 0x04/0x08/0x10 are allowed).
+// Clicks (0..2, m/M), drags (32..34 + modifiers), and wheel (64..67) return false.
+export function isNoButtonHoverMouseReport(data: string): boolean {
+  const m = SGR_MOUSE_SINGLE_RE.exec(data)
+  if (!m) return false
+  const btn = Number(m[1])
+  return (btn & 0x63) === 0x23
+}
+
+// Returns true for SGR mouse reports (single or concatenated), X10 mouse
+// reports, URXVT mouse reports, or xterm focus in/out reports (`\x1b[I` / `\x1b[O`).
+export function isTerminalMouseOrFocusReport(data: string): boolean {
+  if (!data || data.charCodeAt(0) !== 0x1b) return false
+  return (
+    SGR_MOUSE_MULTI_RE.test(data) ||
+    X10_MOUSE_RE.test(data) ||
+    URXVT_MOUSE_RE.test(data) ||
+    FOCUS_REPORT_RE.test(data)
+  )
+}
+
+export interface HoverMouseCoalescer {
+  pushHover: (data: string) => void
+  flushBeforeNonHover: () => void
+  dispose: () => void
+}
+
+// Throttles no-button hover mouse motion to at most one report per `intervalMs`
+// (~20 Hz at default 48ms), sending the first move immediately and coalescing
+// intermediate cells to the latest coordinate. Drops any queued hover right
+// before a real click/key (`flushBeforeNonHover`) or on teardown (`dispose`).
+export function createHoverMouseCoalescer(
+  send: (data: string) => void,
+  intervalMs = 48,
+  nowFn: () => number = Date.now,
+): HoverMouseCoalescer {
+  let lastSentAt = -Infinity
+  let lastSentData = ''
+  let pending: string | null = null
+  let timer: ReturnType<typeof setTimeout> | undefined
+
+  const cancelTimer = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+  }
+
+  const emit = (data: string, now: number) => {
+    lastSentAt = now
+    lastSentData = data
+    send(data)
+  }
+
+  const pushHover = (data: string) => {
+    const now = nowFn()
+    if (timer === undefined && now - lastSentAt >= intervalMs) {
+      if (data === lastSentData) return
+      emit(data, now)
+      return
+    }
+    pending = data
+    if (timer === undefined) {
+      const wait = Math.max(0, intervalMs - (now - lastSentAt))
+      timer = setTimeout(() => {
+        timer = undefined
+        const next = pending
+        pending = null
+        if (next !== null && next !== lastSentData) {
+          emit(next, nowFn())
+        }
+      }, wait)
+    }
+  }
+
+  const flushBeforeNonHover = () => {
+    cancelTimer()
+    pending = null
+    lastSentData = ''
+  }
+
+  const dispose = () => {
+    cancelTimer()
+    pending = null
+    lastSentData = ''
+  }
+
+  return { pushHover, flushBeforeNonHover, dispose }
+}

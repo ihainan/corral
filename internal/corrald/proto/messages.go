@@ -35,6 +35,15 @@ const (
 	MethodDevinBind          = "permission.devin_bind"
 	MethodDevinPolicy        = "permission.devin_policy"
 	MethodCodexWatchThreads  = "codex.watch_threads"
+	MethodAgyACPList         = "agy_acp.list"
+	MethodAgyACPGet          = "agy_acp.get"
+	MethodAgyACPPrompt       = "agy_acp.prompt"
+	MethodAgyACPCancel       = "agy_acp.cancel"
+	MethodAgyACPSetModel     = "agy_acp.set_model"
+	MethodAgyACPSetMode      = "agy_acp.set_mode"
+	MethodAgyACPSetEffort    = "agy_acp.set_effort"
+	MethodAgyACPRetryAuth    = "agy_acp.retry_auth"
+	MethodAgyACPClose        = "agy_acp.close"
 )
 
 // Server-pushed event names.
@@ -48,6 +57,7 @@ const (
 	EventPermissionDelivered   = "permission.delivered"
 	EventPermissionPostToolUse = "permission.post_tool_use"
 	EventDevinCircuitBreak     = "permission.devin_circuit_break"
+	EventAgyACPUpdated         = "agy_acp.updated"
 )
 
 // Structured RPC error codes.
@@ -186,6 +196,20 @@ const (
 	// after double-read + upward anti-quote + non-approval verification) and has
 	// retired implicit '?' -> '0' auto-recovery on afree:/amode.
 	FeatureAgySurveyGateV1 = "agy_survey_gate_v1"
+	// FeatureAgySurveyChoiceV2 indicates the daemon's asurvey:<16-hex> gate
+	// accepts an explicit single choice key ("0", "1", "2", or "3") after
+	// double-read digest, upward anti-quote, and non-approval verification.
+	FeatureAgySurveyChoiceV2 = "agy_survey_choice_v2"
+	// FeatureAgySurveySteadyV1 indicates the daemon's agyScreenDigest16
+	// normalizes live-ticking ActiveItemsModel elapsed durations, parenthesized
+	// durations, bracketed wall-clock timer prefixes, and leading active-item
+	// spinner glyphs in parity with the gateway and SSH pipe.
+	FeatureAgySurveySteadyV1 = "agy_survey_steady_v1"
+	// FeatureAgyAutocompleteCursorV1 indicates the daemon recognizes column-0
+	// `> <suggestion>` cursor rows inside SuggestionModel autocomplete footers
+	// (when "tab complete" is present below) and broadened active-item footer
+	// spinner/clipped rows in parity with the gateway and SSH pipe.
+	FeatureAgyAutocompleteCursorV1 = "agy_autocomplete_cursor_v1"
 	// FeatureAgyTrustGateV1 indicates the daemon supports explicit
 	// atrust:<16-hex>:<trust|exit> startup confirmation gates for
 	// WorkspaceTrustModel using Up/Enter/Esc (never digits '1'/'2').
@@ -219,11 +243,15 @@ const (
 	// that hash Claude Code's input box while preserving internal spaces and
 	// leading indentation (used by expected_text draft withdrawal).
 	FeatureRawBoxGate = "rawbox_gate"
+	// FeatureAgyACP indicates the daemon supports bridging detached Antigravity
+	// CLI ACP workers (`corrald agy-acp-worker`, `agy_acp.*` RPCs, `agy_acp.updated`
+	// events, and `agy_acp` structured permission & elicitation projection).
+	FeatureAgyACP = "agy_acp"
 )
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate, FeatureAgyPhase1, FeatureAgyPhase2, FeatureAgySurveyGateV1, FeatureAgyTrustGateV1, FeatureAgyModeDigestV1, FeatureAgyStopStrictV1, FeatureAgyPanelGuardV1, FeatureAgyClassfixV3, FeatureAgyClassfixV4, FeatureRawBoxGate}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate, FeatureAgyPhase1, FeatureAgyPhase2, FeatureAgySurveyGateV1, FeatureAgySurveyChoiceV2, FeatureAgySurveySteadyV1, FeatureAgyAutocompleteCursorV1, FeatureAgyTrustGateV1, FeatureAgyModeDigestV1, FeatureAgyStopStrictV1, FeatureAgyPanelGuardV1, FeatureAgyClassfixV3, FeatureAgyClassfixV4, FeatureRawBoxGate, FeatureAgyACP}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

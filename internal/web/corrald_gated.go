@@ -1216,8 +1216,8 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 	capName := gatedCapName(req.Gate)
 	cl, ok := s.CorraldClient(sess.OwnerID, sess.HostID, capName)
 	if !ok || cl == nil || cl.Closed() {
-		if s.corrald != nil {
-			s.corrald.MaybeRetryPendingCleanup(sess.OwnerID, sess.HostID, "", sess.Client())
+		if mgr := s.CorraldManager(); mgr != nil {
+			mgr.MaybeRetryPendingCleanup(sess.OwnerID, sess.HostID, "", sess.Client())
 		}
 		if strings.HasPrefix(req.Gate, "sem:") || isCallGate {
 			return corraldDone(nil, &sshx.ExitError{Status: 11})
@@ -1283,16 +1283,16 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 	for {
 		ep, _ := cl.Cursor()
 		if inProgressEpoch != "" && ep != inProgressEpoch {
-			if s.corrald != nil {
-				s.corrald.ReportCapFailure(sess.HostID, cl, capName, gw.ErrUnknownResult)
+			if mgr := s.CorraldManager(); mgr != nil {
+				mgr.ReportCapFailure(sess.HostID, cl, capName, gw.ErrUnknownResult)
 			}
 			return corraldDone(nil, gw.ErrUnknownResult)
 		}
 
 		res, err := cl.PaneSend(ctx, params)
 		if err == nil {
-			if s.corrald != nil {
-				s.corrald.ReportCapSuccess(sess.HostID, cl, capName)
+			if mgr := s.CorraldManager(); mgr != nil {
+				mgr.ReportCapSuccess(sess.HostID, cl, capName)
 			}
 			if req.RefusalOut != nil {
 				*req.RefusalOut = refusalMetaFromPaneSend(res)
@@ -1326,8 +1326,8 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 				// with the SAME op_id within the caller's original deadline
 				// (never fall back to SSH).
 				if inProgressEpoch != "" {
-					if s.corrald != nil {
-						s.corrald.ReportCapFailure(sess.HostID, cl, capName, gw.ErrUnknownResult)
+					if mgr := s.CorraldManager(); mgr != nil {
+						mgr.ReportCapFailure(sess.HostID, cl, capName, gw.ErrUnknownResult)
 					}
 					return corraldDone(nil, gw.ErrUnknownResult)
 				}
@@ -1375,8 +1375,8 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 
 			default:
 				if inProgressEpoch == "" && proto.IsPreExecutionRejectionCode(rpcErr.Code) {
-					if s.corrald != nil {
-						s.corrald.ReportCapFailure(sess.HostID, cl, capName, err)
+					if mgr := s.CorraldManager(); mgr != nil {
+						mgr.ReportCapFailure(sess.HostID, cl, capName, err)
 					}
 					if strings.HasPrefix(req.Gate, "sem:") || isCallGate {
 						return corraldDone(nil, &sshx.ExitError{Status: 11})
@@ -1386,8 +1386,8 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 				// Every non-whitelisted RPC error (internal_error, panic,
 				// unknown code, etc.) may have occurred after partial or full
 				// execution -> ErrUnknownResult (409), NEVER fall back to SSH.
-				if s.corrald != nil {
-					s.corrald.ReportCapFailure(sess.HostID, cl, capName, err)
+				if mgr := s.CorraldManager(); mgr != nil {
+					mgr.ReportCapFailure(sess.HostID, cl, capName, err)
 				}
 				return corraldDone(nil, fmt.Errorf("%w: %w", gw.ErrUnknownResult, err))
 			}
@@ -1401,8 +1401,8 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			if ctx.Err() != nil {
 				return corraldDone(nil, ctx.Err())
 			}
-			if s.corrald != nil {
-				s.corrald.ReportCapFailure(sess.HostID, cl, capName, err)
+			if mgr := s.CorraldManager(); mgr != nil {
+				mgr.ReportCapFailure(sess.HostID, cl, capName, err)
 			}
 			if strings.HasPrefix(req.Gate, "sem:") || isCallGate {
 				return corraldDone(nil, &sshx.ExitError{Status: 11})
@@ -1413,8 +1413,8 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 		// Everything else (decode errors, write errors, disconnects, timeouts,
 		// op_expired, op_unknown, unknown errors) -> ErrUnknownResult (409),
 		// NEVER fall back to SSH and NEVER retry with a new op_id.
-		if s.corrald != nil {
-			s.corrald.ReportCapFailure(sess.HostID, cl, capName, err)
+		if mgr := s.CorraldManager(); mgr != nil {
+			mgr.ReportCapFailure(sess.HostID, cl, capName, err)
 		}
 		return corraldDone(nil, fmt.Errorf("%w: %w", gw.ErrUnknownResult, err))
 	}
@@ -1476,20 +1476,28 @@ func corraldSupportsGate(cl *gw.Client, req gatedReq, lenSpec string, isCallGate
 			return false, true
 		}
 		if strings.HasPrefix(req.Gate, "afree:") || strings.HasPrefix(req.Gate, "abox:") {
-			if !hello.HasFeature(proto.FeatureAgyClassfixV4) || !hello.HasFeature(proto.FeatureAgySurveyGateV1) {
+			if !hello.HasFeature(proto.FeatureAgyClassfixV4) || !hello.HasFeature(proto.FeatureAgySurveyGateV1) || !hello.HasFeature(proto.FeatureAgyAutocompleteCursorV1) {
 				return false, true
 			}
 		}
-		if strings.HasPrefix(req.Gate, "asendnow:") && !hello.HasFeature(proto.FeatureAgySurveyGateV1) {
+		if strings.HasPrefix(req.Gate, "asendnow:") && (!hello.HasFeature(proto.FeatureAgySurveyGateV1) || !hello.HasFeature(proto.FeatureAgyAutocompleteCursorV1)) {
 			return false, true
 		}
-		if strings.HasPrefix(req.Gate, "asurvey:") && !hello.HasFeature(proto.FeatureAgySurveyGateV1) {
+		if strings.HasPrefix(req.Gate, "asurvey:") {
+			if !hello.HasFeature(proto.FeatureAgySurveyGateV1) || !hello.HasFeature(proto.FeatureAgySurveySteadyV1) {
+				return false, true
+			}
+			if (len(req.Keys) != 1 || req.Keys[0] != "0") && !hello.HasFeature(proto.FeatureAgySurveyChoiceV2) {
+				return false, true
+			}
+		}
+		if strings.HasPrefix(req.Gate, "aescp:") && len(strings.TrimPrefix(req.Gate, "aescp:")) == 16 && !hello.HasFeature(proto.FeatureAgySurveySteadyV1) {
 			return false, true
 		}
 		if strings.HasPrefix(req.Gate, "atrust:") && !hello.HasFeature(proto.FeatureAgyTrustGateV1) {
 			return false, true
 		}
-		if (req.Gate == "amode" || strings.HasPrefix(req.Gate, "amode:")) && !hello.HasFeature(proto.FeatureAgyModeDigestV1) {
+		if (req.Gate == "amode" || strings.HasPrefix(req.Gate, "amode:")) && (!hello.HasFeature(proto.FeatureAgyModeDigestV1) || !hello.HasFeature(proto.FeatureAgyAutocompleteCursorV1)) {
 			return false, true
 		}
 		if req.Gate == "astop" && !hello.HasFeature(proto.FeatureAgyStopStrictV1) {

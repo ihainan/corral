@@ -122,6 +122,7 @@ type herdrPaneProcInfo struct {
 	pid    int64
 	start  int64
 	termID string
+	sid    string
 }
 
 // herdrPaneProcs returns a snapshot of the currently located OS process

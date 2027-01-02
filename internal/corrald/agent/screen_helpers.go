@@ -755,7 +755,7 @@ var (
 	agyCol0AssistantRe          = regexp.MustCompile(`^●[ \t]`)
 	agyQuestionHeaderRe         = regexp.MustCompile(`(?im)^[ \t]*Question[ \t]+\d+/\d+`)
 	agyWorkingCancelRe          = regexp.MustCompile(`(?i)^\s*esc\s+to\s+cancel\b`)
-	agyActiveItemRowRe          = regexp.MustCompile(`(?i)^(?:●[ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|(?:.*[ \t]+)?\((?:running|working|queued|in progress)\)[ \t]*$)|(?:[ \t]+●|[ \t]*[◐○◌▸►▶])[ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|.*[ \t]+(?:running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ \t]*$))`)
+	agyActiveItemRowRe          = regexp.MustCompile(`(?i)^(?:●[ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|(?:.*[ \t]+)?\((?:running|working|queued|in progress)\)[ \t]*$)|(?:[ \t]+●|[ \t]*[◐◑◒◓○◌▸►▶⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✽✢✳✶✻✼])[ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|(?:agent|bash|run|command|task|timer|tool|mcp|skill)\([^)\n]*|.*(?:\.\.\.|…)[ \t]*$|.*[ \t]+(?:running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ \t]*$))`)
 	agyActiveSummaryRe          = regexp.MustCompile(`(?i)^[ \t]*(?:·[ \t]*)?[0-9]+[ \t]+(?:background[ \t]+tasks?|task\(s\)|subagents?)(?:[^a-z0-9_]|$)`)
 	agyFooterMoreRe             = regexp.MustCompile(`(?i)^[ \t]*[↑↓][ \t]+[0-9]+[ \t]+more(?:[ \t]+(?:lines?|items?|tasks?|subagents?|agents?))?[ \t]*$`)
 	agyFooterStatusRe           = regexp.MustCompile(`(?i)(?:^[ \t]*(?:\? for shortcuts|esc to cancel|hold shift \(or alt\) to select text|press (?:↑|up) to edit queued messages|press \? for help|update available|shift\+tab|bash mode|reverse-i-search|search mode|-- (?:normal|insert|visual|v-line|replace) --)(?:[ \t]|$)|^[ \t]*press[ \t]+[^ \t]+(?:[ \t]+[^ \t]+)?[ \t]+again[ \t]+to[ \t]+(?:exit|detach|send|clear|interrupt|cancel|quit)(?:[^a-z0-9_]|$)|^[ \t]*(?:auto|plan|accept[- ]edits|default)[ \t]+·(?:[ \t]|$)|[ \t]{2,}(?:auto|plan|accept[- ]edits)[ \t]+·(?:[ \t]|$)|^[ \t]*(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .()_-]*[ \t]+·[ \t]+(?:none|low|medium|high|xhigh|max|extra)(?:[ \t·]|$)|^[ \t]*·[ \t]*(?:none|low|medium|high|xhigh|max|extra|/agents|/tasks|ai(?:[ \t]+credits)?:[ \t]*[0-9]|[0-9]+[ \t]+(?:background[ \t]+tasks?|task\(s\)|subagents?))(?:[ \t·]|$)|^[ \t]*(?:·[ \t]*)?ai(?:[ \t]+credits)?:[ \t]*[0-9]|^[ \t]*(?:·[ \t]*)?/(?:agents|tasks)(?:[ \t·]|$)|⚑[ \t]*[0-9]+[ \t]+needs[ \t]+you|alt\+\[[ \t]*agents)`)
@@ -1326,12 +1326,28 @@ var (
 	agyPositiveRunQueuedRe    = regexp.MustCompile(`(?i)press[ \t]+(?:↑|up)[ \t]+to[ \t]+edit[ \t]+queued[ \t]+messages|alt\+m[ \t]+to[ \t]+send[ \t]+immediately`)
 )
 
+var (
+	agySteadySpinnerRe     = regexp.MustCompile(`^([ \t]*)(?:⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|◐|◑|◒|◓|○|◌|✽|✢|✳|✶|✻|✼)([ \t]+)`)
+	agySteadyTrailDurRe    = regexp.MustCompile(`[ \t]*·[ \t]*[0-9]+[hms](?:[ \t]*[0-9]+[hms])*$`)
+	agySteadyParenDurRe    = regexp.MustCompile(`[ \t]*\([0-9]+[hms](?:[ \t]*[0-9]+[hms])*\)`)
+	agySteadyTimerPrefixRe = regexp.MustCompile(`\[[0-9]{2}:[0-9]{2}:[0-9]{2}\][ \t]+[0-9]+[hms][0-9hms]*[ \t]+timer[ \t]+running`)
+)
+
+func agySteadyNormalizeLine(line string) string {
+	l := trimRightAgyASCIISpace(line)
+	l = agySteadySpinnerRe.ReplaceAllString(l, "${1} ${2}")
+	l = agySteadyTrailDurRe.ReplaceAllString(l, "")
+	l = agySteadyParenDurRe.ReplaceAllString(l, "")
+	l = agySteadyTimerPrefixRe.ReplaceAllString(l, "[timer] timer running")
+	return trimRightAgyASCIISpace(l)
+}
+
 func agyScreenDigest16(raw []byte) string {
 	norm := lookNormalized(raw)
 	s := strings.ReplaceAll(string(norm), "\r", "")
 	lines := strings.Split(s, "\n")
 	for i, l := range lines {
-		lines[i] = trimRightAgyASCIISpace(l)
+		lines[i] = agySteadyNormalizeLine(l)
 	}
 	for len(lines) > 0 && lines[len(lines)-1] == "" {
 		lines = lines[:len(lines)-1]
@@ -1340,6 +1356,11 @@ func agyScreenDigest16(raw []byte) string {
 		return sha256Hex(nil)[:16]
 	}
 	return sha256Hex([]byte(strings.Join(lines, "\n") + "\n"))[:16]
+}
+
+// AgyScreenDigest16ForTest exposes agyScreenDigest16 for cross-package parity tests.
+func AgyScreenDigest16ForTest(raw []byte) string {
+	return agyScreenDigest16(raw)
 }
 
 func stripAgyCardBorders(s string) string {
@@ -1358,7 +1379,7 @@ var (
 	agyToolApprFooterCueRe    = regexp.MustCompile(`(?i)\b(?:enter[ \t]+confirm|esc(?:ape)?[ \t]+cancel|esc(?:ape)?[ \t]+(?:to[ \t]+)?deny|esc[ \t]+skip|esc[ \t]+later|tab[ \t]+amend)\b|(?:↑/?↓|↑↓)[ \t]+navigate\b`)
 	agyToolApprQuestionRe     = regexp.MustCompile(`(?i)^[ \t]*question[ \t]+[0-9]+/[0-9]+`)
 	agyPositiveRunStrictTimRe = regexp.MustCompile(`(?i)^[ \t]*(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◑◒◓✽✢✳✶✻✼]|[○◐▸►▶][ \t]+)?(?:running|thinking|working|generating|searching|reading|writing|editing|analyzing|planning|compacting|executing|calling|fetching|building|testing|streaming|waiting[ \t]+for)\b.*(?:\([0-9]+s\)|\([0-9]+m[ \t]*[0-9]+s\))`)
-	agyActiveItemGlyphRe      = regexp.MustCompile(`(?i)^[ \t]*[◐◑◒◓○◌▸►▶][ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|.*[ \t]+(?:running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ \t]*$)`)
+	agyActiveItemGlyphRe      = regexp.MustCompile(`(?i)^[ \t]*[◐◑◒◓○◌▸►▶][ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|(?:agent|bash|run|command|task|timer|tool|mcp|skill)\([^)\n]*|.*(?:\.\.\.|…)[ \t]*$|.*[ \t]+(?:running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ \t]*$)`)
 	agyCompletedItemPrefixRe  = regexp.MustCompile(`^[ \t]*[●✓✔✗✘](?:[ \t]|$)`)
 	agyCompletedItemWordRe    = regexp.MustCompile(`(?i)\b(?:finished|completed|done|failed|error|cancelled|canceled|stopped|exited|passed)\b`)
 )
@@ -2117,7 +2138,9 @@ func agyPromptBoxWithBoundsColsOpt(rawLines, plainLines []string, paneCols int, 
 			break
 		}
 		if agyHasCol0Chevron(l) {
-			return nil, 0, 0, false
+			if !(hasTabComplete && strings.HasPrefix(l, ">") && len(l) > 1 && isAgyASCIISpace(rune(l[1])) && trimAgyASCIISpace(l[1:]) != "") {
+				return nil, 0, 0, false
+			}
 		}
 		footerNonBlank++
 		if footerNonBlank > agyBoxMaxFooterScan {
@@ -2802,6 +2825,41 @@ func agyStopGateState(ags string, paneCols int) string {
 	default:
 		return "dialog"
 	}
+}
+
+// agyPostPasteWaitState classifies a live agy screen during post-paste
+// verification when waiting() returned r.st == "waiting":
+//   - "waiting": active subagentApprovalCard / approval / question / trust /
+//     numbered-QA dialog (immediate exit 5, 0 retries, 0 Enter keys)
+//   - "survey":  ProactiveFeedbackModel survey (immediate exit 27, 0 retries)
+//   - "dialog":  explicit picker, /btw, subagent view, autocomplete, or
+//     in-file search (immediate exit 27, 0 retries)
+//   - "unknown": unrecognized / transient mid-redraw frame lacking any
+//     approval, survey, or explicit dialog (retry briefly before failing closed)
+func agyPostPasteWaitState(ags string, paneCols int) string {
+	if agyHasSubagentApprovalOrUnboundApproval([]byte(ags), paneCols) {
+		return "waiting"
+	}
+	clean := strings.TrimRight(strings.NewReplacer("\x00", "", "\r", "").Replace(ags), "\n")
+	rawLines := strings.Split(clean, "\n")
+	plainLines := make([]string, len(rawLines))
+	for i, l := range rawLines {
+		plainLines[i] = trimRightAgyASCIISpace(panelSGRRe.ReplaceAllString(l, ""))
+	}
+	if agyHasSubagentApprovalCard(plainLines) {
+		return "waiting"
+	}
+	cls := agyClassifyNonBoxed(plainLines)
+	if cls == "waiting" {
+		return "waiting"
+	}
+	if agyScreenShowsFeedbackSurvey(plainLines) {
+		return "survey"
+	}
+	if cls == "dialog" || cls == "dialog_working" || cls == "subagent" || cls == "subagent_working" || agyHasAutocompleteOrInFileSearch(plainLines) {
+		return "dialog"
+	}
+	return "unknown"
 }
 
 // agyEscPanelSafe reports whether an agy screen is currently showing an active

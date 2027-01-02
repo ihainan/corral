@@ -1,13 +1,14 @@
 import { askTask, taskTaken, TASK_ASK_FOR, type TaskAsked } from './bgTaskOpen'
 import { DRAFTS_EVENT, hasAgentDraft } from './drafts'
-import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Ban, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, X } from 'lucide-react'
+import { Activity, ArrowDown, ArrowDownAZ, ArrowLeftRight, ArrowUp, ArrowUpDown, Ban, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, ExternalLink, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitCompareArrows, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquare, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, Wrench, X } from 'lucide-react'
 import { effortName, getI18nRev, getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
-import { api, authGen, errorText, onAuthChange } from '../api'
+import { api, ApiError, authGen, errorText, onAuthChange, type Forward } from '../api'
+import { useSession } from '../app'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/settingsModal'
-import { effectiveWindowTone, formatForecastSummary, isSubscriptionStale, quotaWindowCapturedAt, subscriptionWindowForecast, type ForecastWindowKind } from './subscriptions'
+import { effectiveWindowTone, formatForecastSummary, isSubscriptionStale, providerIconProgram, quotaWindowCapturedAt, subscriptionWindowForecast, type ForecastWindowKind, type SubQuotaCredits, type SubQuotaScopedLimit, type SubscriptionItem, type SubscriptionsListResponse, type SubQuotaWindow } from './subscriptions'
 import { dropPickInTab, OPEN_PICKER, type OpenPickerDetail } from '../pages/agentTabs'
 import { openPalette, PALETTE_CMD_KEY, PALETTE_KEY } from '../palette'
 import { NEW_AGENT_KEY } from './newAgentPolicy'
@@ -16,17 +17,18 @@ import { ReconnectBanner } from './ReconnectBanner'
 import { asHeld, buildAgentGroups, buildHostFilterChips, dayStart, formatIdleFoldLabel, hostFilterAriaKey, IDLE_CHILDREN_KEEP, idleFoldKey, isGroupCollapsed, isGroupCollapsedByDefault, isLiveBlocked, listOrder, mergeAndSortChildren, migrateLegacyGroupIds, otherWaitingAgents, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, todoReasonOf, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask, visibleChildTasks, waitingBannerTarget } from './agentOrder'
 import { attachFilterStrip, revealFocusedFilterChip } from './filterStrip'
 import { resolvePaneHeader } from './agentTabPolicy'
+import { sanitizeDisplaySnippet } from './displaySanitizer'
 import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isHostTitleCut, parentChildCounts, parentToggleLabels, reconcileBgSummaryWithRunning, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, resolveHeaderBgBadge, shouldKeepBgSheetOpen, shouldShowHeaderBgNote, shouldShowRunningStrip, shouldSuppressHeaderBgStatus, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime, formatRunningWorkSummary, formatTasksSummary, formatWorkPanelKindLabel } from './bgTaskFormat'
 import { Confirm, copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { placePopoverLeft, shouldCloseOnScroll, type PopoverSide } from '../components/popoverScroll'
-import { AppLink } from '../components/AppLink'
+import { AppLink, openInNewTab } from '../components/AppLink'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
 import { useCorraldSideBanner } from '../components/CorraldHintBanner'
 import { saveFile } from '../saveFile'
 import { StatusItem, usePhoneScreen, useWorkbench } from '../workbench'
 import { CHANGES_PANEL_KEY, changesPanelKey, composing, FILES_PANEL_KEY, filesPanelKey, FIND_IN_CONVO_KEY, findInConvoKey, foldAllKey, helpKey, jumpKey, MODEL_PICK_KEY, modelPickKey, onMac, pickKey, RAIL_KEYS, sideKey, SPLIT_TOGGLE_KEY, SUBS_OPEN_KEY, switchKey, TAB_NEXT_KEY, TAB_PREV_KEY, takenFromTerminal, TERM_VIEW_KEY, terminalHasKeys, termViewKey } from './pageKeys'
-import { PanelWindow } from './PanelWindow'
+import { PanelWindow, preloadPaneTerminal } from './PanelWindow'
 import { onPaneTerminalClaim, resolveTermViewKeep } from './termViewKeep'
 import { alignRenderFloorForClosedFold, BOTTOM_COLLAPSE_DIST_PX, BOTTOM_COLLAPSE_IDLE_MS, computeQuietTiming, computeRenderFloor, INITIAL_VISIBLE_ITEMS, shouldCollapseWindowAtBottom, sliceOversizedOutput, UNREAD_TAIL_INCLUDE_MAX, VISIBLE_ITEMS_STEP, visibleTailCountForIndex } from './convoPerf'
 import { firstShown, isShown, modalShown, useEffectOnChange, useOnHide } from '../shown'
@@ -35,41 +37,51 @@ import { useFlip } from '../flip'
 import { CodeSpanOf, ConvoLinkOpenContext, FileLinkOf, HighlightOf, Markdown } from './markdown'
 import { codeRef, type LineSpan } from './paths'
 import { Hunks } from './hunks'
-import { ChangesView, type ChangesAgainst, type ChangesReviewSend } from './changesView'
-import { SideQuestion } from './sideQuestion'
-import { Dock, dockKept, keepDock, shouldConfirmDockClose, type DockSink, type DockTab, type FilesAsk } from './dock'
+import type { ChangesAgainst, ChangesReviewSend } from './changesView'
+import { dockKept, keepDock, shouldConfirmDockClose, type DockTab } from './dockState'
+import type { DockSink, FilesAsk } from './dock'
+import { extractAllTurnEdits, type ThreeScopeAgainst } from './threeScopeDiffPolicy'
+import { canShowInlineTerminalToggle } from './mobileRoundTripPolicy'
 import { useSubConvo } from './subagent'
 import { advanceSubagentTrail, supportsSubScan, useSubScan, type SubScanAgent } from './subscan'
 import { deduplicateSubagentTools, isPureSubagentWorkGroup, isSubagentDispatchTool, isSubBatchExpanded, setSubBatchExpanded, subBatchExpandKey, summarizeDispatchedSubagents } from './subagentSummary'
-import { NEW_AGENT } from './newAgent'
+import { NEW_AGENT } from './newAgentIntent'
 import { Code } from './Code'
-import { ConvoSearchPanel } from './convoSearchPanel'
-import { ConvoTurnsPanel } from './convoTurnsPanel'
+import { LazyDialogSlot, lazyRetry } from '../components/lazyDialog'
+const ConvoSearchPanel = lazyRetry(() => import('./convoSearchPanel').then((m) => ({ default: m.ConvoSearchPanel })))
+const ConvoTurnsPanel = lazyRetry(() => import('./convoTurnsPanel').then((m) => ({ default: m.ConvoTurnsPanel })))
+const LazySessionCard = lazyRetry(() => import('./sessionCard').then((m) => ({ default: m.SessionCard })))
+const LazyBgTasksSheetDialog = lazyRetry(() => import('./sessionCard').then((m) => ({ default: m.BgTasksSheetDialog })))
+const LazyQuotaChipPopover = lazyRetry(() => import('./quotaPopover').then((m) => ({ default: m.QuotaChipPopover })))
+const LazyGlobalQuotaOverviewPopover = lazyRetry(() => import('./quotaPopover').then((m) => ({ default: m.GlobalQuotaOverviewPopover })))
 import { ConvoRail, railCell, type RailTurn } from './convoRail'
-import { IMAGE_EXT, previewable, readError } from './textPreview'
-import { useObjectURL } from './picture'
+import { IMAGE_EXT, previewable } from './filePreviewMeta'
+import { readError, useObjectURL } from './pictureMeta'
 import { previewOf } from './convoTurns'
 import { itemKey } from './convoSearch'
-import { exportMarkdown } from './convoExport'
 import { AgentIcon, AgentIconBadge, agentMark, ModelGlyph } from './agentIcons'
 import { MuxBadge } from './muxIcons'
+import { stripTrailingMuxSuffix } from './sessionName'
 import { isPi, matchQuery } from './agents'
 import { callOut, keptEntries, onForgetConversations } from './conversation'
 import { convoNoneCopy, convoNoneTitleKey, convoReadyEmptyCopy, shouldHideConvoNoneForAsk } from './convoLocateState'
 import { shouldRenderPendingStreamForConvoNone, shouldTriggerReturnFromTerminal } from './uxStaleTransitions'
 import { shouldShowConvoQueue } from './uxQueueProvisional'
 import { diagIssueKey, diagReasonKey, hostDiagnosticsHref, type ConvoDiagHint } from './hostDiagnostics'
-import { collectWaitingAlertTargets, selectWaitingConfirmedChildren } from './waitingSubagents'
+import { collectWaitingAlertTargets, selectRunningConfirmedChildren, selectWaitingConfirmedChildren } from './waitingSubagents'
+import { buildChildReceipts, summarizeParentChildStatus } from './childReceipts'
 import { WaitingSubagentsBar } from './WaitingSubagentsBar'
 import { computeCompactStripsBudget, hasVisibleTasks, shouldCompactDockStrips } from './dockStripsPolicy'
 import { ShowTerminal } from './showTerminal'
+import { isAgyQuotaLimitApiError, isAgyQuotaLimitTrouble } from './agyAccountSwitchLogic'
+import { openAgyAccountSwitchModal } from './agyAccountSwitchModal'
 import { FileTypeIcon } from './fileIcons'
 import { categoryIcon, stepIcon, taskIcon, ThinkIcon, WorkIcon } from './stepIcons'
 import { shouldShowSwarmCard, SwarmCard } from './SwarmCard'
 import { deduplicateToolCalls, taskEventMeta, toolObjectIsCode, type FoldStepSummary } from './stepFormat'
 import { computeFolds } from './convoFolds'
-import { BgTasksList, SessionCard, type CardActs, type CardData } from './sessionCard'
-import type { Convo, ConvoAnswer, ConvoBind, ConvoCost, ConvoQuota, ConvoQuotaWindow, ConvoEntry, ConvoShell, ConvoHunk, ConvoMeta, ConvoPart, ConvoPermissionRequest, ConvoQueued, ConvoRunning, ConvoTask, ConvoTool, ConvoTrouble, ConvoEvent } from './conversation'
+import type { CardActs, CardData } from './sessionCard'
+import type { AgyOtherAccountQuota, Convo, ConvoAcpLive, ConvoAnswer, ConvoBind, ConvoCost, ConvoQuota, ConvoQuotaWindow, ConvoEntry, ConvoShell, ConvoHunk, ConvoMeta, ConvoPart, ConvoPermissionRequest, ConvoQueued, ConvoRunning, ConvoTask, ConvoTool, ConvoTrouble, ConvoEvent } from './conversation'
 import { agentName } from './askText'
 import { duration, hhmm, when } from './convoTime'
 import { category, clearSharedItemsCachePool, createItemsCache, describeEditsBadge, getOrCreateSessionItemsCache, getPartKey, isDeleteWithoutLines, isNote, items, ms, partTime, sameEdits, toolName, toolRunningVerbLabel, toolVerbLabel, underWay, verbOf, VERB_SAID, type Category, type Edits, type Item } from './convoItems'
@@ -80,20 +92,37 @@ import { resolveWorkRunningState } from './workState'
 import { approveDefaultTranslate, declineDefaultTranslate, useThoughtTranslation } from './thoughtTranslate'
 import { parseApiError, type ParsedApiError } from './apiError'
 import {
+  formatQuotaPercent,
+  readQuotaDisplayMode,
+  selectVisibleStatusProviders,
+  writeQuotaDisplayMode,
+  type QuotaDisplayMode,
+} from './quotaDisplay'
+import {
+  AGY_PRELOGIN_PROBE_COOLDOWN_MS,
+  agyMismatchDismissKey,
   buildSyncedQuotaEntry,
   clearLatestSyncedQuota,
-  emitSubscriptionQuotaSync,
+  emitSubscriptionQuotaInvalidate,
+  formatShortAccountPrefix,
   getLatestSyncedQuota,
   mergeQuotaSeen,
   onSubscriptionQuotaInvalidate,
   onSubscriptionQuotaSync,
+  parseRestartBusyConfirmExtra,
   pickMostUsedQuotaWindow,
   pickQuotaPlan,
   quotaPlanLabel,
   quotaTitleText,
   shouldApplyQuotaSync,
   shouldFetchAgyChipCache,
+  shouldPreserveQuotaLast,
+  shouldProbeUnknownAgyBinding,
+  shouldProceedPendingAutoRestart,
+  shouldRenderAgyChipWithoutWindows,
+  shouldShowAgyChipAccountPrefix,
   shouldTriggerWatchedAgyLiveRefresh,
+  type RestartBusyConfirmExtra,
   type SubscriptionQuotaSyncEvent,
   type SyncQuotaProvider,
 } from './quotaPlan'
@@ -101,7 +130,8 @@ import { canMarkModelAsCurrent, modelChipView, shouldShowRuns } from './modelChi
 import { initialPickerHighlight, nextPickerHighlight, rankSearchMatches } from './pickerNav'
 import { disambiguateCostModels, formatDevinCostParts } from './costFormat'
 import { formatPeerPlain, peerClickHow, resolvePeerSender, type ConvoPeerInfo, type PeerPickHow } from './peerSender'
-import { isClaudeAgent, parsePendingBangCommand, type BangCardData } from './shellCard'
+import { buildFailureFixDraft, isClaudeAgent, parsePendingBangCommand, type BangCardData } from './shellCard'
+import { parseReviewCommentsMessage } from './reviewComments'
 import { ShellCommandCard } from './ShellCommandCard'
 import { resolveSubPeers } from './sideState'
 import { formatCodexModeLabel, isCodexAutoReview } from './codexMode'
@@ -115,6 +145,69 @@ const PeerCtx = createContext<{
   onOpenPeer?: (sessionId: string, pane: string | undefined, how?: PeerPickHow, href?: string) => void
 }>({})
 const WaitSince = createContext<number | undefined>(undefined)
+const AgySwitchCtx = createContext<{ hostId: number; hostName?: string; agySid?: string } | undefined>(undefined)
+// On-demand loaders for secondary overlays/panels (Dock, ChangesView,
+// SideQuestion) so they split out of the synchronous initial entry bundle.
+type DockModule = typeof import('./dock')
+type ChangesViewModule = typeof import('./changesView')
+type SideQuestionModule = typeof import('./sideQuestion')
+
+function createOnDemandLoader<M>(importer: () => Promise<M>) {
+  let cached: M | null = null
+  let inFlight: Promise<M> | null = null
+  const load = (): Promise<M> => {
+    if (cached) return Promise.resolve(cached)
+    inFlight ??= importer().then(
+      (m) => (cached = m),
+      (e) => {
+        inFlight = null
+        throw e
+      },
+    )
+    return inFlight
+  }
+  return { get: () => cached, load }
+}
+
+const dockLoader = createOnDemandLoader<DockModule>(() => import('./dock'))
+const changesViewLoader = createOnDemandLoader<ChangesViewModule>(() => import('./changesView'))
+const sideQuestionLoader = createOnDemandLoader<SideQuestionModule>(() => import('./sideQuestion'))
+
+function useOnDemandModule<M>(loader: { get: () => M | null; load: () => Promise<M> }): M | null {
+  const [mod, setMod] = useState<M | null>(() => loader.get())
+  useEffect(() => {
+    if (mod) return
+    let live = true
+    void loader.load().then(
+      (m) => {
+        if (live) setMod(() => m)
+      },
+      () => {},
+    )
+    return () => {
+      live = false
+    }
+  }, [loader, mod])
+  return mod
+}
+
+function LazyDock(props: ComponentProps<DockModule['Dock']>) {
+  const mod = useOnDemandModule(dockLoader)
+  if (!mod) return null
+  return <mod.Dock {...props} />
+}
+
+function LazyChangesView(props: ComponentProps<ChangesViewModule['ChangesView']>) {
+  const mod = useOnDemandModule(changesViewLoader)
+  if (!mod) return null
+  return <mod.ChangesView {...props} />
+}
+
+function LazySideQuestion(props: ComponentProps<SideQuestionModule['SideQuestion']>) {
+  const mod = useOnDemandModule(sideQuestionLoader)
+  if (!mod) return null
+  return <mod.SideQuestion {...props} />
+}
 
 // The conversation view: the agent's log as turns, over the terminal (which
 // stays mounted under it). Each turn is what the person wrote, then one line
@@ -209,6 +302,7 @@ export interface ConvoPending {
   id: number
   text: string
   shown?: string // (as the box had it: a picture by its label, not its path)
+  after?: number // last conversation entry seq seen before this message was sent
   state: 'sending' | 'waiting' | 'stuck'
   opened?: boolean // (a command that has opened a panel: taken in; the log tells of it once that is shut)
   quiet?: boolean // (long since, nothing in the log: said so, quietly)
@@ -259,16 +353,58 @@ function useVisibleOpenTaskIds(localIds?: ReadonlySet<string>): ReadonlySet<stri
     return merged
   }, [shared, localIds])
 }
-export function toggleConvoSidebar() {
-  const folded = local.get(SIDE_KEY) === '0'
-  local.set(SIDE_KEY, folded ? '1' : '0')
-  window.dispatchEvent(new Event(SIDE_CHANGE_EVENT))
+function readWinSessionPref(key: string): string | null {
+  try {
+    return typeof window !== 'undefined' ? window.sessionStorage.getItem(key) : null
+  } catch {
+    return null
+  }
 }
+function writeWinSessionPref(key: string, value: string | null): void {
+  try {
+    if (typeof window === 'undefined') return
+    if (value === null) window.sessionStorage.removeItem(key)
+    else window.sessionStorage.setItem(key, value)
+  } catch {
+    /* unavailable or full */
+  }
+}
+export function readConvoSideFolded(): boolean {
+  return (readWinSessionPref(SIDE_KEY) ?? local.get(SIDE_KEY)) === '0'
+}
+export function writeConvoSideFolded(folded: boolean, opts?: { windowOnly?: boolean }): void {
+  const val = folded ? '0' : '1'
+  writeWinSessionPref(SIDE_KEY, val)
+  if (!opts?.windowOnly) local.set(SIDE_KEY, val)
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event(SIDE_CHANGE_EVENT))
+}
+export function readConvoSideWidth(): number {
+  return Number(readWinSessionPref(SIDE_W_KEY) ?? local.get(SIDE_W_KEY)) || SIDE_W
+}
+export function writeConvoSideWidth(v: number): void {
+  writeWinSessionPref(SIDE_W_KEY, String(v))
+  if (v === SIDE_W) local.remove(SIDE_W_KEY)
+  else local.set(SIDE_W_KEY, String(v))
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event(SIDE_CHANGE_EVENT))
+}
+export function toggleConvoSidebar() {
+  writeConvoSideFolded(!readConvoSideFolded())
+}
+export const WB_SIDE_DRAWER_EVENT = 'corral:wb-side-drawer'
 export function showConvoSidebar() {
-  local.set(SIDE_KEY, '1')
-  window.dispatchEvent(new Event(SIDE_CHANGE_EVENT))
-  if (typeof window !== 'undefined' && window.innerWidth < SIDE_MIN) {
-    window.dispatchEvent(new Event(SIDE_SEARCH_EVENT))
+  writeConvoSideFolded(false)
+  if (typeof window !== 'undefined') {
+    const wbLayout = typeof document !== 'undefined' ? document.querySelector<HTMLElement>('.wb-agent-layout') : null
+    const availW =
+      wbLayout && wbLayout.clientWidth > 0
+        ? wbLayout.clientWidth
+        : window.innerWidth >= 760
+          ? window.innerWidth - 48
+          : window.innerWidth
+    if (availW < SIDE_MIN) {
+      if (wbLayout) window.dispatchEvent(new Event(WB_SIDE_DRAWER_EVENT))
+      else window.dispatchEvent(new Event(SIDE_SEARCH_EVENT))
+    }
   }
 }
 // (The agents left in their terminal view, this device: the last so many. UI 14.)
@@ -286,15 +422,29 @@ onClearUserStorage(() => {
 })
 const termViewsList = () => (termViewsNow ??= keptNames(TERM_VIEWS_KEY))
 const withView = (l: string[], k: string, on: boolean) => [...l.filter((x) => x !== k), ...(on ? [k] : [])].slice(-TERM_VIEWS_MAX)
-const SIDE_W = 288
-const SIDE_W_MIN = 220
-const SIDE_W_MAX = 520
+export function isInlineTermViewShown(viewKey: string | undefined): boolean {
+  if (!viewKey) return false
+  return termViewsList().includes(viewKey)
+}
+export function setInlineTermViewShown(viewKey: string, on: boolean): void {
+  if (!viewKey) return
+  termViewsNow = withView(termViewsList(), viewKey, on)
+  keepNames(TERM_VIEWS_KEY, withView(keptNames(TERM_VIEWS_KEY), viewKey, on))
+  window.dispatchEvent(new Event(TERM_VIEWS_EVENT))
+}
+export function subscribeInlineTermViews(cb: () => void): () => void {
+  window.addEventListener(TERM_VIEWS_EVENT, cb)
+  return () => window.removeEventListener(TERM_VIEWS_EVENT, cb)
+}
+const SIDE_W = 272
+const SIDE_W_MIN = 228
+const SIDE_W_MAX = 380
 const SPLIT_PCT_KEY = 'corral.convoSplitPct'
 const SPLIT_PCT_V_KEY = 'corral.convoSplitPctV'
 const SPLIT_MIN_W = 760
 const clampSplitPct = (v: number) => Math.max(25, Math.min(75, Math.round(v * 10) / 10))
 // (The thread's own width the dock leaves it, beside it; less, the dock goes over it.)
-const DOCK_THREAD = 480
+const DOCK_THREAD = 560
 // (The card's taps for the dock, numbered across the page's life: one taken is
 // known by its number in dock.tsx, which outlives this view — review, 11-15.)
 let dockTaps = 0
@@ -447,6 +597,7 @@ const ConvoItemsList = memo(function ConvoItemsList({
   copy,
   onToggle,
   onShow,
+  onDraft,
   onToggleFold,
   onShowEarlier,
   windowBannerRef,
@@ -466,11 +617,30 @@ const ConvoItemsList = memo(function ConvoItemsList({
   copy: (s: string) => void
   onToggle: (key: string, open: boolean) => void
   onShow: (key: string, path?: string) => void
+  onDraft?: (text: string) => void
   onToggleFold: (key: string, open: boolean) => void
   onShowEarlier: () => void
   windowBannerRef: { current: HTMLDivElement | null }
 }) {
   const foldShut = (key: string | undefined) => !!key && !(unfolded[key] ?? (allOpen >= 2))
+  // Associate each `work` item with the turnKey of its enclosing turn's
+  // `answer` / `turnFooter` (so clicking `+add −del` on an edit step opens that
+  // exact turn's diff in the right dock).
+  const workTurnKeyMap = useMemo(() => {
+    const map = new Map<string, string>()
+    let curTurnKey: string | undefined
+    for (let idx = list.length - 1; idx >= 0; idx--) {
+      const item = list[idx]
+      if (item.kind === 'answer' || item.kind === 'turnFooter') {
+        curTurnKey = item.key
+      } else if (item.kind === 'user') {
+        curTurnKey = undefined
+      } else if (item.kind === 'work' && curTurnKey) {
+        map.set(item.key, curTurnKey)
+      }
+    }
+    return map
+  }, [list])
   return (
     <>
       {list.map((it, i) => {
@@ -526,6 +696,8 @@ const ConvoItemsList = memo(function ConvoItemsList({
                 canFork={canFork}
                 onToggle={onToggle}
                 onShow={onShow}
+                onDraft={onDraft}
+                turnKey={it.kind === 'work' ? workTurnKeyMap.get(it.key) : undefined}
                 summaryOpen={summaryOpen}
                 summaryKey={summaryKey}
                 onToggleSummary={onToggleFold}
@@ -612,10 +784,15 @@ export interface ConvoLineageBar {
     key: string
     title: string
     where?: string
+    hostName?: string
+    cwd?: string
+    program?: string
     status: ConvoListRow['status']
     lost?: boolean
     waitKind?: string
+    waitSummary?: string
     lineageSource?: string
+    cachedSummary?: string | null
     alertTargets?: string[]
     onPick: () => void
   }[]
@@ -652,12 +829,16 @@ export function ConversationView({
   stop,
   side,
   externalSide,
+  externalSideDrawerOpen,
+  onOpenExternalSide,
   selfRow,
   selfKey,
   tabTitle,
   tabProgram,
   peerTitles,
   onOpenPeer,
+  onOpenSubagentPane,
+  waitingSubagentKeys,
   active = true,
   keysActive,
   splitPane,
@@ -713,6 +894,11 @@ export function ConversationView({
   readOnly,
   onRevive,
   reviving,
+  dictationActive,
+  workerAutoCloseBanner,
+  statusSlotActive,
+  fallbackBranch,
+  acpMode,
 }: {
   convo: Convo
   agent: ConvoAgent | null
@@ -728,12 +914,16 @@ export function ConversationView({
   stop?: string // what became of the last stop pressed, to say
   side?: { rows: ConvoListRow[] } // the agents to go to: beside the thread where there is room, else from the bar
   externalSide?: boolean // desktop workbench mounts one persistent AgentSidePane in .wb-side-slot instead of portaling per conversation
+  externalSideDrawerOpen?: boolean // true while the workbench slide-over left sidebar drawer is open
+  onOpenExternalSide?: () => void // opens the workbench slide-over left sidebar drawer when !sideShown
   selfRow?: ConvoListRow // this pane's own list row (keeps pane header/title independent of sidebar's focused-group highlight)
   selfKey?: string // this pane's agent key (prevents falling back to sidebar's focused `r.current` when selfRow is temporarily absent)
   tabTitle?: string // persisted title of this group's active tab (fallback when selfRow/summary is temporarily missing)
   tabProgram?: string // persisted program of this group's active tab (fallback icon when selfRow/summary is temporarily missing)
   peerTitles?: ReadonlyMap<string, string> // sidebar-computed titles keyed by peerTargetKey(sessionId, pane)
   onOpenPeer?: (sessionId: string, pane: string | undefined, how?: PeerPickHow, href?: string) => void // open a backend-verified live Corral peer session/pane
+  onOpenSubagentPane?: (sessionId: string, pane: string) => void // jump to a waiting subagent's own pane/tab
+  waitingSubagentKeys?: ReadonlySet<string> // entry keys already announced by .convo-subagent-waiting (deduped from .convo-other-waiting)
   active?: boolean // (its tab is the one shown: polling & live updates run)
   keysActive?: boolean // (defaults to active: per-pane keyboard shortcuts such as Ctrl+O, [, ], ?)
   splitPane?: ConvoSplitPane // (optional secondary conversation shown side by side)
@@ -794,6 +984,23 @@ export function ConversationView({
   openRunsRequest?: { seq: number; kind: 'ctx' | 'model' | 'effort' | 'mode' | 'side' } | null
   onRevive?: () => void
   reviving?: boolean
+  dictationActive?: boolean
+  workerAutoCloseBanner?: ReactNode
+  statusSlotActive?: boolean
+  fallbackBranch?: string
+  acpMode?: {
+    isAcp: boolean
+    hostName?: string
+    sandbox?: 'enabled' | 'disabled' | 'unknown'
+    converting?: boolean
+    canConvert: boolean
+    convertTarget?: 'acp' | 'terminal'
+    convertDisabledReason?: string
+    corraldSetupCta?: string
+    onSetupCorrald?: () => void
+    onConvert?: (openTerminalAfter?: boolean) => void
+    onRetryAuth?: () => Promise<void>
+  }
 }) {
   const kActive = keysActive ?? active
   const { working, waits } = resolveWorkRunningState(agent?.status, Boolean(awaitingApproval))
@@ -806,6 +1013,7 @@ export function ConversationView({
   const isPhone = usePhoneScreen()
   const [wbSlot, setWbSlot] = useState<Element | null>(null)
   const [wbSideSlot, setWbSideSlot] = useState<Element | null>(null)
+  const slotDisconnected = Boolean(wbSlot && !wbSlot.isConnected)
   useLayoutEffect(() => {
     const page = root.current?.closest('.term-root')
     const on = !!page?.classList.contains('wb-on')
@@ -813,7 +1021,7 @@ export function ConversationView({
     const sideSlot = on && side && !externalSide ? page!.querySelector('.wb-side-slot') : null
     setWbSlot((was) => (was === slot ? was : slot))
     setWbSideSlot((was) => (was === sideSlot ? was : sideSlot))
-  }, [wbWide, Boolean(side), Boolean(externalSide), active])
+  }, [wbWide, Boolean(side), Boolean(externalSide), active, statusSlotActive, slotDisconnected])
   const inWb = wbWide && !!wbSlot
   const wbWideNow = useRef(wbWide)
   wbWideNow.current = wbWide
@@ -831,10 +1039,40 @@ export function ConversationView({
   const [termViews, setTermViews] = useState<string[]>(termViewsList)
   useEffect(() => {
     const again = () => setTermViews(termViewsList())
-    window.addEventListener(TERM_VIEWS_EVENT, again)
-    return () => window.removeEventListener(TERM_VIEWS_EVENT, again)
+    return subscribeInlineTermViews(again)
   }, [])
-  const canTermView = !!dockTerminal?.can && !!viewOf && !!convo.of && (wbW || viewW) >= TERM_VIEW_MIN
+  const isAcpConvo = Boolean(acpMode?.isAcp || convo.bind?.transport === 'acp')
+  const [acpModePop, setAcpModePop] = useState<DOMRect | null>(null)
+  const acpModePillRef = useRef<HTMLButtonElement>(null)
+  const [acpAuthRetrying, setAcpAuthRetrying] = useState(false)
+  const canTermView = canShowInlineTerminalToggle({
+    canDockTerminal: !!dockTerminal?.can && !isAcpConvo,
+    hasViewOf: !!viewOf && !isAcpConvo,
+    hasConvoOf: !!convo.of,
+    splitShown: false,
+  })
+  useEffect(() => {
+    if (!canTermView || !active) return
+    let cancelled = false
+    const load = () => {
+      if (cancelled) return
+      void preloadPaneTerminal().catch(() => {})
+    }
+    if (typeof window.requestIdleCallback === 'function') {
+      const idleId = window.requestIdleCallback(load, { timeout: 1000 })
+      return () => {
+        cancelled = true
+        window.cancelIdleCallback?.(idleId)
+      }
+    }
+    const timer = window.setTimeout(load, 250)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [canTermView, active])
+  void TERM_VIEW_MIN
+  void wbW
   const termShown = canTermView && termViews.includes(viewOf!)
   const termShownNow = useRef(termShown)
   termShownNow.current = termShown
@@ -846,9 +1084,7 @@ export function ConversationView({
     if (on && !termShown && box.current && convo.of) {
       termSavedScrollRef.current = { of: convo.of, top: box.current.scrollTop, pinned: stuck.current }
     }
-    termViewsNow = withView(termViewsList(), viewOf, on)
-    keepNames(TERM_VIEWS_KEY, withView(keptNames(TERM_VIEWS_KEY), viewOf, on))
-    window.dispatchEvent(new Event(TERM_VIEWS_EVENT)) // (this view's too)
+    setInlineTermViewShown(viewOf, on)
     if (!on) focusBack.current = true
   }
   // Back in the conversation — by hand, or the window made narrower under its terminal, the keys lost with it —: the
@@ -931,7 +1167,7 @@ export function ConversationView({
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
   }, [kActive, canTermView])
-  const [sideW, setSideW] = useState(() => Number(local.get(SIDE_W_KEY)) || SIDE_W)
+  const [sideW, setSideW] = useState(readConvoSideWidth)
   const sideWidth = sideWidthOf(sideW, viewW || SIDE_MIN)
   const sideEl = useRef<HTMLElement>(null)
   const [splitPct, setSplitPct] = useState(() => {
@@ -974,10 +1210,8 @@ export function ConversationView({
   const keepSideW = (w: number) => {
     const v = sideWidthOf(w, viewW || SIDE_MIN)
     setSideW(v)
-    if (v === SIDE_W) local.remove(SIDE_W_KEY)
-    else local.set(SIDE_W_KEY, String(v))
     if (sideEl.current) sideEl.current.style.width = v + 'px' // (as it is drawn: a drag sets it by hand)
-    window.dispatchEvent(new Event(SIDE_CHANGE_EVENT))
+    writeConvoSideWidth(v)
     return v
   }
   // (A drag sizes the list by its style, a frame at a time, and is told
@@ -990,18 +1224,17 @@ export function ConversationView({
     cancelAnimationFrame(d.frame)
     keepSideW(keep ? d.to : d.w)
   }
-  const [folded, setFoldedState] = useState(() => local.get(SIDE_KEY) === '0')
+  const [folded, setFoldedState] = useState(readConvoSideFolded)
   const setFolded = (v: boolean) => {
     setFoldedState(v)
-    local.set(SIDE_KEY, v ? '0' : '1')
-    window.dispatchEvent(new Event(SIDE_CHANGE_EVENT))
+    writeConvoSideFolded(v)
   }
   // Keep sidebar width and folded state in sync across kept <Activity> tabs.
   useEffect(() => {
     const sync = () => {
-      const nextW = Number(local.get(SIDE_W_KEY)) || SIDE_W
+      const nextW = readConvoSideWidth()
       setSideW((curW) => (curW === nextW ? curW : nextW))
-      const nextF = local.get(SIDE_KEY) === '0'
+      const nextF = readConvoSideFolded()
       setFoldedState((curF) => (curF === nextF ? curF : nextF))
     }
     sync()
@@ -1303,9 +1536,14 @@ export function ConversationView({
   const [subs, setSubs] = useState<Sub[] | null>(null)
   const subsNow = useRef<Sub[] | null>(subs) // (a subagent's conversation, or a command's, in front: the thread's keys are not the thread's)
   subsNow.current = subs ?? (bgCmd ? [] : null)
+  const dockOpenTurnRef = useRef<((key: string, path?: string) => boolean) | null>(null)
   const show = useCallback((key: string, path?: string) => {
     setSubs(null)
     setBgCmd(null)
+    if (dockOpenTurnRef.current?.(key, path)) {
+      setChanges(null)
+      return
+    }
     setChanges({ key, path })
   }, [])
   const unshow = useCallback(() => setChanges(null), [])
@@ -2667,17 +2905,36 @@ export function ConversationView({
       syncOverlayPad(0, 0)
       return
     }
+    const bodyEl = el.closest('.convo-body')
     const update = () => {
       const next = measureOverlayPad(el)
       syncOverlayPad(next.top, next.bottom)
     }
-    update()
-    const overlay = el.closest('.convo-body')?.querySelector<HTMLElement>('.convo-overlay-panel')
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(update) : null
-    if (overlay && ro) ro.observe(overlay)
     if (ro) ro.observe(el)
+    let observedOverlay: HTMLElement | null = null
+    const attachOverlay = () => {
+      const nextOv = bodyEl?.querySelector<HTMLElement>('.convo-overlay-panel') ?? null
+      if (nextOv !== observedOverlay) {
+        if (observedOverlay && ro) ro.unobserve(observedOverlay)
+        observedOverlay = nextOv
+        if (observedOverlay && ro) ro.observe(observedOverlay)
+      }
+      update()
+    }
+    attachOverlay()
+    const mo =
+      typeof MutationObserver !== 'undefined' && bodyEl
+        ? new MutationObserver(() => {
+            if ((bodyEl.querySelector<HTMLElement>('.convo-overlay-panel') ?? null) !== observedOverlay) {
+              attachOverlay()
+            }
+          })
+        : null
+    if (mo && bodyEl) mo.observe(bodyEl, { childList: true, subtree: true })
     window.addEventListener('resize', update)
     return () => {
+      mo?.disconnect()
       ro?.disconnect()
       window.removeEventListener('resize', update)
       syncOverlayPad(0, 0)
@@ -3041,12 +3298,12 @@ export function ConversationView({
       setOpenStrip((cur) => (cur === 'running' || cur === 'tasks' ? null : runningCount > 0 ? 'running' : 'tasks'))
     }
   }, [openRunsRequest, sideBind, convo.running?.length])
-  // The dock (dock.tsx): on a screen 768 wide or more; open, its tab and
+  // The dock (dock.tsx): on a screen 760 wide or more; open, its tab and
   // width the person's. Beside the thread where the thread keeps DOCK_THREAD
   // of its own beside the list, else over it, from the right.
-  const [dockable, setDockable] = useState(() => window.matchMedia('(min-width: 768px)').matches)
+  const [dockable, setDockable] = useState(() => window.matchMedia('(min-width: 760px)').matches)
   useEffect(() => {
-    const mq = window.matchMedia('(min-width: 768px)')
+    const mq = window.matchMedia('(min-width: 760px)')
     const on = () => setDockable(mq.matches)
     on() // (shown again from a tab behind: the width may have changed meanwhile)
     mq.addEventListener('change', on)
@@ -3057,7 +3314,8 @@ export function ConversationView({
   const [confirmCloseDock, setConfirmCloseDock] = useState(false)
   const [dockTab, setDockTabState] = useState<DockTab>(() => dockKept().tab)
   const [dockW, setDockWState] = useState(() => dockKept().width)
-  const [dockStart, setDockStart] = useState<{ against: ChangesAgainst; base?: string; n: number } | undefined>()
+  const [dockStart, setDockStart] = useState<{ against: ThreeScopeAgainst; base?: string; turnKey?: string; focusPath?: string; n: number } | undefined>()
+  const dockTurnEdits = useMemo(() => extractAllTurnEdits(list, dockStart?.turnKey), [list, dockStart?.turnKey])
   // (Over the whole of the thread's column, for a screen wider than the dock: kept, as the dock's being open is — for
   // every agent, and when it is shut and opened again; only its own button, or Esc, takes it back. Doc item 39, 11-24.)
   // (Read as each agent comes in, not said live to the other conversation of a split: expanded there, the
@@ -3127,7 +3385,10 @@ export function ConversationView({
   }
   useEffect(() => {
     if (!dockSink || !dockHere) return
-    dockSink.set({ file: (path, lines) => toFiles.current({ kind: 'file', path, lines }), files: (path, dir) => toFiles.current({ kind: dir ? 'open' : 'reveal', path }) })
+    dockSink.set({
+      file: (path, lines, opts) => toFiles.current({ kind: 'file', path, lines, group: opts?.group }),
+      files: (path, dir) => toFiles.current({ kind: dir ? 'open' : 'reveal', path }),
+    })
     return () => dockSink.set(null)
   }, [dockSink, dockHere])
   const setDockOpen = (v: boolean) => {
@@ -3141,6 +3402,13 @@ export function ConversationView({
   const setDockW = (v: number) => {
     setDockWState(v)
     keepDock({ width: v })
+  }
+  dockOpenTurnRef.current = (key: string, path?: string) => {
+    if (!dockHere) return false
+    setDockStart({ against: 'turn', turnKey: key, focusPath: path, n: ++dockTaps })
+    setDockTab('changes')
+    setDockOpen(true)
+    return true
   }
   useEffectOnChange(() => {
     setGitChanges(null)
@@ -3194,12 +3462,14 @@ export function ConversationView({
   const isReconnecting = Boolean(hostReconnect)
   const isAgentExited = Boolean(agent?.exited)
   const isAgentWorkingNow = Boolean((working || agent?.status === 'working') && !isAgentExited && !isReconnecting)
+  const latestSeq = convo.entries.length > 0 ? convo.entries[convo.entries.length - 1].seq : 0
   const pendingList = pending.map((p) => {
     const went = wentOf(p)
+    const supersededByLog = p.after !== undefined && latestSeq > p.after
     const isHideableRemote = Boolean(p.queued || p.state === 'stuck')
     const canDismiss =
       p.state !== 'sending' &&
-      Boolean(went || p.state === 'stuck' || p.unknownResult || p.queued || isReconnecting || isAgentExited)
+      Boolean(went || supersededByLog || p.state === 'stuck' || p.unknownResult || p.queued || isReconnecting || isAgentExited)
     const statusKey: I18nKey = p.unknownResult
       ? 'corrald.unknownResultLabel'
       : p.opened
@@ -3262,18 +3532,23 @@ export function ConversationView({
         />
       )
     }
-    return (
-      <div key={p.id} className={'convo-user convo-pending' + (p.state === 'sending' ? ' is-sending' : '')}>
-        <div className="convo-user-text">{p.shown ?? p.text}</div>
-        {meta}
-        {note}
-      </div>
-    )
+    return <PendingUserBubble key={p.id} p={p} meta={meta} note={note} />
   })
   const stateProgram = convo.bind?.agent || agent?.program || tabProgram || selfRow?.program || undefined
   const isReadOnlyConvo = Boolean(readOnly || isPi(stateProgram))
   const switchToTerminal = canTermView && !splitShown ? () => showTermView(true) : onShowTerminal
-  const terminalAction = { label: t('convo.switchToTerminal'), onClick: switchToTerminal }
+  const effectiveSwitchToTerminal = isAcpConvo ? () => acpMode?.onConvert?.(true) : switchToTerminal
+  const terminalAction =
+    isAcpConvo && (!acpMode?.onConvert || !acpMode.canConvert)
+      ? undefined
+      : {
+          label: t(isAcpConvo ? 'convo.acp.convertToTerminal' : 'convo.switchToTerminal'),
+          onClick: effectiveSwitchToTerminal,
+        }
+  const acpLiveNode =
+    convo.acpLive && (convo.acpLive.phase === 'streaming' || convo.acpLive.phase === 'draining') ? (
+      <AcpLivePreview live={convo.acpLive} />
+    ) : null
   const atRest = !!forkWhole
   const lastForkUserSeq = useMemo(() => {
     if (!onForkAt) return -1
@@ -3413,23 +3688,27 @@ export function ConversationView({
       )
     }
   } else if (list.length === 0 && !convo.older && pending.length === 0) {
-    // An agent whose session record exists before the first message (e.g. Devin or pi)
-    // reports status === 'ready' with zero entries: show the matching empty-state copy
-    // (read-only wording for pi/read-only agents) and terminal shortcut instead of a blank screen.
-    const readyEmpty = convoReadyEmptyCopy(
-      agent ?? (stateProgram ? { program: stateProgram } : null),
-      convo.bind?.agent,
-      isReadOnlyConvo,
-    )
-    body = (
-      <ConvoEmptyState
-        icon={<AgentIcon program={stateProgram} size={40} />}
-        title={t(readyEmpty.titleKey)}
-        body={t(readyEmpty.bodyKey)}
-        action={terminalAction}
-        pending={pending.length > 0 ? pendingList : undefined}
-      />
-    )
+    if (acpLiveNode) {
+      body = acpLiveNode
+    } else {
+      // An agent whose session record exists before the first message (e.g. Devin or pi)
+      // reports status === 'ready' with zero entries: show the matching empty-state copy
+      // (read-only wording for pi/read-only agents) and terminal shortcut instead of a blank screen.
+      const readyEmpty = convoReadyEmptyCopy(
+        agent ?? (stateProgram ? { program: stateProgram } : null),
+        convo.bind?.agent,
+        isReadOnlyConvo,
+      )
+      body = (
+        <ConvoEmptyState
+          icon={<AgentIcon program={stateProgram} size={40} />}
+          title={t(readyEmpty.titleKey)}
+          body={t(readyEmpty.bodyKey)}
+          action={terminalAction}
+          pending={pending.length > 0 ? pendingList : undefined}
+        />
+      )
+    }
   } else
     body = (
       <>
@@ -3479,12 +3758,14 @@ export function ConversationView({
           copy={copy}
           onToggle={toggle}
           onShow={show}
+          onDraft={onDraft}
           onToggleFold={onToggleFold}
           onShowEarlier={showEarlier}
           windowBannerRef={windowBannerRef}
         />
         {pendingList}
-        {working && (quiet || quietLong > 0 || compacting || !!retrying || !!reviewing) && !waitingOn && (
+        {acpLiveNode}
+        {working && (quiet || quietLong > 0 || compacting || !!retrying || !!reviewing) && !waitingOn && !acpLiveNode && (
           <p className="convo-working">
             {/* (Quiet with subagents it sent off still out: it waits on them, listed below, each to be opened — not "nothing new". While it goes on at work itself, it says nothing of them.) */}
             {agentsOut > 0
@@ -3502,8 +3783,8 @@ export function ConversationView({
                 : t('convo.quiet')}
             {/* (Long without a word: where to see what it shows meanwhile.) */}
             {quietLong > 0 && agentsOut === 0 && !compacting && !retrying && !reviewing && (
-              <button type="button" className="link-btn convo-working-act" onClick={onShowTerminal}>
-                {t('convo.lookTerminal')}
+              <button type="button" className="link-btn convo-working-act" onClick={effectiveSwitchToTerminal}>
+                {t(isAcpConvo ? 'convo.convertToTerminalAndOpen' : 'convo.lookTerminal')}
               </button>
             )}
           </p>
@@ -3541,20 +3822,26 @@ export function ConversationView({
   const showLiveBgBadge = headerBgBadge.mode === 'live'
   const bgCoveredByRunningStrip = headerBgBadge.allLiveCoveredByStrip
   let status = ''
+  let statusDetail = ''
   if (agent && barDisplay) {
-    const exitedLabel = agent.exitUnknown
-      ? t('convo.status.exitedUnknownWithReason', { reason: unknownExitWhy(agent.exitUnknownReason) })
-      : t('convo.status.exited')
+    const exitedLabel = agent.exitAbnormal ? t('convo.status.failed') : t('convo.status.exited')
+    const exitedDetail = agent.exitAbnormal
+      ? failedWhy(agent.failed || 'exit_unknown')
+      : agent.exitUnknown
+        ? t('convo.status.exitedUnknownWithReason', { reason: unknownExitWhy(agent.exitUnknownReason) })
+        : ''
     if (answered && waits) {
       status = t('convo.answered')
     } else if (barDisplay.primary === 'blocked') {
       status = t('convo.status.blocked')
     } else if (barDisplay.primary === 'failed') {
-      status = agent.exited && agent.exitAbnormal ? failedWhy(agent.failed || 'exit_unknown') : t('convo.status.failed')
+      status = agent.exited ? exitedLabel : t('convo.status.failed')
+      if (agent.exited) statusDetail = exitedDetail
     } else if (barDisplay.primary === 'stale') {
       status = t('convo.status.bgStale')
     } else if (barDisplay.primary === 'done') {
       status = agent.exited ? exitedLabel : t(agent.interrupted ? 'convo.status.interrupted' : 'convo.status.done')
+      if (agent.exited) statusDetail = exitedDetail
     } else if (barDisplay.primary === 'working') {
       status = t(
         compacting && working
@@ -3566,16 +3853,15 @@ export function ConversationView({
     } else if (barDisplay.primary === 'bg') {
       if (!showLiveBgBadge && !bgCoveredByRunningStrip) status = t('convo.status.bg')
     } else if (barDisplay.primary === 'idle') {
-      status =
-        agent.exited && agent.exitAbnormal
-          ? failedWhy(agent.failed || 'exit_unknown')
-          : agent.exited
-            ? exitedLabel
-            : t(agent.interrupted ? 'convo.status.interrupted' : 'convo.status.idle')
+      status = agent.exited
+        ? exitedLabel
+        : t(agent.interrupted ? 'convo.status.interrupted' : 'convo.status.idle')
+      if (agent.exited) statusDetail = exitedDetail
     } else {
       status = agent.exited
         ? exitedLabel
         : t(agent.interrupted ? 'convo.status.interrupted' : (`convo.status.${effectiveStatus}` as I18nKey))
+      if (agent.exited) statusDetail = exitedDetail
     }
   }
   const barBgNote =
@@ -3599,60 +3885,74 @@ export function ConversationView({
     exporting.current()
     const title = name[0] || t('convo.title')
     const when = (ts?: string | number) => (ts ? new Date(ts).toLocaleString(getLang()) : '')
-    exporting.current = exportMarkdown(
-      list,
-      {
-        title,
-        exported: when(Date.now()),
-        from: convo.older ? when(convo.entries[0]?.ts) || '?' : undefined,
-        you: t('convoExport.you'),
-        agent: t('convoExport.agent'),
-        summary: t('convoExport.summary'),
-        note: t('convoExport.note'),
-        thinking: t('convoExport.thinking'),
-        cut: t('convoExport.cut'),
-        image: t('convoExport.image'),
-        gone: t('convoExport.gone'),
-        tool: (n, what, state) => t('convoExport.tool', { name: n, what: what ? (getLang() === 'zh-CN' ? '：' : ': ') + what : '', state: t(state === 'running' ? 'convoExport.running' : state === 'failed' ? 'convoExport.failed' : 'convoExport.ok') }),
-        event: (p) => {
-          const ev = p.event
-          if (!ev) return ''
-          if (ev.kind === 'peer') {
-            const resolved = resolvePeerSender({
-              from: ev.from,
-              peerPid: ev.peer_pid,
-              peerStart: ev.peer_start,
-              peers: convo.peers,
-              peerTitles,
-              failing: convo.failing,
+    let cancelled = false
+    let cancelInner = () => {}
+    exporting.current = () => {
+      cancelled = true
+      cancelInner()
+    }
+    void import('./convoExport').then(
+      ({ exportMarkdown }) => {
+        if (cancelled) return
+        cancelInner = exportMarkdown(
+          list,
+          {
+            title,
+            exported: when(Date.now()),
+            from: convo.older ? when(convo.entries[0]?.ts) || '?' : undefined,
+            you: t('convoExport.you'),
+            agent: t('convoExport.agent'),
+            summary: t('convoExport.summary'),
+            note: t('convoExport.note'),
+            thinking: t('convoExport.thinking'),
+            cut: t('convoExport.cut'),
+            image: t('convoExport.image'),
+            gone: t('convoExport.gone'),
+            tool: (n, what, state) => t('convoExport.tool', { name: n, what: what ? (getLang() === 'zh-CN' ? '：' : ': ') + what : '', state: t(state === 'running' ? 'convoExport.running' : state === 'failed' ? 'convoExport.failed' : 'convoExport.ok') }),
+            event: (p) => {
+              const ev = p.event
+              if (!ev) return ''
+              if (ev.kind === 'peer') {
+                const resolved = resolvePeerSender({
+                  from: ev.from,
+                  peerPid: ev.peer_pid,
+                  peerStart: ev.peer_start,
+                  peers: convo.peers,
+                  peerTitles,
+                  failing: convo.failing,
+                })
+                const head = formatPeerPlain(resolved, {
+                  from: (name) => t('convo.peerFrom', { name }),
+                  fromSession: (name) => t('convo.queuedFromName', { name }),
+                  notInCorral: t('convo.peerNotInCorral'),
+                })
+                return paren(head) + (ev.text ? ' ' + ev.text : '')
+              }
+              // (Background work ended: as its line says it, its state and exit code.)
+              if (ev.kind === 'task')
+                return paren(t(`convo.task.${ev.task ?? 'cmd'}.${ev.status ?? 'done'}` as Parameters<typeof t>[0]) + (ev.code ? t('convo.task.code', { n: ev.code }) : '')) + (ev.text ? ' ' + ev.text : '')
+              const said = [ev.text, ev.goal, ev.why].filter(Boolean).join(' · ')
+              return paren(t(('convoExport.ev.' + ev.kind) as Parameters<typeof t>[0])) + (said ? ' ' + said : '')
+            },
+            trouble: (p) => {
+              const tr = p.trouble
+              if (!tr) return ''
+              return paren(t(('convoExport.tr.' + tr.kind) as Parameters<typeof t>[0])) + [tr.name, tr.text].filter(Boolean).map((x) => ' ' + x).join('')
+            },
+            head: (tt, ex, from) => `# ${tt}\n\n${t('convoExport.head', { at: ex })}${from ? t('convoExport.from', { from }) : t('convoExport.whole')}`,
+          },
+          (md) => {
+            const name = (title.replace(/[\\/:*?"<>|\s]+/g, '-').slice(0, 60) || 'conversation') + '-' + new Date().toISOString().slice(0, 10) + '.md'
+            void saveFile(name, md).then((saved) => {
+              if (saved.how === 'saved') toast(t('file.saved', { name: saved.as }))
+              else if (saved.how === 'started') toast(t('file.started', { name }))
+              else if (saved.how === 'failed') toast(t('file.saveFailed'), true)
             })
-            const head = formatPeerPlain(resolved, {
-              from: (name) => t('convo.peerFrom', { name }),
-              fromSession: (name) => t('convo.queuedFromName', { name }),
-              notInCorral: t('convo.peerNotInCorral'),
-            })
-            return paren(head) + (ev.text ? ' ' + ev.text : '')
-          }
-          // (Background work ended: as its line says it, its state and exit code.)
-          if (ev.kind === 'task')
-            return paren(t(`convo.task.${ev.task ?? 'cmd'}.${ev.status ?? 'done'}` as Parameters<typeof t>[0]) + (ev.code ? t('convo.task.code', { n: ev.code }) : '')) + (ev.text ? ' ' + ev.text : '')
-          const said = [ev.text, ev.goal, ev.why].filter(Boolean).join(' · ')
-          return paren(t(('convoExport.ev.' + ev.kind) as Parameters<typeof t>[0])) + (said ? ' ' + said : '')
-        },
-        trouble: (p) => {
-          const tr = p.trouble
-          if (!tr) return ''
-          return paren(t(('convoExport.tr.' + tr.kind) as Parameters<typeof t>[0])) + [tr.name, tr.text].filter(Boolean).map((x) => ' ' + x).join('')
-        },
-        head: (tt, ex, from) => `# ${tt}\n\n${t('convoExport.head', { at: ex })}${from ? t('convoExport.from', { from }) : t('convoExport.whole')}`,
+          },
+        )
       },
-      (md) => {
-        const name = (title.replace(/[\\/:*?"<>|\s]+/g, '-').slice(0, 60) || 'conversation') + '-' + new Date().toISOString().slice(0, 10) + '.md'
-        void saveFile(name, md).then((saved) => {
-          if (saved.how === 'saved') toast(t('file.saved', { name: saved.as }))
-          else if (saved.how === 'started') toast(t('file.started', { name }))
-          else if (saved.how === 'failed') toast(t('file.saveFailed'), true)
-        })
+      () => {
+        if (!cancelled) toast(t('file.saveFailed'), true)
       },
     )
   }
@@ -3699,7 +3999,12 @@ export function ConversationView({
   const paletteActionRef = useRef<(a: PaletteAction) => void>(() => {})
   paletteActionRef.current = (a) => {
     if (a.type === 'open-dock') toggleDockPanel(a.tab, !!a.toggle)
-    else if (a.type === 'toggle-term-view') {
+    else if (a.type === 'toggle-dock') {
+      if (dockHere) {
+        if (dockOpen) requestCloseDock()
+        else setDockOpen(true)
+      }
+    } else if (a.type === 'toggle-term-view') {
       if (canTermView) termToggle.current()
     } else if (a.type === 'find-in-convo') {
       setTurnsShown(false)
@@ -3812,8 +4117,14 @@ export function ConversationView({
     .filter(Boolean)
     .filter((v, i, arr) => arr.indexOf(v) === i)
     .join('\n')
-  const splitKeys = lineageBar?.splitKey ? new Set([lineageBar.splitKey]) : undefined
-  const waitingOthers = otherWaitingAgents(rows, selfKey ?? null, splitKeys)
+  const excludeWaitingKeys = (() => {
+    if (!lineageBar?.splitKey && !waitingSubagentKeys?.size) return undefined
+    const set = new Set<string>()
+    if (lineageBar?.splitKey) set.add(lineageBar.splitKey)
+    if (waitingSubagentKeys) for (const k of waitingSubagentKeys) set.add(k)
+    return set
+  })()
+  const waitingOthers = otherWaitingAgents(rows, selfKey ?? null, excludeWaitingKeys)
   const label = (
     <>
       {(agent || paneHeader.program) && <AgentIcon program={paneHeader.program} size={18} bare />}
@@ -3972,6 +4283,350 @@ export function ConversationView({
       : []
   const canSplitNow = !!lineageBar?.canSplit && (viewW === 0 || viewW >= SPLIT_MIN_W)
   const waitingChildren = selectWaitingConfirmedChildren(lineageChildren)
+  const runningChildren = useMemo(() => selectRunningConfirmedChildren(lineageChildren), [lineageChildren])
+
+  const agySwitchCtx = useMemo(() => {
+    if (readOnly) return undefined
+    const isAgy = convo.bind?.agent === 'agy'
+    const hostId = agent?.hostId
+    if (!isAgy || !hostId || hostId <= 0) return undefined
+    return {
+      hostId,
+      hostName: acpMode?.hostName || undefined,
+      agySid: convo.bind?.session || undefined,
+    }
+  }, [readOnly, convo.bind?.agent, convo.bind?.session, agent?.hostId, acpMode?.hostName])
+
+  const agyQuotaOf = quotaOf && !('codex' in quotaOf) && quotaOf.agent === 'agy' ? quotaOf : undefined
+  const agyQuotaKey = agyQuotaOf ? agyQuotaOf.sid + ' ' + agyQuotaOf.session + ' agy' : ''
+  const [agyQuotaSeen, setAgyQuotaSeen] = useState<QuotaSeen | undefined>(() =>
+    agyQuotaKey ? quotaSeen.get(agyQuotaKey) : undefined,
+  )
+  useEffect(() => {
+    if (!agyQuotaKey || !agyQuotaOf) {
+      setAgyQuotaSeen(undefined)
+      return
+    }
+    let live = true
+    const seeded = registerQuotaKeyMeta(agyQuotaKey, {
+      provider: 'agy',
+      hostId: agyQuotaOf.hostId,
+      sid: agyQuotaOf.sid,
+      session: agyQuotaOf.session,
+      agent: 'agy',
+    })
+    setAgyQuotaSeen(seeded ?? quotaSeen.get(agyQuotaKey))
+    const obs: QuotaObserver = {
+      key: agyQuotaKey,
+      sid: agyQuotaOf.sid,
+      session: agyQuotaOf.session,
+      agent: 'agy',
+      cachedOnly: true,
+      setSeen: (v) => live && setAgyQuotaSeen(v),
+    }
+    quotaObservers.add(obs)
+    if (active && !(inWb && kActive) && !document.hidden) {
+      const was = quotaSeen.get(agyQuotaKey)
+      const nowMs = Date.now()
+      if (!was || shouldFetchAgyChipCache(was, agyChipCacheCheckedAt.get(agyQuotaKey), nowMs, QUOTA_BAR_EVERY)) {
+        noteAgyChipCacheCheckedAt(agyQuotaKey, nowMs)
+        void askQuota(agyQuotaOf.sid, agyQuotaOf.session, agyQuotaKey, 'agy', true).then((v) => {
+          noteAgyChipCacheCheckedAt(agyQuotaKey, Date.now())
+          if (live) setAgyQuotaSeen(v)
+        })
+      }
+    }
+    return () => {
+      live = false
+      quotaObservers.delete(obs)
+    }
+  }, [agyQuotaKey, agyQuotaOf?.sid, agyQuotaOf?.session, agyQuotaOf?.hostId, active, inWb, kActive])
+
+  const agyRawQuota: Quota | undefined =
+    agyQuotaSeen && agyQuotaSeen.q !== 'failed'
+      ? agyQuotaSeen.q
+      : agyQuotaSeen?.last
+  const agyMismatch = Boolean(!readOnly && agyQuotaOf && agyRawQuota?.account_mismatch)
+  const agyPreLogin = Boolean(!readOnly && agyQuotaOf && agyRawQuota?.account_state === 'unknown' && agyRawQuota?.pre_login === true)
+  const agyShowBanner = !readOnly && (agyMismatch || agyPreLogin)
+  const agyHostSignedOut = Boolean(agyRawQuota?.host_signed_out)
+  const agyHostAccount = (agyRawQuota?.host_account ?? '').trim()
+  const agySessionAccount = (agyRawQuota?.account ?? '').trim()
+  const agyDismissKey =
+    agyShowBanner && agyQuotaOf
+      ? agyMismatchDismissKey(
+          agyQuotaOf.session,
+          agySessionAccount,
+          agyHostAccount,
+          agyHostSignedOut,
+          agyPreLogin && !agyMismatch,
+        )
+      : ''
+  const [dismissedAgyMismatches, setDismissedAgyMismatches] = useState<ReadonlySet<string>>(() => new Set())
+  const [agyRestarting, setAgyRestarting] = useState(false)
+  const [agyBusyModal, setAgyBusyModal] = useState<{
+    extra: RestartBusyConfirmExtra
+    targetAccount: string
+    restartSharedServer: boolean
+  } | null>(null)
+  const [pendingAutoRestart, setPendingAutoRestart] = useState<{
+    key: string
+    targetAccount: string
+    expectedHostAccount: string
+    restartSharedServer: boolean
+  } | null>(null)
+  const agyRestartingRef = useRef(false)
+  const agyHostStateRef = useRef({
+    hostAccount: agyHostAccount,
+    signedOut: agyHostSignedOut,
+    mismatch: agyShowBanner,
+  })
+  agyHostStateRef.current = {
+    hostAccount: agyHostAccount,
+    signedOut: agyHostSignedOut,
+    mismatch: agyShowBanner,
+  }
+
+  useEffect(() => {
+    setAgyBusyModal(null)
+    setPendingAutoRestart((cur) => (cur && cur.key === agyQuotaKey ? cur : null))
+  }, [agyQuotaKey])
+
+  // Fast passive `/usage` detection re-probe while a pre-login session has unknown binding:
+  // re-probes every 15s while visible (backend reads the local PTY screen buffer without hitting
+  // Google's 15m CLI quota cooldown), and immediately on returning from Terminal -> Conversation.
+  useEffect(() => {
+    if (!agyPreLogin || !active || !agyQuotaOf || !agyQuotaKey) return
+    let alive = true
+    const probe = () => {
+      if (!alive || document.hidden) return
+      const nowMs = Date.now()
+      const latestQ = quotaSeen.get(agyQuotaKey)?.q ?? agyRawQuota
+      if (!shouldProbeUnknownAgyBinding(latestQ, agyUnknownLiveProbedAt.get(agyQuotaKey), nowMs)) return
+      noteAgyUnknownLiveProbedAt(agyQuotaKey, nowMs)
+      void askQuota(agyQuotaOf.sid, agyQuotaOf.session, agyQuotaKey, 'agy', false, true).then((v) => {
+        noteAgyChipCacheCheckedAt(agyQuotaKey, Date.now())
+        if (alive) setAgyQuotaSeen(v)
+      })
+    }
+    const timer = window.setInterval(probe, AGY_PRELOGIN_PROBE_COOLDOWN_MS)
+    return () => {
+      alive = false
+      window.clearInterval(timer)
+    }
+  }, [agyPreLogin, active, agyQuotaOf?.sid, agyQuotaOf?.session, agyQuotaKey, agyRawQuota])
+
+  const prevTermForAgyPreLoginRef = useRef(termShown)
+  useEffect(() => {
+    const wasInTerm = prevTermForAgyPreLoginRef.current
+    prevTermForAgyPreLoginRef.current = termShown
+    if (!wasInTerm || termShown || !agyPreLogin || !agyQuotaOf || !agyQuotaKey || document.hidden) return
+    let alive = true
+    agyUnknownLiveProbedAt.delete(agyQuotaKey)
+    noteAgyUnknownLiveProbedAt(agyQuotaKey, Date.now())
+    void askQuota(agyQuotaOf.sid, agyQuotaOf.session, agyQuotaKey, 'agy', false, true).then((v) => {
+      noteAgyChipCacheCheckedAt(agyQuotaKey, Date.now())
+      if (alive) setAgyQuotaSeen(v)
+    })
+    return () => {
+      alive = false
+    }
+  }, [termShown, agyPreLogin, agyQuotaOf?.sid, agyQuotaOf?.session, agyQuotaKey])
+
+  const refreshAgyQuotaAfterAction = useCallback(
+    (sid: string, session: string, key: string, hostId?: number) => {
+      quotaInvalidatedFloorN.set(key, quotaN + 1)
+      if (quotaInvalidatedFloorN.size > 100) {
+        quotaInvalidatedFloorN.delete(quotaInvalidatedFloorN.keys().next().value!)
+      }
+      quotaAsked.delete(key)
+      quotaAsked.delete(key + ' cached')
+      agyChipCacheCheckedAt.delete(key)
+      agyUnknownLiveProbedAt.delete(key)
+      const cur = quotaSeen.get(key)
+      if (cur) quotaSeen.set(key, { ...cur, at: 0 })
+      if (hostId && hostId > 0) {
+        emitSubscriptionQuotaInvalidate({
+          provider: 'agy',
+          host_id: hostId,
+          updated_at: Math.floor(Date.now() / 1000),
+          source_key: key,
+        })
+      }
+      void askQuota(sid, session, key, 'agy', true)
+    },
+    [],
+  )
+
+  const triggerAgyAccountRestart = useCallback(
+    async (opts: {
+      requireIdle: boolean
+      restartSharedServer?: boolean
+      autoTriggered?: boolean
+      targetAccountOverride?: string
+    }) => {
+      if (readOnly) return 'skipped' as const
+      if (!agyQuotaOf || !convo.of || agyRestartingRef.current) return 'skipped' as const
+      const sid = agyQuotaOf.sid
+      const pane = convo.of.split(' ')[1] || convo.bind?.pane || ''
+      const session = agyQuotaOf.session
+      const key = agyQuotaKey
+      const hostId = agyQuotaOf.hostId
+      const targetAcct = opts.targetAccountOverride || agyHostAccount
+      agyRestartingRef.current = true
+      setAgyRestarting(true)
+      try {
+        await api(
+          'POST',
+          `/api/sessions/${encodeURIComponent(sid)}/agents/restart`,
+          {
+            ...(pane ? { pane } : {}),
+            kind: 'agy',
+            session,
+            require_idle: opts.requireIdle,
+            ...(opts.restartSharedServer !== undefined
+              ? { restart_shared_server: opts.restartSharedServer }
+              : {}),
+          },
+          { timeoutMs: 25000 },
+        )
+        setAgyBusyModal(null)
+        setPendingAutoRestart(null)
+        toast(
+          opts.autoTriggered && targetAcct
+            ? t('convo.agyAcct.autoRestarted', { acct: targetAcct })
+            : t('agent.restarted'),
+        )
+        refreshAgyQuotaAfterAction(sid, session, key, hostId)
+        convo.refresh()
+        return 'ok' as const
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 409 && err.code === 'agent_busy_confirm') {
+          const extra = parseRestartBusyConfirmExtra(err.extra)
+          if (!opts.autoTriggered) {
+            const defaultRestartShared =
+              Boolean(extra.shared_server) && (extra.shared_server_active_turns ?? 0) === 0
+            setAgyBusyModal({
+              extra,
+              targetAccount: targetAcct,
+              restartSharedServer: defaultRestartShared,
+            })
+          }
+          return 'busy' as const
+        }
+        if (opts.autoTriggered) {
+          setPendingAutoRestart(null)
+        }
+        toast(errorText(err) || t('agent.restartFailed'), true)
+        return 'error' as const
+      } finally {
+        agyRestartingRef.current = false
+        setAgyRestarting(false)
+      }
+    },
+    [
+      agyQuotaOf,
+      agyQuotaKey,
+      agyHostAccount,
+      convo.of,
+      convo.bind?.pane,
+      convo.refresh,
+      refreshAgyQuotaAfterAction,
+      readOnly,
+      toast,
+    ],
+  )
+
+  const agyLocallyIdle =
+    !working &&
+    convo.agentStatus !== 'busy' &&
+    runningChildren.length === 0 &&
+    bgSummary.live.length === 0 &&
+    runningItems.length === 0
+  const triggerAgyRestartRef = useRef(triggerAgyAccountRestart)
+  triggerAgyRestartRef.current = triggerAgyAccountRestart
+
+  useEffect(() => {
+    if (readOnly || !pendingAutoRestart) return
+    if (
+      !agyQuotaKey ||
+      pendingAutoRestart.key !== agyQuotaKey ||
+      !shouldProceedPendingAutoRestart({
+        expectedHostAccount: pendingAutoRestart.expectedHostAccount,
+        currentHostAccount: agyHostAccount,
+        hostSignedOut: agyHostSignedOut,
+        mismatch: agyShowBanner,
+      })
+    ) {
+      setPendingAutoRestart(null)
+      return
+    }
+    if (!agyLocallyIdle || agyRestarting) return
+    let cancelled = false
+    let timerId = 0
+    const attempt = (delayMs: number) => {
+      timerId = window.setTimeout(() => {
+        if (cancelled) return
+        const latestHost = agyHostStateRef.current
+        if (
+          !shouldProceedPendingAutoRestart({
+            expectedHostAccount: pendingAutoRestart.expectedHostAccount,
+            currentHostAccount: latestHost.hostAccount,
+            hostSignedOut: latestHost.signedOut,
+            mismatch: latestHost.mismatch,
+          })
+        ) {
+          setPendingAutoRestart(null)
+          return
+        }
+        void triggerAgyRestartRef
+          .current({
+            requireIdle: true,
+            restartSharedServer: pendingAutoRestart.restartSharedServer ? true : undefined,
+            autoTriggered: true,
+            targetAccountOverride: pendingAutoRestart.targetAccount,
+          })
+          .then((outcome) => {
+            if (cancelled) return
+            if (outcome === 'busy') {
+              attempt(3000)
+            }
+          })
+      }, delayMs)
+    }
+    attempt(600)
+    return () => {
+      cancelled = true
+      if (timerId) window.clearTimeout(timerId)
+    }
+  }, [pendingAutoRestart, agyQuotaKey, agyHostAccount, agyShowBanner, agyHostSignedOut, agyLocallyIdle, agyRestarting])
+
+  const onRestartAgySession = useMemo(() => {
+    if (readOnly || !agyQuotaOf || agyHostSignedOut) return undefined
+    return () => {
+      void triggerAgyRestartRef.current({ requireIdle: true })
+    }
+  }, [readOnly, agyQuotaOf, agyHostSignedOut])
+  const parentChildSummary = summarizeParentChildStatus(effectiveStatus, lineageChildren)
+  const childReceipts = useMemo(() => buildChildReceipts(lineageChildren), [lineageChildren])
+  const [receiptsCollapsed, setReceiptsCollapsed] = useState(false)
+  useEffect(() => {
+    setReceiptsCollapsed(false)
+  }, [convo.of])
+  const decoupledParentChildLabel = (() => {
+    if (!parentChildSummary) return ''
+    const head = t(parentChildSummary.parentState === 'done' ? 'convo.lineage.parentDone' : 'convo.lineage.parentIdle')
+    const tail =
+      parentChildSummary.workingCount > 0 && parentChildSummary.blockedCount > 0
+        ? t('convo.lineage.subWorkingAndBlocked', {
+            w: parentChildSummary.workingCount,
+            b: parentChildSummary.blockedCount,
+          })
+        : parentChildSummary.blockedCount > 0
+          ? t('convo.lineage.subBlocked', { n: parentChildSummary.blockedCount })
+          : t('convo.lineage.subWorking', { n: parentChildSummary.workingCount })
+    return `${head} · ${tail}`
+  })()
   const subSummaryCtx = useMemo(
     () => ({ running: runningItems, scanOf: active && supportsSubScan(convo.bind?.agent) ? convo.of : undefined, scope: convo.of }),
     [runningItems, active, convo.bind?.agent, convo.of],
@@ -3994,12 +4649,32 @@ export function ConversationView({
   // and the mode are what the next message is sent with).
   const [runsSlot, setRunsSlot] = useState<HTMLElement | null>(null)
   const [modelSlot, setModelSlot] = useState<HTMLElement | null>(null) // (in the composer: see ComposerModelSlot)
+  const [envSlot, setEnvSlot] = useState<HTMLElement | null>(null) // (in the composer env footer: see ComposerEnvTrailingSlot)
+  const barEl = useRef<HTMLDivElement>(null)
+  const hasConvoBar = name.length > 0 || !!status || showBgBadge || convo.failing || !!side || !!lead
+  useLayoutEffect(() => {
+    const el = root.current
+    if (!el) return
+    const bar = barEl.current
+    if (!hasConvoBar || !bar) {
+      el.style.setProperty('--convo-bar-h', '0px')
+      return
+    }
+    const sync = () => {
+      el.style.setProperty('--convo-bar-h', `${Math.round(bar.getBoundingClientRect().height)}px`)
+    }
+    sync()
+    const ro = new ResizeObserver(sync)
+    ro.observe(bar)
+    return () => ro.disconnect()
+  }, [hasConvoBar])
   const runsAt = (head: boolean) =>
     shouldShowRuns({ status: convo.status, reason: convo.reason, hasMeta: !!convo.meta, metaModel: convo.meta?.model, hasModelSwitch: !!model }) ? (
       <Runs
           head={head}
           statusAt={head && inWb && kActive ? runsSlot : undefined}
-          modelAt={head && inWb ? modelSlot : undefined}
+          modelAt={modelSlot}
+          envAt={!head && !inWb ? envSlot : undefined}
           quiet={head && inWb && !kActive}
           meta={convo.meta ?? {}}
           goal={convo.bind?.agent === 'codex' ? goal : undefined}
@@ -4012,7 +4687,7 @@ export function ConversationView({
           auth={convo.bind?.auth}
           agentKind={convo.bind?.agent ?? agent?.program}
           compactPre={convo.entries.findLast((e) => e.role === 'note' && (e.parts[0]?.event?.kind === 'compact' || e.parts[0]?.event?.kind === 'idle_compact') && (e.parts[0]?.event?.pre ?? 0) > 0)?.parts[0]?.event?.pre}
-          onSide={sideBind && !head ? () => setBtwShown(sideIdent) : undefined} // (on the workbench: in the header's menu)
+          onSide={!readOnly && sideBind && !head ? () => setBtwShown(sideIdent) : undefined} // (on the workbench: in the header's menu; never in read-only Inbox preview)
           openRunsRequest={effectiveRunsReq}
         />
     ) : null
@@ -4083,6 +4758,7 @@ export function ConversationView({
     </>
   ) : null
   return (
+    <ConvoActiveOf.Provider value={active !== false}>
     <OpenAllOf.Provider value={allOpen}>
     <ClaudeBangOf.Provider value={isClaude}>
     <ForkAtOf.Provider value={forkAt}>
@@ -4103,8 +4779,8 @@ export function ConversationView({
         onPointerDownCapture={splitShown ? () => splitPane?.onFocus('primary') : undefined}
         onFocusCapture={splitShown ? () => splitPane?.onFocus('primary') : undefined}
       >
-      {(name.length > 0 || status || showBgBadge || convo.failing || side || lead) && (
-        <div className="convo-bar">
+      {hasConvoBar && (
+        <div className="convo-bar" ref={barEl}>
           {lead}
           {side && wide && (
             <button
@@ -4120,14 +4796,30 @@ export function ConversationView({
             </button>
           )}
           {/* (Too narrow for the list beside, on the workbench — a tablet upright: the same button where it was, the
-              list as the picker — turned, it does not go from under the finger. 11-23) */}
+              list as the workbench slide-over drawer — turned, it does not go from under the finger. 11-23) */}
           {side && !wide && inWb && (
-            <button type="button" className="icon-btn convo-side-btn" aria-haspopup="dialog" aria-expanded={!!picking} onClick={(e) => setPickerState({ search: false, anchorEl: e.currentTarget })} aria-label={t('convo.pick')} title={t('convo.pick')}>
+            <button
+              type="button"
+              className="icon-btn convo-side-btn"
+              aria-haspopup="dialog"
+              aria-expanded={onOpenExternalSide ? !!externalSideDrawerOpen : !!picking}
+              onClick={(e) => (onOpenExternalSide ? onOpenExternalSide() : setPickerState({ search: false, anchorEl: e.currentTarget }))}
+              aria-label={t('convo.pick')}
+              title={t('convo.pick')}
+            >
               <PanelLeft size={16} strokeWidth={1.75} aria-hidden="true" />
             </button>
           )}
           {side && !sideShown ? (
-            <button type="button" className="convo-bar-pick" aria-haspopup="dialog" aria-expanded={!!picking} aria-label={t('convo.pick')} title={[barTip, t('convo.pickKey', { key: keySearch(wbWide) })].filter(Boolean).join('\n')} onClick={(e) => setPickerState({ search: false, anchorEl: e.currentTarget })}>
+            <button
+              type="button"
+              className="convo-bar-pick"
+              aria-haspopup="dialog"
+              aria-expanded={onOpenExternalSide ? !!externalSideDrawerOpen : !!picking}
+              aria-label={t('convo.pick')}
+              title={[barTip, t('convo.pickKey', { key: keySearch(wbWide) })].filter(Boolean).join('\n')}
+              onClick={(e) => (onOpenExternalSide ? onOpenExternalSide() : setPickerState({ search: false, anchorEl: e.currentTarget }))}
+            >
               {label}
             </button>
           ) : (
@@ -4190,7 +4882,10 @@ export function ConversationView({
                 )}
               </>
             )
-            return <span className={cls} title={barBgNote ? `${status} · ${barBgNote}` : undefined}>{says}</span>
+            const statusTitle = barBgNote
+              ? `${statusDetail || status} · ${barBgNote}`
+              : statusDetail || undefined
+            return <span className={cls} title={statusTitle}>{says}</span>
           })()}
           {showBgBadge && (() => {
             const isEndedBadge = headerBgBadge.mode === 'ended'
@@ -4242,11 +4937,89 @@ export function ConversationView({
                 }}
               >
                 {!isEndedBadge && <span className="convo-bar-bg-dot" aria-hidden="true" />}
-                <span>{t(isEndedBadge ? 'convo.bgBadgeEnded' : 'convo.bgBadge', { n: badgeCount })}</span>
+                {(() => {
+                  const full = t(isEndedBadge ? 'convo.bgBadgeEnded' : 'convo.bgBadge', { n: '\0' })
+                  const [pre, post = ''] = full.split('\0')
+                  return (
+                    <span className="convo-bar-bg-text">
+                      {pre ? <span className="convo-bar-bg-word">{pre}</span> : null}
+                      <span className="convo-bar-bg-num">{badgeCount}</span>
+                      {post ? <span className="convo-bar-bg-word">{post}</span> : null}
+                    </span>
+                  )
+                })()}
               </button>
             )
           })()}
-          {canTermView && !splitShown && (
+          {isAcpConvo && acpMode && (
+            <button
+              type="button"
+              className="convo-acp-mode-pill is-acp"
+              disabled={!acpMode.canConvert || !!acpMode.converting}
+              title={
+                acpMode.canConvert
+                  ? t('convo.acp.headerPillConvertTip')
+                  : acpMode.convertDisabledReason || t('convo.acp.modeAcp')
+              }
+              aria-label={
+                acpMode.canConvert
+                  ? t('convo.acp.headerPillConvertTip')
+                  : acpMode.convertDisabledReason || t('convo.acp.modeAcp')
+              }
+              onClick={() => acpMode.onConvert?.(false)}
+            >
+              <span className="convo-acp-mode-badge">ACP</span>
+            </button>
+          )}
+          {!inWb && acpMode && !isAcpConvo && (
+            <button
+              ref={acpModePillRef}
+              type="button"
+              className="convo-acp-mode-pill is-pty"
+              aria-haspopup="menu"
+              aria-expanded={!!acpModePop}
+              title={t('convo.acp.modeTerminal')}
+              onClick={(e) => setAcpModePop(e.currentTarget.getBoundingClientRect())}
+            >
+              <span className="convo-acp-mode-badge">{t('convo.acp.modeTerminal')}</span>
+            </button>
+          )}
+          {acpModePop && acpMode && !isAcpConvo && (
+            <MenuLayer
+              label={t('convo.acp.modeMenuLabel')}
+              note={t('convo.acp.modeTerminal')}
+              anchor={new DOMRect(acpModePop.left, acpModePop.bottom + 4, 0, 0)}
+              at="point"
+              sheet={false}
+              trigger={() => acpModePillRef.current}
+              items={[
+                ...(acpMode.convertTarget
+                  ? [
+                      {
+                        label: t(
+                          acpMode.convertTarget === 'terminal'
+                            ? 'convo.acp.convertToTerminal'
+                            : 'convo.acp.convertToAcp',
+                        ),
+                        disabled: (!acpMode.canConvert && !acpMode.onSetupCorrald) || !!acpMode.converting,
+                        title: acpMode.convertDisabledReason,
+                        hint: acpMode.corraldSetupCta ?? (!acpMode.canConvert ? acpMode.convertDisabledReason : undefined),
+                        onSelect: () => {
+                          if (!acpMode.canConvert && acpMode.onSetupCorrald) {
+                            acpMode.onSetupCorrald()
+                            return
+                          }
+                          acpMode.onConvert?.(false)
+                        },
+                      },
+                    ]
+                  : []),
+              ]}
+              onClose={() => setAcpModePop(null)}
+            />
+          )}
+          {agent?.hostId && agent.hostId > 0 && <HostPortForwardChip hostId={agent.hostId} active={active} />}
+          {canTermView && (!splitShown || termShown) && (
             <div className="convo-viewseg" role="radiogroup" aria-label={t('convo.view.label')}>
               {([false, true] as const).map((on) => (
                 <button
@@ -4265,7 +5038,7 @@ export function ConversationView({
               ))}
             </div>
           )}
-          {(!canTermView || splitShown) && dockTerminal?.onFull && (
+          {!isAcpConvo && (!canTermView || (splitShown && !termShown)) && dockTerminal?.onFull && (
             <button
               type="button"
               className="icon-btn convo-bar-term"
@@ -4275,6 +5048,24 @@ export function ConversationView({
             >
               <SquareTerminal size={16} strokeWidth={1.75} aria-hidden="true" />
             </button>
+          )}
+          {hideDesktopLineage && decoupledParentChildLabel && (
+            <span
+              className={
+                'convo-lineage-decoupled' +
+                (parentChildSummary?.blockedCount ? ' is-blocked' : ' is-working')
+              }
+              title={decoupledParentChildLabel}
+            >
+              <span
+                className={
+                  'convo-lineage-dot' +
+                  (parentChildSummary?.blockedCount ? ' is-blocked' : ' is-working')
+                }
+                aria-hidden="true"
+              />
+              <span className="convo-lineage-decoupled-text">{decoupledParentChildLabel}</span>
+            </span>
           )}
           {hideDesktopLineage && canSplitNow && !splitShown && ((lineageChildren.length > 0 && preferredChild && lineageBar?.onSplitChild) || (!lineageChildren.length && lineageParent && lineageBar?.onSplitWithParent)) && (
             <button
@@ -4353,6 +5144,9 @@ export function ConversationView({
                   ...(!dockable && files?.open
                     ? [{ label: t('files.title'), icon: <FolderOpen size={16} />, onSelect: () => files.open!('.') }]
                     : []),
+                  ...(!dockable && convo.of && convo.status === 'ready'
+                    ? [{ label: t('dock.changes'), icon: <GitCompareArrows size={16} />, onSelect: () => setGitChanges({ against: 'work' }) }]
+                    : []),
                   ...(convo.of && convo.status === 'ready' && (dockable || !cardBtn.current?.offsetParent)
                     ? [{
                         label: t('card.open'),
@@ -4384,6 +5178,7 @@ export function ConversationView({
           )}
         </div>
       )}
+      {workerAutoCloseBanner}
       {!hideDesktopLineage && (() => {
         const parentItem = lineageParent
         const childItems = lineageChildren
@@ -4429,6 +5224,24 @@ export function ConversationView({
                   )
                 })}
               </>
+            )}
+            {decoupledParentChildLabel && (
+              <span
+                className={
+                  'convo-lineage-decoupled' +
+                  (parentChildSummary?.blockedCount ? ' is-blocked' : ' is-working')
+                }
+                title={decoupledParentChildLabel}
+              >
+                <span
+                  className={
+                    'convo-lineage-dot' +
+                    (parentChildSummary?.blockedCount ? ' is-blocked' : ' is-working')
+                  }
+                  aria-hidden="true"
+                />
+                <span className="convo-lineage-decoupled-text">{decoupledParentChildLabel}</span>
+              </span>
             )}
             {(canSplitNow || lineageBar?.onNewSubagent) && (
               <span className="convo-lineage-actions">
@@ -4498,37 +5311,264 @@ export function ConversationView({
           </button>
         )
       })()}
+      {(() => {
+        const waitingSubs = convo.waitingSubagents
+        if (!waitingSubs || waitingSubs.length === 0) return null
+        const first = waitingSubs[0]
+        const headline =
+          waitingSubs.length === 1
+            ? t('convo.subagentWaitingOne')
+            : t('convo.subagentWaiting', { n: waitingSubs.length })
+        const subTitle = (first.title || first.agent_name || first.id.slice(0, 8)).trim()
+        const hasPane = Boolean(first.session_id && first.pane)
+        const actionLabel = hasPane ? t('convo.subagentWaiting.openSubagent') : t('convo.subagentWaiting.openTerminal')
+        const handleAction = () => {
+          if (hasPane && onOpenSubagentPane) {
+            onOpenSubagentPane(first.session_id!, first.pane!)
+          } else {
+            switchToTerminal()
+          }
+        }
+        return (
+          <div className="convo-subagent-waiting" role="status" data-subagent-waiting-mode={hasPane ? 'pane' : 'terminal'}>
+            <span className="convo-other-waiting-ic" aria-hidden="true">
+              <Bell size={14} strokeWidth={1.9} />
+            </span>
+            <span className="convo-other-waiting-label">{headline}</span>
+            {subTitle && (
+              <span className="convo-other-waiting-title" title={subTitle}>
+                {subTitle}
+              </span>
+            )}
+            <button type="button" className="convo-subagent-waiting-act" onClick={handleAction}>
+              {actionLabel}
+            </button>
+          </div>
+        )
+      })()}
+      {(() => {
+        if (!agyQuotaOf) return null
+        if (pendingAutoRestart && pendingAutoRestart.key === agyQuotaKey) {
+          return (
+            <div className="convo-agy-acct-banner is-queued" role="status">
+              <span className="convo-agy-acct-ic" aria-hidden="true">
+                <RotateCw size={14} className={agyRestarting ? 'spin' : undefined} />
+              </span>
+              <span className="convo-agy-acct-text">
+                {t('convo.agyAcct.queuedBanner', { next: pendingAutoRestart.targetAccount || agyHostAccount })}
+              </span>
+              <span className="convo-agy-acct-acts">
+                <button
+                  type="button"
+                  className="convo-agy-acct-btn is-subtle"
+                  disabled={agyRestarting}
+                  onClick={() => setPendingAutoRestart(null)}
+                >
+                  {t('convo.agyAcct.cancelQueue')}
+                </button>
+              </span>
+            </div>
+          )
+        }
+        if (!agyShowBanner || (agyDismissKey && dismissedAgyMismatches.has(agyDismissKey))) return null
+        const dismissNow = () => {
+          if (!agyDismissKey) return
+          setDismissedAgyMismatches((prev) => {
+            const next = new Set(prev)
+            next.add(agyDismissKey)
+            return next
+          })
+        }
+        if (agyHostSignedOut) {
+          return (
+            <div className="convo-agy-acct-banner is-signed-out" role="status">
+              <span className="convo-agy-acct-ic" aria-hidden="true">
+                <TriangleAlert size={14} strokeWidth={1.9} />
+              </span>
+              <span className="convo-agy-acct-text">
+                {agySessionAccount
+                  ? t('convo.agyAcct.signedOut', { old: agySessionAccount })
+                  : t('convo.agyAcct.signedOutBare')}
+              </span>
+              <span className="convo-agy-acct-acts">
+                <button type="button" className="convo-agy-acct-btn is-subtle" onClick={dismissNow}>
+                  {t('convo.agyAcct.gotIt')}
+                </button>
+              </span>
+            </div>
+          )
+        }
+        if (!agyHostAccount) return null
+        return (
+          <div className="convo-agy-acct-banner" role="status">
+            <span className="convo-agy-acct-ic" aria-hidden="true">
+              <TriangleAlert size={14} strokeWidth={1.9} />
+            </span>
+            <span className="convo-agy-acct-text">
+              {agyPreLogin && !agyMismatch
+                ? t('convo.agyAcct.preLogin', { host: agyHostAccount })
+                : t('convo.agyAcct.switched', { old: agySessionAccount || '—', next: agyHostAccount })}
+            </span>
+            <span className="convo-agy-acct-acts">
+              <button
+                type="button"
+                className="convo-agy-acct-btn is-primary"
+                disabled={agyRestarting}
+                aria-busy={agyRestarting || undefined}
+                onClick={() => void triggerAgyAccountRestart({ requireIdle: true })}
+              >
+                {agyRestarting ? t('convo.agyAcct.restarting') : t('convo.agyAcct.restartSwitch')}
+              </button>
+              <button
+                type="button"
+                className="convo-agy-acct-btn is-dismiss"
+                disabled={agyRestarting}
+                onClick={dismissNow}
+                aria-label={t('convo.agyAcct.dismissSwitch')}
+                title={t('convo.agyAcct.dismissSwitch')}
+              >
+                <span>{t('convo.agyAcct.dismissSwitch')}</span>
+                <X size={12} aria-hidden="true" />
+              </button>
+            </span>
+          </div>
+        )
+      })()}
+      {!readOnly && agyBusyModal && (() => {
+        const { extra, targetAccount, restartSharedServer } = agyBusyModal
+        const hasActiveLocalWork = Boolean(
+          extra.turn_active || (extra.active_subagents ?? 0) > 0 || (extra.bg_cmds ?? 0) > 0,
+        )
+        const sharedTurns = extra.shared_server_active_turns ?? 0
+        return (
+          <Dialog
+            title={t('convo.agyAcct.busyTitle')}
+            icon={<TriangleAlert size={16} />}
+            tone="warn"
+            compact
+            busy={agyRestarting}
+            className="agy-busy-guard-dialog"
+            onClose={() => setAgyBusyModal(null)}
+          >
+            <p className="hint">{t('convo.agyAcct.busyIntro')}</p>
+            <ul className="agy-busy-guard-list">
+              {extra.turn_active && <li>{t('convo.agyAcct.busyTurn')}</li>}
+              {(extra.active_subagents ?? 0) > 0 && (
+                <li>{t('convo.agyAcct.busySubagents', { n: extra.active_subagents! })}</li>
+              )}
+              {(extra.bg_cmds ?? 0) > 0 && <li>{t('convo.agyAcct.busyBgCmds', { n: extra.bg_cmds! })}</li>}
+              {extra.shared_server && <li>{t('convo.agyAcct.busySharedServer')}</li>}
+              {extra.shared_server && sharedTurns > 0 && (
+                <li>{t('convo.agyAcct.busySharedServerTurns', { n: sharedTurns })}</li>
+              )}
+            </ul>
+            {extra.shared_server && (
+              <div className="agy-busy-guard-shared">
+                <label className="agy-busy-guard-check">
+                  <input
+                    type="checkbox"
+                    checked={restartSharedServer}
+                    disabled={agyRestarting}
+                    onChange={(e) =>
+                      setAgyBusyModal((cur) => (cur ? { ...cur, restartSharedServer: e.target.checked } : null))
+                    }
+                  />
+                  <span>{t('convo.agyAcct.restartSharedCheck')}</span>
+                </label>
+                {sharedTurns > 0 && (
+                  <p className="agy-busy-guard-warn">{t('convo.agyAcct.restartSharedWarn', { n: sharedTurns })}</p>
+                )}
+              </div>
+            )}
+            <div className="dialog-actions">
+              <button
+                type="button"
+                className="btn"
+                disabled={agyRestarting}
+                onClick={() => setAgyBusyModal(null)}
+              >
+                {t('common.cancel')}
+              </button>
+              {hasActiveLocalWork && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={agyRestarting}
+                  onClick={() => {
+                    if (agyQuotaKey) {
+                      setPendingAutoRestart({
+                        key: agyQuotaKey,
+                        targetAccount,
+                        expectedHostAccount: (agyHostAccount || targetAccount).trim(),
+                        restartSharedServer: Boolean(extra.shared_server && restartSharedServer),
+                      })
+                    }
+                    setAgyBusyModal(null)
+                  }}
+                >
+                  {t('convo.agyAcct.waitIdleBtn')}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={agyRestarting}
+                aria-busy={agyRestarting || undefined}
+                onClick={() =>
+                  void triggerAgyAccountRestart({
+                    requireIdle: false,
+                    restartSharedServer: extra.shared_server ? restartSharedServer : undefined,
+                    targetAccountOverride: targetAccount,
+                  })
+                }
+              >
+                {agyRestarting ? t('convo.agyAcct.restarting') : t('convo.agyAcct.forceRestartBtn')}
+              </button>
+            </div>
+          </Dialog>
+        )
+      })()}
       {card && sessionCardData && (
-        <SessionCard
-          data={sessionCardData}
-          acts={sessionCardActs}
-          quota={sessionCardQuota}
-          anchor={card === 'pop' ? cardBtn.current : null}
-          sheet={card === 'sheet'}
-          onClose={() => setCard('')}
-        />
+        <LazyDialogSlot
+          reset={LazySessionCard.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setCard('')
+          }}
+        >
+          <LazySessionCard
+            data={sessionCardData}
+            acts={sessionCardActs}
+            quota={sessionCardQuota}
+            anchor={card === 'pop' ? cardBtn.current : null}
+            sheet={card === 'sheet'}
+            onClose={() => setCard('')}
+          />
+        </LazyDialogSlot>
       )}
       {bgSheetOpen && (
-        <Dialog title={t('convo.bgListTitle')} onClose={() => setBgSheet(false)} hideTitle className="dlg scard-dialog">
-          <DialogHead title={t('convo.bgListTitle')} onClose={() => setBgSheet(false)} />
-          <div className="dlg-body scard" data-sec="running">
-            <section className="scard-sec">
-              <BgTasksList
-                key={convo.of ?? ''}
-                live={bgSummary.live}
-                ended={bgSummary.ended}
-                overflowCount={bgOverflowCount}
-                openTaskIds={openTaskIds}
-                parentAgent={convoAgent}
-                onOpen={openBgTask}
-                close={() => setBgSheet(false)}
-              />
-            </section>
-          </div>
-        </Dialog>
+        <LazyDialogSlot
+          reset={LazyBgTasksSheetDialog.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setBgSheet(false)
+          }}
+        >
+          <LazyBgTasksSheetDialog
+            title={t('convo.bgListTitle')}
+            listKey={convo.of ?? ''}
+            live={bgSummary.live}
+            ended={bgSummary.ended}
+            overflowCount={bgOverflowCount}
+            openTaskIds={openTaskIds}
+            parentAgent={convoAgent}
+            onOpen={openBgTask}
+            onClose={() => setBgSheet(false)}
+          />
+        </LazyDialogSlot>
       )}
       {gitChanges && convo.of && (
-        <ChangesView
+        <LazyChangesView
           sid={convo.of.split(' ')[0]}
           pane={convo.of.split(' ')[1] || convo.bind?.pane || ''}
           base={gitChanges.base}
@@ -4540,7 +5580,7 @@ export function ConversationView({
       )}
       {/* (Over this page only while it is the one shown: not over a terminal's tab gone to — kept, and shown again on coming back.) */}
       {btwShown && btwShown === sideIdent && sideBind && convo.of && active && (
-        <SideQuestion
+        <LazySideQuestion
           key={sideIdent}
           sid={convo.of.split(' ')[0]}
           bind={{ pane: sideBind.pane, pid: sideBind.pid, start: sideBind.start, session: sideBind.session }}
@@ -4597,21 +5637,23 @@ export function ConversationView({
         <div className="convo-scroll" ref={box}>
           <div className="convo-col" ref={col}>
             <PeerCtx.Provider value={peerCtx}>
-              <ShowTerminal.Provider value={onShowTerminal}>
-                <OpenSub.Provider value={openSub}>
-                  <ConvoLinkOpenContext.Provider value={convoLinkCtx}>
-                  <SubSummaryCtx.Provider value={subSummaryCtx}>
-                    <WaitSince.Provider value={agent?.status === 'blocked' ? agent.since : awaitingApproval ? awaitingApprovalSince : undefined}>
-                      <RunbarShown.Provider value={showRunbar}>
-                        <WorkStepCtx.Provider value={workStepCtx}>
-                          <TurnLive.Provider value={turnLive}>{body}</TurnLive.Provider>
-                        </WorkStepCtx.Provider>
-                      </RunbarShown.Provider>
-                    </WaitSince.Provider>
-                  </SubSummaryCtx.Provider>
-                  </ConvoLinkOpenContext.Provider>
-                </OpenSub.Provider>
-              </ShowTerminal.Provider>
+              <AgySwitchCtx.Provider value={agySwitchCtx}>
+                <ShowTerminal.Provider value={onShowTerminal}>
+                  <OpenSub.Provider value={openSub}>
+                    <ConvoLinkOpenContext.Provider value={convoLinkCtx}>
+                    <SubSummaryCtx.Provider value={subSummaryCtx}>
+                      <WaitSince.Provider value={agent?.status === 'blocked' ? agent.since : awaitingApproval ? awaitingApprovalSince : undefined}>
+                        <RunbarShown.Provider value={showRunbar}>
+                          <WorkStepCtx.Provider value={workStepCtx}>
+                            <TurnLive.Provider value={turnLive}>{body}</TurnLive.Provider>
+                          </WorkStepCtx.Provider>
+                        </RunbarShown.Provider>
+                      </WaitSince.Provider>
+                    </SubSummaryCtx.Provider>
+                    </ConvoLinkOpenContext.Provider>
+                  </OpenSub.Provider>
+                </ShowTerminal.Provider>
+              </AgySwitchCtx.Provider>
             </PeerCtx.Provider>
           </div>
         </div>
@@ -4657,7 +5699,7 @@ export function ConversationView({
             queueHandoffActive,
           })
         const showWaiting = !termShown && !!(waits && !ask && convo.status === 'ready')
-        const showWaitingChildren = !termShown && waitingChildren.length > 0
+        const showWaitingChildren = !termShown && (waitingChildren.length > 0 || (runningChildren.length > 0 && !dictationActive))
         const hasScrollStrips = !termShown && (showTasks || showRunning || showQueue)
         const stripCount = termShown
           ? 0
@@ -4714,6 +5756,7 @@ export function ConversationView({
               <Tasks
                 tasks={convo.tasks}
                 fold={!!ask || compactStrips}
+                activeWorking={working || convo.agentStatus === 'busy'}
                 open={compactStrips ? openStrip === 'tasks' : undefined}
                 onOpenChange={compactStrips ? toggleStrip('tasks') : undefined}
               />
@@ -4748,19 +5791,135 @@ export function ConversationView({
             )}
           </DockStripsStack>
         )}
+        {!termShown && convo.status === 'ready' && childReceipts.length > 0 && (
+          <section className={'convo-child-receipts' + (receiptsCollapsed ? ' is-collapsed' : '')} aria-label={t('convo.receipts.title')}>
+            <div className="convo-child-receipts-head">
+              <button
+                type="button"
+                className="convo-child-receipts-toggle"
+                aria-expanded={!receiptsCollapsed}
+                onClick={() => setReceiptsCollapsed((v) => !v)}
+              >
+                <ChevronRight size={13} className={'convo-child-receipts-chev' + (receiptsCollapsed ? '' : ' is-open')} aria-hidden="true" />
+                <GitFork size={13} aria-hidden="true" />
+                <span className="convo-child-receipts-title">{t('convo.receipts.title')}</span>
+                <span className="convo-child-receipts-count">{childReceipts.length}</span>
+                <span className="convo-child-receipts-action">
+                  {t(receiptsCollapsed ? 'convo.receipts.show' : 'convo.receipts.hide')}
+                </span>
+              </button>
+            </div>
+            {!receiptsCollapsed && (
+              <div className="convo-child-receipts-list">
+                {childReceipts.map((rc) => {
+                  const childObj = lineageChildren.find((c) => c.key === rc.key)
+                  const text =
+                    rc.summary ||
+                    t(
+                      rc.fallbackKind === 'blocked'
+                        ? 'convo.receipts.fallbackBlocked'
+                        : rc.fallbackKind === 'working'
+                          ? 'convo.receipts.fallbackWorking'
+                          : rc.fallbackKind === 'done'
+                            ? 'convo.receipts.fallbackDone'
+                            : 'convo.receipts.fallbackStarted',
+                    )
+                  return (
+                    <div key={rc.key} className={'convo-child-receipt-row is-' + rc.status}>
+                      <span className={'convo-lineage-dot is-' + rc.status} aria-hidden="true" />
+                      <span className="convo-child-receipt-main">
+                        <span className="convo-child-receipt-name" title={rc.title}>{rc.title}</span>
+                        <span className="convo-child-receipt-summary" title={text}>{text}</span>
+                      </span>
+                      <span className="convo-child-receipt-acts">
+                        {canSplitNow && lineageBar?.onSplitChild && (
+                          <button
+                            type="button"
+                            className="convo-child-receipt-btn is-icon"
+                            title={t('convo.receipts.split')}
+                            aria-label={t('convo.receipts.split')}
+                            onClick={() => lineageBar.onSplitChild?.(rc.key)}
+                          >
+                            <Columns2 size={12} aria-hidden="true" />
+                          </button>
+                        )}
+                        {childObj && (
+                          <button
+                            type="button"
+                            className="convo-child-receipt-btn"
+                            onClick={() => childObj.onPick()}
+                          >
+                            <span>{t('convo.receipts.open')}</span>
+                            <ExternalLink size={11} aria-hidden="true" />
+                          </button>
+                        )}
+                      </span>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </section>
+        )}
+        {!termShown && convo.acpAuthRequired && (
+          <div className="convo-acp-auth-card" role="alert">
+            <div className="convo-acp-auth-head">
+              <TriangleAlert size={16} aria-hidden="true" />
+              <strong>{t('convo.acp.authRequiredTitle')}</strong>
+            </div>
+            <p className="convo-acp-auth-body">
+              {acpMode?.canConvert
+                ? t('convo.acp.authRequiredBody')
+                : t('convo.acp.authManualHint', { host: acpMode?.hostName || 'host' })}
+            </p>
+            <div className="convo-acp-auth-acts">
+              {acpMode?.onRetryAuth && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={acpAuthRetrying || !!acpMode.converting}
+                  aria-busy={acpAuthRetrying || undefined}
+                  onClick={() => {
+                    setAcpAuthRetrying(true)
+                    void acpMode.onRetryAuth?.().finally(() => setAcpAuthRetrying(false))
+                  }}
+                >
+                  {acpAuthRetrying ? t('common.loading') : t('convo.acp.retryAuth')}
+                </button>
+              )}
+              {acpMode?.onConvert && acpMode.canConvert && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={!!acpMode.converting || acpAuthRetrying}
+                  onClick={() => acpMode.onConvert?.(true)}
+                >
+                  {t('convo.acp.convertForLogin')}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
         {/* Urgent strips needing user action stay pinned directly above the composer (highest priority). */}
         {showWaiting && (
           // (Where it cannot be answered here: in its terminal.)
           <div className="convo-waiting" role="status">
             <span>{t('convo.waiting', { agent: agentName(convo.bind?.agent ?? agent?.program) })}</span>
-            <button type="button" className="btn btn-primary" onClick={onReply ?? onShowTerminal}>{t(onReply ? 'convo.answer' : 'convo.answerThere')}</button>
+            {(!isAcpConvo || onReply || acpMode?.canConvert) && (
+              <button type="button" className="btn btn-primary" onClick={onReply ?? effectiveSwitchToTerminal}>
+                {t(onReply ? 'convo.answer' : isAcpConvo ? 'convo.acp.convertToTerminal' : 'convo.answerThere')}
+              </button>
+            )}
           </div>
         )}
         {showWaitingChildren && (
           <WaitingSubagentsBar
             items={waitingChildren}
+            runningItems={runningChildren}
             canSplit={canSplitNow}
             onSplit={lineageBar?.onSplitChild}
+            onSplitItem={lineageBar?.onSplitChild ? (item) => lineageBar.onSplitChild!(item.key) : undefined}
+            suppressedByOverlay={dictationActive}
             open={compactStrips ? openStrip === 'subwait' : undefined}
             onOpenChange={compactStrips ? toggleStrip('subwait') : undefined}
           />
@@ -4825,7 +5984,9 @@ export function ConversationView({
           />
         )}
         <ComposerHiddenCtx.Provider value={termShown}>
-          <ComposerSlotOf.Provider value={inWb && !termShown ? setModelSlot : null}>{composer}</ComposerSlotOf.Provider>
+          <ComposerEnvSlotOf.Provider value={!termShown && !inWb ? setEnvSlot : null}>
+            <ComposerSlotOf.Provider value={!termShown ? setModelSlot : null}>{composer}</ComposerSlotOf.Provider>
+          </ComposerEnvSlotOf.Provider>
         </ComposerHiddenCtx.Provider>
         {!termShown && !inWb && runsAt(false)}
       </div>
@@ -4860,31 +6021,47 @@ export function ConversationView({
         </div>
       )}
       {active && turnsShown && convo.of && (
-        <ConvoTurnsPanel
-          of={convo.of}
-          gen={convo.gen}
-          list={list}
-          older={convo.older && !convo.olderCut ? { can: true, busy: convo.loadingOlder } : undefined}
-          onOlder={() => convo.loadOlder()}
-          onGo={goTo}
-          onClose={() => setTurnsShown(false)}
-          returnFocus={() => mainEl.current?.querySelector<HTMLElement>('.convo-bar-more') ?? null}
-        />
+        <LazyDialogSlot
+          reset={ConvoTurnsPanel.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setTurnsShown(false)
+          }}
+        >
+          <ConvoTurnsPanel
+            of={convo.of}
+            gen={convo.gen}
+            list={list}
+            older={convo.older && !convo.olderCut ? { can: true, busy: convo.loadingOlder } : undefined}
+            onOlder={() => convo.loadOlder()}
+            onGo={goTo}
+            onClose={() => setTurnsShown(false)}
+            returnFocus={() => mainEl.current?.querySelector<HTMLElement>('.convo-bar-more') ?? null}
+          />
+        </LazyDialogSlot>
       )}
       {active && searching && (
-        <ConvoSearchPanel
-          list={list}
-          of={(convo.of ?? '') + ':' + convo.gen}
-          onGo={goTo}
-          older={convo.older && !convo.olderCut ? { can: true, busy: convo.loadingOlder } : undefined}
-          onOlder={() => convo.loadOlder()}
-          onClose={() => setSearching(false)}
-          returnFocus={() => mainEl.current?.querySelector<HTMLElement>('.convo-bar-more') ?? null}
-        />
+        <LazyDialogSlot
+          reset={ConvoSearchPanel.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setSearching(false)
+          }}
+        >
+          <ConvoSearchPanel
+            list={list}
+            of={(convo.of ?? '') + ':' + convo.gen}
+            onGo={goTo}
+            older={convo.older && !convo.olderCut ? { can: true, busy: convo.loadingOlder } : undefined}
+            onOlder={() => convo.loadOlder()}
+            onClose={() => setSearching(false)}
+            returnFocus={() => mainEl.current?.querySelector<HTMLElement>('.convo-bar-more') ?? null}
+          />
+        </LazyDialogSlot>
       )}
       </div>
-      {/* (The pane the keys go to says its branch and quota on the status bar — in its terminal view too.) */}
-      {inWb && kActive && wbSlot && createPortal(<StatusFacts runsRef={setRunsSlot} of={convo.status === 'ready' ? convo.of : undefined} meta={convo.status === 'ready' ? convo.meta : undefined} bind={convo.status === 'ready' ? convo.bind : undefined} gen={convo.gen} agentStatus={agent?.status} via={convo.bind?.via} auth={convo.bind?.auth} quota={convo.status === 'ready' ? quotaOf : undefined} />, wbSlot)}
+      {/* (The pane the keys go to says its cwd, branch and quota on the status bar — in its terminal view too.) */}
+      {inWb && kActive && wbSlot && createPortal(<StatusFacts runsRef={setRunsSlot} of={convo.status === 'ready' ? convo.of : undefined} meta={convo.status === 'ready' ? convo.meta : undefined} bind={convo.status === 'ready' ? convo.bind : undefined} gen={convo.gen} agentStatus={agent?.status} cwd={agent?.cwd} fallbackBranch={fallbackBranch} via={convo.bind?.via} auth={convo.bind?.auth} quota={convo.status === 'ready' ? quotaOf : undefined} onRestartSession={convo.status === 'ready' ? onRestartAgySession : undefined} />, wbSlot)}
       </div>
       {splitShown && splitPane && (
         <>
@@ -5018,30 +6195,59 @@ export function ConversationView({
         )
       })()}
       {/* (The dock in the panels' slot: put aside while one of them is open.) */}
-      {dockable && dockOpen && convo.of && convo.status === 'ready' && !(changes && shownEdits) && !subs?.length && !bgCmd && (
-        <Dock
-          of={convo.of}
-          ident={bindIdent}
-          pane={convo.of.split(' ')[1] || convo.bind?.pane || ''}
-          tab={dockTab}
-          onTab={setDockTab}
-          info={sessionCardData ? { data: sessionCardData, acts: sessionCardActs, quota: dockCardQuota } : undefined}
-          start={dockStart}
-          ask={filesAsk}
-          onInsert={(p) => dockSink?.insert(p)}
-          acts={files ? { view: (p) => files.view(p), open: files.open } : undefined}
-          review={review}
-          over={viewW < 1180 || viewW - (sideShown ? sideWidth : 0) - dockW < DOCK_THREAD}
-          expanded={dockBig ? viewW - (sideShown ? sideWidth : 0) : 0}
-          canExpand={viewW - (sideShown ? sideWidth : 0) > dockW + 80}
-          onExpand={setDockBig}
-          width={dockW}
-          onWidth={setDockW}
-          onClose={requestCloseDock}
-          onUploadingChange={setDockUploads}
-          active={active}
-        />
-      )}
+      {dockable && dockOpen && convo.of && convo.status === 'ready' && !(changes && shownEdits) && !subs?.length && !bgCmd && (() => {
+        const dockOverNow =
+          splitShown ||
+          viewW < 1120 ||
+          (paneW > 0 ? paneW - dockW < DOCK_THREAD : viewW - (sideShown ? sideWidth : 0) - dockW < DOCK_THREAD)
+        const dockExpandedNow = dockBig ? (paneW > 0 ? paneW : viewW - (sideShown ? sideWidth : 0)) : 0
+        return (
+          <>
+            {(dockOverNow || dockExpandedNow > 0) && (
+              <div className="convo-tray-scrim" aria-hidden="true" onClick={requestCloseDock} />
+            )}
+            <LazyDock
+              of={convo.of}
+              ident={bindIdent}
+              pane={convo.of.split(' ')[1] || convo.bind?.pane || ''}
+              hostId={agent?.hostId}
+              tab={dockTab}
+              onTab={setDockTab}
+              info={sessionCardData ? { data: sessionCardData, acts: sessionCardActs, quota: dockCardQuota } : undefined}
+              turnEdits={dockTurnEdits}
+              terminal={
+                dockTerminal
+                  ? {
+                      can: dockTerminal.can,
+                      agent: convo.bind?.agent,
+                      who: convo.bind?.agent === 'claude' ? 'Claude Code' : agentName(convo.bind?.agent),
+                      letters: dockTerminal.letters,
+                      press: dockTerminal.press,
+                      onSettled: dockTerminal.onSettled ?? convo.refresh,
+                      onInput: dockTerminal.onInput,
+                      onFull: dockTerminal.onFull,
+                    }
+                  : undefined
+              }
+              start={dockStart}
+              ask={filesAsk}
+              onInsert={(p) => dockSink?.insert(p)}
+              onQuoteSelection={onDraft}
+              acts={files ? { view: (p) => files.view(p), open: files.open } : undefined}
+              review={review}
+              over={dockOverNow}
+              expanded={dockExpandedNow}
+              canExpand={(paneW > 0 ? paneW : viewW - (sideShown ? sideWidth : 0)) > dockW + 80}
+              onExpand={setDockBig}
+              width={dockW}
+              onWidth={setDockW}
+              onClose={requestCloseDock}
+              onUploadingChange={setDockUploads}
+              active={active}
+            />
+          </>
+        )
+      })()}
       {confirmCloseDock && dockUploads > 0 && (
         <Confirm
           title={t('files.leaveTitle')}
@@ -5063,6 +6269,7 @@ export function ConversationView({
     </ForkAtOf.Provider>
     </ClaudeBangOf.Provider>
     </OpenAllOf.Provider>
+    </ConvoActiveOf.Provider>
   )
 }
 
@@ -6336,6 +7543,7 @@ function compactThreshold(window: number, agentKind?: string, observedPre?: numb
 // The composer's place for its pane's model (the workbench's): the page
 // builds the composer, the conversation it is put in fills this.
 const ComposerSlotOf = createContext<((el: HTMLElement | null) => void) | null>(null)
+export const ComposerEnvSlotOf = createContext<((el: HTMLElement | null) => void) | null>(null)
 // True while the inline terminal view hides the composer dock without
 // unmounting <ComposerBox> so uploads, dictation, and history overlays survive.
 export const ComposerHiddenCtx = createContext<boolean>(false)
@@ -6343,8 +7551,12 @@ export function ComposerModelSlot({ shown }: { shown: boolean }) {
   const set = useContext(ComposerSlotOf)
   return set && shown ? <span className="composer-model" ref={set} /> : null // (hidden, as by is-held, is-asked, is-paneled: none)
 }
+export function ComposerEnvTrailingSlot() {
+  const set = useContext(ComposerEnvSlotOf)
+  return set ? <span className="composer-env-trailing" ref={set} /> : null
+}
 
-function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model, effort, quota, via, auth, agentKind, compactPre, onSide, openRunsRequest }: { head?: boolean; statusAt?: HTMLElement | null; modelAt?: HTMLElement | null; quiet?: boolean; meta: ConvoMeta; goal?: string; active: boolean; mode?: ModeSwitch; model?: ModelSwitch; effort?: EffortSwitch; quota?: QuotaOf; via?: string; auth?: string; agentKind?: string; compactPre?: number; onSide?: () => void; openRunsRequest?: { seq: number; kind: 'ctx' | 'model' | 'effort' | 'mode' | 'side' } | null }) {
+function Runs({ head, statusAt, modelAt, envAt, quiet, meta, goal, active, mode, model, effort, quota, via, auth, agentKind, compactPre, onSide, openRunsRequest }: { head?: boolean; statusAt?: HTMLElement | null; modelAt?: HTMLElement | null; envAt?: HTMLElement | null; quiet?: boolean; meta: ConvoMeta; goal?: string; active: boolean; mode?: ModeSwitch; model?: ModelSwitch; effort?: EffortSwitch; quota?: QuotaOf; via?: string; auth?: string; agentKind?: string; compactPre?: number; onSide?: () => void; openRunsRequest?: { seq: number; kind: 'ctx' | 'model' | 'effort' | 'mode' | 'side' } | null }) {
   const [open, setOpen] = useState<false | 'ctx' | 'model' | 'effort' | 'mode'>(false) // (which of its pop-ups)
   const lastOpenRunsSeqRef = useRef(0)
   const openRunsRef = useRef<{
@@ -6386,6 +7598,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
   // (The permission mode too, beside the model — as Claude Code says it under its own box, and T3 Code and
   // Codex's app in theirs: what the next message may do.)
   const modeToComposer = toComposer
+  const inEnv = !head && !statusAt && toComposer && !!envAt
   // (Its composer's place come or gone while one of its menus is open — a dialog of the agent's own over the
   // composer, or gone: the chip it hangs from moved between the composer and the status bar, its menu with it,
   // the focus left on the page. Closed, the focus given to the chip where it is now. Review of 11-23.)
@@ -7196,7 +8409,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
             {meta.answer && <AnswerPart answer={meta.answer} />}
           </section>
           )}
-          <QuotaSection quota={quota} where={where} />
+          {!statusAt && <QuotaSection quota={quota} where={where} />}
           {/* (No cost read yet: nothing said — a line saying "no usage" under the context's count read as if that count were none.) */}
           {meta.cost && <CostPart cost={meta.cost} />}
         </div>
@@ -7273,9 +8486,25 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
         {popPortal}
       </>
     ) // (the status bar's place not there yet)
+  if (inEnv && modeToComposer && toComposer && !goal && !onSide && !where && !showCtxBtn) {
+    return (
+      <>
+        {modelPart}
+        {popPortal}
+      </>
+    )
+  }
+  if (!head && !statusAt && toComposer && !goal && !onSide && !meta.branch && !where && !showCtxBtn) {
+    return (
+      <>
+        {modelPart}
+        {popPortal}
+      </>
+    )
+  }
   const row = (
     // (The focus gone elsewhere, as by Tab, while the model menu is open, the list read or not: closed.)
-    <div className={'convo-runs' + (used > 0 ? ' has-ctx' : '') + (statusAt ? ' in-status' : head ? ' in-head' : '')} ref={box} onBlur={(e) => (open === 'model' || open === 'effort' || open === 'mode') && !inside(e.relatedTarget as Node | null) && setOpen(false)}>
+    <div className={'convo-runs' + (used > 0 ? ' has-ctx' : '') + (statusAt ? ' in-status' : head ? ' in-head' : inEnv ? ' in-env' : '')} ref={box} onBlur={(e) => (open === 'model' || open === 'effort' || open === 'mode') && !inside(e.relatedTarget as Node | null) && setOpen(false)}>
       {!modeToComposer && modeEl}
       {goal && (
         // (A Codex's goal: how it goes and what it has used, as its footer says.)
@@ -7290,9 +8519,9 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
           <span className="convo-runs-side-name">{t('side.item')}</span>
         </button>
       )}
-      {!head && <span className="spacer" />}
-      {/* (In the header the branch and where requests go are the status bar's.) */}
-      {meta.branch && !head && (
+      {!head && !inEnv && <span className="spacer" />}
+      {/* (In the header the branch and where requests go are the status bar's; inEnv delegates branch to composer-env-footer.) */}
+      {meta.branch && !head && !inEnv && (
         <span className="convo-runs-item convo-runs-branch" title={t('convo.branch', { b: meta.branch })}>
           <GitBranch size={13} aria-hidden="true" />
           <span className="convo-runs-branch-name">{meta.branch}</span>
@@ -7339,7 +8568,7 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
   return (
     <>
       {modelPart}
-      {statusAt ? createPortal(row, statusAt) : row}
+      {statusAt ? createPortal(row, statusAt) : inEnv && envAt ? createPortal(row, envAt) : row}
       {popPortal}
     </>
   )
@@ -7358,15 +8587,55 @@ interface Quota {
   known: boolean
   updated_at?: number // (unix seconds)
   plan?: string
+  account?: string
+  remaining_credits?: number
   five_hour?: { used: number; resets_at: number; at?: number }
+  daily?: { used: number; resets_at: number; at?: number }
   weekly?: { used: number; resets_at: number; at?: number }
+  monthly?: { used: number; resets_at: number; at?: number }
+  weekly_scoped?: SubQuotaScopedLimit[]
   groups?: QuotaGroup[]
+  credits?: SubQuotaCredits
   read_failed?: boolean
+  account_state?: 'confirmed' | 'unknown'
+  pre_login?: boolean
+  host_account?: string
+  host_signed_out?: boolean
+  account_mismatch?: boolean
+  shared_server?: boolean
+  account_count?: number
+  other_accounts?: AgyOtherAccountQuota[]
 }
 // (Whence it is: a Claude Code or agy session's, read from the host; a Codex
 // session's, as its log said it: meta.quota.)
 type QuotaOf = { sid: string; session: string; agent?: 'agy'; hostId?: number } | { codex: true; said?: ConvoQuota }
 const QUOTA_EVERY = 60000
+const QUOTA_MODE_EVENT = 'corral:quota-mode'
+function useQuotaDisplayMode(): [QuotaDisplayMode, (next: QuotaDisplayMode) => void] {
+  const [mode, setMode] = useState<QuotaDisplayMode>(() =>
+    typeof readQuotaDisplayMode === 'function' ? readQuotaDisplayMode() : 'remaining',
+  )
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+    const sync = () => {
+      if (typeof readQuotaDisplayMode === 'function') setMode(readQuotaDisplayMode())
+    }
+    window.addEventListener(QUOTA_MODE_EVENT, sync)
+    window.addEventListener('storage', sync)
+    return () => {
+      window.removeEventListener(QUOTA_MODE_EVENT, sync)
+      window.removeEventListener('storage', sync)
+    }
+  }, [])
+  const update = (next: QuotaDisplayMode) => {
+    setMode(next)
+    if (typeof writeQuotaDisplayMode === 'function') writeQuotaDisplayMode(next)
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new Event(QUOTA_MODE_EVENT))
+    }
+  }
+  return [mode, update]
+}
 type QuotaSeen = { at: number; q: Quota | 'failed'; last?: Quota; lastAt?: number; n: number; cachedOnly?: boolean }
 const quotaSeen = new Map<string, QuotaSeen>()
 type QuotaKeyMeta = { provider: SyncQuotaProvider; hostId?: number; sid: string; session: string; agent?: 'agy' }
@@ -7386,6 +8655,7 @@ const quotaAsked = new Map<string, Promise<QuotaSeen>>()
 const quotaInvalidatedFloorN = new Map<string, number>()
 const agyWatchedLiveAskedAt = new Map<string, number>()
 const agyChipCacheCheckedAt = new Map<string, number>()
+const agyUnknownLiveProbedAt = new Map<string, number>()
 let quotaN = 0
 
 function agyHostScopeKey(sid: string, hostId?: number): string {
@@ -7404,9 +8674,19 @@ function noteAgyChipCacheCheckedAt(key: string, atMs: number) {
   if (agyChipCacheCheckedAt.size > 100) agyChipCacheCheckedAt.delete(agyChipCacheCheckedAt.keys().next().value!)
 }
 
+function noteAgyUnknownLiveProbedAt(key: string, atMs: number) {
+  const prev = agyUnknownLiveProbedAt.get(key) ?? 0
+  if (atMs > prev) agyUnknownLiveProbedAt.set(key, atMs)
+  if (agyUnknownLiveProbedAt.size > 100) agyUnknownLiveProbedAt.delete(agyUnknownLiveProbedAt.keys().next().value!)
+}
+
 function applySyncedQuotaToKey(key: string, ev: SubscriptionQuotaSyncEvent): QuotaSeen | undefined {
   if (ev.provider !== 'agy') return quotaSeen.get(key)
   const cur = quotaSeen.get(key)
+  const curQ = cur && cur.q !== 'failed' ? cur.q : cur?.last
+  const curAcct = (curQ?.account ?? '').trim().toLowerCase()
+  const evAcct = (ev.quota.account ?? '').trim().toLowerCase()
+  if (curAcct && evAcct && curAcct !== evAcct) return cur
   if (!shouldApplyQuotaSync(cur?.q, cur?.last, ev.updated_at)) return cur
   const incoming = buildSyncedQuotaEntry<Quota>(cur, ev, Date.now())
   const { entry, changed } = mergeQuotaSeen(cur, incoming, ++quotaN)
@@ -7470,23 +8750,26 @@ onSubscriptionQuotaSync((ev) => {
 })
 
 onSubscriptionQuotaInvalidate((ev) => {
-  if (ev.provider !== 'claude') return
+  if (ev.provider !== 'claude' && ev.provider !== 'agy') return
   const keysToCheck = new Set<string>([...quotaSeen.keys(), ...quotaKeyMeta.keys()])
   for (const obs of quotaObservers) keysToCheck.add(obs.key)
   for (const key of keysToCheck) {
+    if (ev.source_key && ev.source_key === key) continue
     const meta = quotaKeyMeta.get(key)
     const provider: SyncQuotaProvider = meta?.provider ?? (key.endsWith(' agy') ? 'agy' : 'claude')
-    if (provider !== 'claude') continue
+    if (provider !== ev.provider) continue
     const hostId = meta?.hostId
     if (hostId && hostId > 0 && hostId !== ev.host_id) continue
     const cur = quotaSeen.get(key)
-    if (cur && !shouldApplyQuotaSync(cur.q, cur.last, ev.updated_at)) continue
+    if (provider === 'claude' && cur && !shouldApplyQuotaSync(cur.q, cur.last, ev.updated_at)) continue
     // Invalidate before checking document.hidden so hidden tabs also drop any
     // in-flight pre-switch request and mark cached age stale immediately.
     quotaInvalidatedFloorN.set(key, quotaN + 1)
     if (quotaInvalidatedFloorN.size > 100) quotaInvalidatedFloorN.delete(quotaInvalidatedFloorN.keys().next().value!)
     quotaAsked.delete(key)
     quotaAsked.delete(key + ' cached')
+    agyChipCacheCheckedAt.delete(key)
+    agyUnknownLiveProbedAt.delete(key)
     if (cur) {
       // Mark entry stale without overwriting its payload so a host switched to
       // another account re-fetches its own actual quota instead of showing another account's numbers.
@@ -7514,10 +8797,18 @@ onAuthChange(() => {
   quotaInvalidatedFloorN.clear()
   agyWatchedLiveAskedAt.clear()
   agyChipCacheCheckedAt.clear()
+  agyUnknownLiveProbedAt.clear()
   clearLatestSyncedQuota()
 })
-function askQuota(sid: string, session: string, key: string, agent?: 'agy', cachedOnly = false): Promise<QuotaSeen> {
-  if (agent === 'agy' && !cachedOnly) {
+function askQuota(
+  sid: string,
+  session: string,
+  key: string,
+  agent?: 'agy',
+  cachedOnly = false,
+  skipHostLiveThrottle = false,
+): Promise<QuotaSeen> {
+  if (agent === 'agy' && !cachedOnly && !skipHostLiveThrottle) {
     noteAgyWatchedLiveAt(agyHostScopeKey(sid, quotaKeyMeta.get(key)?.hostId), Date.now())
   }
   const reqKey = cachedOnly ? key + ' cached' : key
@@ -7533,6 +8824,9 @@ function askQuota(sid: string, session: string, key: string, agent?: 'agy', cach
     if (changed) {
       quotaSeen.set(key, entry)
       if (quotaSeen.size > 50) quotaSeen.delete(quotaSeen.keys().next().value!)
+      for (const obs of quotaObservers) {
+        if (obs.key === key) obs.setSeen(entry)
+      }
     }
     return quotaSeen.get(key) ?? entry
   }
@@ -7543,13 +8837,14 @@ function askQuota(sid: string, session: string, key: string, agent?: 'agy', cach
       (q) => {
         const nowMs = Date.now()
         const capturedMs = q.updated_at && q.updated_at > 0 ? Math.min(q.updated_at * 1000, nowMs) : undefined
+        const preserveCachedLast = shouldPreserveQuotaLast(quotaSeen.get(key)?.last, q, cachedOnly)
         return keep({
           at: nowMs,
           q,
-          last: q.known ? q : cachedOnly ? quotaSeen.get(key)?.last : undefined,
+          last: q.known ? q : preserveCachedLast ? quotaSeen.get(key)?.last : undefined,
           lastAt: q.known
             ? capturedMs ?? (q.read_failed ? quotaSeen.get(key)?.lastAt : nowMs)
-            : cachedOnly
+            : preserveCachedLast
               ? quotaSeen.get(key)?.lastAt
               : undefined,
           cachedOnly,
@@ -7727,6 +9022,125 @@ function QuotaSection({ quota, where, passive = false, active = true }: { quota?
 }
 
 // How a window's use is coloured, wherever it is shown (the details' bars, the status bar).
+const FORWARDS_CACHE_TTL_MS = 30_000
+let forwardsCache: { at: number; items: Forward[] } | null = null
+let forwardsInFlight: Promise<Forward[]> | null = null
+onAuthChange(() => {
+  forwardsCache = null
+  forwardsInFlight = null
+})
+
+function fetchForwardsCached(): Promise<Forward[]> {
+  if (forwardsCache && Date.now() - forwardsCache.at < FORWARDS_CACHE_TTL_MS) {
+    return Promise.resolve(forwardsCache.items)
+  }
+  forwardsInFlight ??= api<Forward[]>('GET', '/api/forwards', undefined, { timeoutMs: 12000 })
+    .then((list) => {
+      const items = Array.isArray(list) ? list : []
+      forwardsCache = { at: Date.now(), items }
+      return items
+    })
+    .catch(() => forwardsCache?.items ?? [])
+    .finally(() => {
+      forwardsInFlight = null
+    })
+  return forwardsInFlight
+}
+
+function HostPortForwardChip({ hostId, active }: { hostId: number; active: boolean }) {
+  const { boot } = useSession()
+  const [list, setList] = useState<Forward[]>(() => (forwardsCache?.items ?? []).filter((f) => f.host_id === hostId))
+  const [popOpen, setPopOpen] = useState(false)
+  const wrapRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!boot?.forwarding || !active || hostId <= 0) return
+    let live = true
+    const load = () => {
+      if (document.hidden) return
+      void fetchForwardsCached().then((all) => {
+        if (!live) return
+        setList(all.filter((f) => f.host_id === hostId))
+      })
+    }
+    load()
+    window.addEventListener('focus', load)
+    return () => {
+      live = false
+      window.removeEventListener('focus', load)
+    }
+  }, [boot?.forwarding, hostId, active])
+
+  useEffect(() => {
+    if (!popOpen) return
+    const onDown = (e: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setPopOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPopOpen(false)
+    }
+    window.addEventListener('pointerdown', onDown, true)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('pointerdown', onDown, true)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [popOpen])
+
+  if (!boot?.forwarding || list.length === 0) return null
+  const first = list[0]
+  if (list.length === 1) {
+    return (
+      <button
+        type="button"
+        className="convo-port-chip"
+        onClick={() => openInNewTab(first.url)}
+        title={t('ports.openPreview', { port: first.port })}
+        aria-label={t('ports.openPreview', { port: first.port })}
+      >
+        <span>:{first.port}</span>
+        <ExternalLink size={12} strokeWidth={1.75} aria-hidden="true" />
+      </button>
+    )
+  }
+  return (
+    <div className="convo-port-chip-wrap" ref={wrapRef}>
+      <button
+        type="button"
+        className="convo-port-chip"
+        aria-haspopup="menu"
+        aria-expanded={popOpen}
+        onClick={() => setPopOpen((v) => !v)}
+        title={t('ports.multiPreview', { n: list.length })}
+      >
+        <span>
+          :{first.port} +{list.length - 1}
+        </span>
+        <ExternalLink size={12} strokeWidth={1.75} aria-hidden="true" />
+      </button>
+      {popOpen && (
+        <div className="convo-port-pop" role="menu" aria-label={t('ports.title')}>
+          {list.map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              role="menuitem"
+              className="convo-port-pop-item"
+              onClick={() => {
+                setPopOpen(false)
+                openInNewTab(f.url)
+              }}
+            >
+              <span>:{f.port}</span>
+              <ExternalLink size={13} strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
 const quotaTone = (used: number) => (used >= 95 ? ' is-danger' : used >= 80 ? ' is-warn' : '')
 
 // The quota on the workbench's status bar: the two windows' use, short,
@@ -7735,13 +9149,67 @@ const quotaTone = (used: number) => (used >= 95 ? ' is-danger' : used >= 80 ? ' 
 // behind another tab. (A Codex's: as its log said it, nothing read; an agy's:
 // reads gateway cache first, then triggers a watched live refresh at most once
 // per 15 min per host only while visible and window-focused.)
+// .wb-quota-pop viewport placement constants
+const QUOTA_POP_WIDTH = 348
+const QUOTA_POP_EDGE = 12
+
+function computeQuotaPopPos(anchor: HTMLElement | null): { left: number; bottom: number } | null {
+  if (!anchor || typeof window === 'undefined') return null
+  const rect = anchor.getBoundingClientRect()
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  const popW = Math.min(QUOTA_POP_WIDTH, Math.max(200, vw - QUOTA_POP_EDGE * 2))
+  const left = Math.max(QUOTA_POP_EDGE, Math.min(vw - popW - QUOTA_POP_EDGE, rect.right - popW))
+  const bottom = Math.max(QUOTA_POP_EDGE, Math.round(vh - rect.top + 8))
+  return { left: Math.round(left), bottom }
+}
+
 const QUOTA_BAR_EVERY = 5 * 60000
-export function QuotaChip({ of }: { of: QuotaOf }) {
+export function QuotaChip({
+  of,
+  onRestartSession,
+}: {
+  of: QuotaOf
+  onRestartSession?: () => void
+}) {
   useRedraw(30000)
+  const [quotaMode, setQuotaMode] = useQuotaDisplayMode()
   const codex = 'codex' in of
   const key = codex ? '' : of.sid + ' ' + of.session + (of.agent ? ' ' + of.agent : '')
   const hostId = codex ? undefined : of.hostId
   const [seen, setSeen] = useState(() => (key ? quotaSeen.get(key) : undefined))
+  const [popOpen, setPopOpen] = useState(false)
+  const [popPos, setPopPos] = useState<{ left: number; bottom: number } | null>(null)
+  const [refreshing, setRefreshing] = useState(false)
+  const wrapRef = useRef<HTMLSpanElement>(null)
+  const popRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    if (!popOpen) {
+      setPopPos(null)
+      return
+    }
+    setPopPos(computeQuotaPopPos(wrapRef.current))
+  }, [popOpen])
+  useEffect(() => {
+    if (!popOpen) return
+    const onDown = (e: PointerEvent) => {
+      const tgt = e.target instanceof Node ? e.target : null
+      if (tgt && (wrapRef.current?.contains(tgt) || popRef.current?.contains(tgt))) return
+      setPopOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPopOpen(false)
+    }
+    const onResize = () => setPopOpen(false)
+    document.addEventListener('pointerdown', onDown, true)
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('resize', onResize)
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true)
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('resize', onResize)
+    }
+  }, [popOpen])
   useEffect(() => {
     if (codex || !key) return
     const seeded = registerQuotaKeyMeta(key, {
@@ -7787,6 +9255,32 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
         const curQ = v.q === 'failed' ? v.last : v.q.known ? v.q : undefined
         const focused = typeof document.hasFocus === 'function' ? document.hasFocus() : true
         const nowMs = Date.now()
+        // When ?cached=1 returns account_state === 'unknown' (no SSH /proc probe ran),
+        // allow one non-cached probe per session tab (60s cooldown) independent of the
+        // host-wide 15-minute agyWatchedLiveAskedAt throttle so /proc binding resolves.
+        if (!document.hidden && shouldProbeUnknownAgyBinding(v.q, agyUnknownLiveProbedAt.get(key), nowMs)) {
+          noteAgyUnknownLiveProbedAt(key, nowMs)
+          void askQuota(of.sid, of.session, key, 'agy', false, true).then((liveV) => {
+            noteAgyChipCacheCheckedAt(key, Date.now())
+            if (live) setSeen(liveV)
+            if (
+              liveV.q !== 'failed' &&
+              liveV.q.known &&
+              !liveV.q.read_failed &&
+              liveV.q.updated_at &&
+              curHostId &&
+              curHostId > 0
+            ) {
+              emitSubscriptionQuotaInvalidate({
+                provider: 'agy',
+                host_id: curHostId,
+                updated_at: liveV.q.updated_at,
+                source_key: key,
+              })
+            }
+          })
+          return
+        }
         if (
           !shouldTriggerWatchedAgyLiveRefresh({
             visible: !document.hidden,
@@ -7810,11 +9304,11 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
             curHostId &&
             curHostId > 0
           ) {
-            emitSubscriptionQuotaSync({
+            emitSubscriptionQuotaInvalidate({
               provider: 'agy',
               host_id: curHostId,
               updated_at: liveV.q.updated_at,
-              quota: liveV.q,
+              source_key: key,
             })
           }
         })
@@ -7846,11 +9340,19 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
     }
   }, [key, hostId]) // eslint-disable-line react-hooks/exhaustive-deps
   const failed = !codex && (seen?.q === 'failed' || (seen !== undefined && !!seen.q.read_failed))
-  const rawQuota = !codex && seen ? (seen.q === 'failed' ? seen.last : seen.q.known ? seen.q : undefined) : undefined
-  const shown = codex ? of.said : rawQuota
+  const activeProvider: ActiveQuotaProvider = codex ? 'codex' : 'agent' in of && of.agent === 'agy' ? 'agy' : 'claude'
+  const rawQuota = !codex && seen
+    ? seen.q === 'failed'
+      ? seen.last
+      : seen.q.known || seen.q.account_state === 'unknown' || seen.q.account_mismatch
+        ? seen.q
+        : undefined
+    : undefined
+  const isAgyPreLogin = activeProvider === 'agy' && rawQuota?.account_state === 'unknown' && rawQuota?.pre_login === true
+  const shown = codex ? of.said : rawQuota?.known && !isAgyPreLogin ? rawQuota : undefined
   const now = Date.now() / 1000
   // (agy's by model family: of each window, the family that has used the most.)
-  const groups = rawQuota?.groups
+  const groups = rawQuota?.known && !isAgyPreLogin ? rawQuota.groups : undefined
   const multiGroup = (groups?.length ?? 0) > 1
   const most = (pick: (g: QuotaGroup) => ConvoQuotaWindow | undefined) => {
     // (One past its reset counts as 0: so said, not left out — 11-23; active windows beat expired ones on 0% ties.)
@@ -7877,7 +9379,19 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
       quotaWindowCapturedAt(w!.at, shown?.updated_at),
       groupName,
     ] as const)
-  if (!wins.length) return failed ? <StatusItem title={t('quota.failed')}>{t('wb.quotaNone')}</StatusItem> : null
+  const isAgyMismatch = activeProvider === 'agy' && rawQuota?.account_mismatch === true
+  const isAgyWarnChip = isAgyMismatch || isAgyPreLogin
+  const agyAccountPrefix =
+    activeProvider === 'agy' && shouldShowAgyChipAccountPrefix(rawQuota)
+      ? formatShortAccountPrefix(rawQuota?.account)
+      : ''
+  const renderWithoutWindows = activeProvider === 'agy' && shouldRenderAgyChipWithoutWindows(rawQuota)
+  const hasChipContent = wins.length > 0 || renderWithoutWindows
+  useEffect(() => {
+    if (!hasChipContent) return
+    return registerActiveQuotaChip(activeProvider)
+  }, [hasChipContent, activeProvider])
+  if (!hasChipContent) return failed ? <StatusItem title={t('quota.failed')}>{t('wb.quotaNone')}</StatusItem> : null
   const at = failed ? (seen?.lastAt ?? 0) / 1000 : shown?.updated_at
   const lang = getLang()
   const winViews = wins.map(([name, kind, used, end, winAt, groupName]) => {
@@ -7888,18 +9402,34 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
     const tone = isExpired ? '' : effectiveWindowTone(baseTone, fc)
     const fcText = isExpired ? null : formatForecastSummary(fc, now, lang)
     const pct = Math.round(used)
+    const remainingPct = isExpired ? 100 : Math.max(0, Math.min(100, 100 - pct))
     const usedText = isExpired
       ? t(kind === 'five_hour' ? 'wb.quotaResetFiveHour' : 'wb.quotaResetWeekly')
       : t(kind === 'five_hour' ? 'wb.quotaUsedFiveHour' : 'wb.quotaUsedWeekly', { n: pct })
+    const remainingText = t(kind === 'five_hour' ? 'wb.quotaRemainingFiveHour' : 'wb.quotaRemainingWeekly', { n: remainingPct })
+    const displayText = quotaMode === 'remaining' ? remainingText : usedText
     const resetText = !isExpired && end > now ? t('wb.quotaResetsIn', { d: untilShort(end - now) }) : ''
-    return { name, kind, used, pct, end, tone, fcText, usedText, resetText, groupName }
+    return { name, used, end, tone, fcText, usedText, displayText, resetText, groupName }
   })
+  const fallbackChipLabel = !winViews.length
+    ? isAgyMismatch
+      ? rawQuota?.host_signed_out
+        ? t('quota.agySignedOutChip')
+        : t('quota.agyMismatchChip')
+      : isAgyPreLogin
+        ? t('quota.agyPreLoginChip')
+        : t('quota.agyUnknownChip')
+    : ''
   const agentProgram = codex ? 'codex' : 'agent' in of && of.agent === 'agy' ? 'antigravity' : 'claude'
   const agentName = agentProgram === 'codex' ? 'Codex' : agentProgram === 'antigravity' ? 'Antigravity' : 'Claude'
   const ariaSummary = [
     agentName,
+    agyAccountPrefix,
+    winViews.length > 0 ? winViews.map((w) => w.displayText).join(' · ') : fallbackChipLabel,
     ...winViews.map(({ usedText, resetText }) => (resetText ? `${usedText} · ${resetText}` : usedText)),
-  ].join(' · ')
+  ]
+    .filter(Boolean)
+    .join(' · ')
   const title = [
     quotaTitleText(t('quota.title'), shown?.plan),
     ariaSummary,
@@ -7910,28 +9440,521 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
     }),
     [at ? t('wb.quotaAt', { at: quotaClock(at) }) : '', failed ? t('quota.failed') : ''].filter(Boolean).join(' · '),
   ].filter(Boolean).join('\n')
+  const refreshNow = () => {
+    if (codex || refreshing || !key) return
+    setRefreshing(true)
+    void askQuota(of.sid, of.session, key, of.agent, false)
+      .then((v) => {
+        setSeen(v)
+        if (of.agent === 'agy' && v.q !== 'failed' && v.q.known && !v.q.read_failed && v.q.updated_at && hostId && hostId > 0) {
+          emitSubscriptionQuotaInvalidate({
+            provider: 'agy',
+            host_id: hostId,
+            updated_at: v.q.updated_at,
+            source_key: key,
+          })
+        }
+      })
+      .finally(() => setRefreshing(false))
+  }
   return (
-    <StatusItem title={title} ariaLabel={ariaSummary} onClick={() => openSettingsModal('subscriptions')}>
-      <span className={'wb-quota' + (failed ? ' is-stale' : '')}>
-        <span className="wb-quota-label">
-          <AgentIcon program={agentProgram} size={12} bare />
-          <span className="wb-quota-agent-name">{agentName}</span>
-          <span className="wb-quota-agent-sep" aria-hidden="true">·</span>
-        </span>
-        {winViews.map(({ name, usedText, resetText, tone }, idx) => (
-          <span key={name} className={'wb-quota-win' + (tone ? ' is-' + tone : '')}>
-            {idx > 0 && <span className="wb-quota-win-sep" aria-hidden="true">·</span>}
-            <span>{usedText}</span>
-            {resetText && (
-              <span className="wb-quota-until">
-                <span aria-hidden="true">·</span>
-                <span>{resetText}</span>
-              </span>
-            )}
+    <span className="wb-quota-wrap" ref={wrapRef}>
+      <StatusItem title={title} ariaLabel={ariaSummary} onClick={() => setPopOpen((v) => !v)}>
+        <span className={'wb-quota' + (failed ? ' is-stale' : '') + (isAgyWarnChip ? ' is-mismatch' : '')}>
+          <span className="wb-quota-ico" aria-hidden="true">
+            <AgentIcon program={agentProgram} size={12} bare />
           </span>
-        ))}
-      </span>
-    </StatusItem>
+          {isAgyWarnChip && (
+            <span className="wb-quota-mismatch-badge" aria-hidden="true">
+              <TriangleAlert size={11} strokeWidth={2} />
+            </span>
+          )}
+          {agyAccountPrefix && (
+            <span className="wb-quota-acct" title={rawQuota?.account}>
+              {agyAccountPrefix}
+            </span>
+          )}
+          {winViews.length > 0 ? (
+            winViews.map((w, idx) => (
+              <Fragment key={w.name}>
+                {(idx > 0 || Boolean(agyAccountPrefix)) && (
+                  <span className="wb-quota-win-sep" aria-hidden="true">·</span>
+                )}
+                <span className={'wb-quota-win-quiet' + (w.tone ? ' is-' + w.tone : '')}>{w.displayText}</span>
+              </Fragment>
+            ))
+          ) : (
+            <>
+              {Boolean(agyAccountPrefix) && (
+                <span className="wb-quota-win-sep" aria-hidden="true">·</span>
+              )}
+              <span className={'wb-quota-win-quiet' + (isAgyWarnChip ? ' is-warn' : '')}>
+                {fallbackChipLabel}
+              </span>
+            </>
+          )}
+        </span>
+      </StatusItem>
+      {popOpen &&
+        popPos &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <LazyDialogSlot reset={LazyQuotaChipPopover.reset} onError={() => setPopOpen(false)}>
+            <LazyQuotaChipPopover
+              popRef={popRef}
+              popPos={popPos}
+              agentProgram={agentProgram}
+              agentName={agentName}
+              activeProvider={activeProvider}
+              hostId={hostId}
+              currentAgySid={activeProvider === 'agy' && !codex && 'session' in of ? of.session : undefined}
+              codex={codex}
+              shown={shown}
+              rawQuota={rawQuota}
+              globalSubs={globalSubsCache}
+              failed={failed}
+              at={at}
+              now={now}
+              lang={lang}
+              quotaMode={quotaMode}
+              setQuotaMode={setQuotaMode}
+              refreshing={refreshing}
+              refreshNow={refreshNow}
+              onRestartSession={onRestartSession}
+              onClose={() => setPopOpen(false)}
+            />
+          </LazyDialogSlot>,
+          document.body,
+        )}
+    </span>
+  )
+}
+
+type ActiveQuotaProvider = 'agy' | 'claude' | 'codex'
+const activeQuotaChipCounts = new Map<ActiveQuotaProvider, number>()
+let activeQuotaChipVer = 0
+const activeQuotaChipListeners = new Set<() => void>()
+const subscribeActiveQuotaChips = (fn: () => void) => {
+  activeQuotaChipListeners.add(fn)
+  return () => { activeQuotaChipListeners.delete(fn) }
+}
+const getActiveQuotaChipVer = () => activeQuotaChipVer
+function registerActiveQuotaChip(provider: ActiveQuotaProvider): () => void {
+  const bump = (d: number) => {
+    const n = (activeQuotaChipCounts.get(provider) ?? 0) + d
+    if (n > 0) activeQuotaChipCounts.set(provider, n)
+    else activeQuotaChipCounts.delete(provider)
+    activeQuotaChipVer++
+    for (const fn of activeQuotaChipListeners) fn()
+  }
+  bump(1)
+  return () => bump(-1)
+}
+
+// Low-frequency module cache for global multi-platform subscription overview
+// shown in the workbench status bar when no single conversation is focused.
+// Performs at most one GET /api/subscriptions on first mount (TTL 5m) and
+// listens to onSubscriptionQuotaSync — never runs background polling timers.
+const GLOBAL_SUBS_CACHE_TTL_MS = 5 * 60_000
+let globalSubsCache: SubscriptionItem[] | null = null
+let globalSubsFetchedAt = 0
+let globalSubsVersion = 0
+let globalSubsInFlight: Promise<void> | null = null
+const globalSubsListeners = new Set<() => void>()
+
+function notifyGlobalSubs() {
+  globalSubsVersion++
+  for (const fn of globalSubsListeners) fn()
+}
+
+function subscribeGlobalSubs(fn: () => void): () => void {
+  globalSubsListeners.add(fn)
+  return () => {
+    globalSubsListeners.delete(fn)
+  }
+}
+
+function getGlobalSubsVersion(): number {
+  return globalSubsVersion
+}
+
+onAuthChange(() => {
+  globalSubsCache = null
+  globalSubsFetchedAt = 0
+  globalSubsInFlight = null
+  notifyGlobalSubs()
+})
+
+onSubscriptionQuotaSync((ev) => {
+  if (!globalSubsCache || globalSubsCache.length === 0) return
+  let changed = false
+  const evAcct = (ev.quota.account ?? '').trim().toLowerCase()
+  const next = globalSubsCache.map((item) => {
+    if (item.provider !== ev.provider) return item
+    if (ev.host_id > 0 && item.host_id !== ev.host_id && !item.hosts?.some((h) => h.host_id === ev.host_id)) {
+      return item
+    }
+    const itemAcct = (item.quota.account || item.account_label || '').trim().toLowerCase()
+    if (evAcct && itemAcct && evAcct !== itemAcct) return item
+    if (ev.updated_at > 0 && item.updated_at > ev.updated_at) return item
+    changed = true
+    return {
+      ...item,
+      updated_at: Math.max(item.updated_at || 0, ev.updated_at || 0),
+      quota: {
+        ...item.quota,
+        known: ev.quota.known,
+        plan: ev.quota.plan ?? item.quota.plan,
+        account: ev.quota.account ?? item.quota.account,
+        remaining_credits: ev.quota.remaining_credits ?? item.quota.remaining_credits,
+        five_hour: ev.quota.five_hour ?? item.quota.five_hour,
+        weekly: ev.quota.weekly ?? item.quota.weekly,
+        groups: ev.quota.groups ?? item.quota.groups,
+        updated_at: ev.quota.updated_at ?? ev.updated_at ?? item.quota.updated_at,
+      },
+    }
+  })
+  if (changed) {
+    globalSubsCache = next
+    notifyGlobalSubs()
+  }
+})
+
+onSubscriptionQuotaInvalidate(() => {
+  globalSubsFetchedAt = 0
+})
+
+function ensureGlobalSubsFetched() {
+  if (globalSubsInFlight) return
+  if (globalSubsCache !== null && Date.now() - globalSubsFetchedAt < GLOBAL_SUBS_CACHE_TTL_MS) return
+  const account = authGen()
+  const p = api<SubscriptionsListResponse>('GET', '/api/subscriptions', undefined, { timeoutMs: 10000 })
+    .then(
+      (res) => {
+        if (authGen() !== account) return
+        globalSubsCache = Array.isArray(res.items) ? res.items : []
+        globalSubsFetchedAt = Date.now()
+        notifyGlobalSubs()
+      },
+      () => {
+        if (authGen() !== account) return
+        globalSubsFetchedAt = Date.now()
+      },
+    )
+    .finally(() => {
+      if (globalSubsInFlight === p) globalSubsInFlight = null
+    })
+  globalSubsInFlight = p
+}
+
+export function useCachedSubscriptions(enabled: boolean): readonly SubscriptionItem[] {
+  useSyncExternalStore(subscribeGlobalSubs, getGlobalSubsVersion, getGlobalSubsVersion)
+  useEffect(() => {
+    if (enabled) ensureGlobalSubsFetched()
+  }, [enabled])
+  return globalSubsCache ?? []
+}
+
+const PROVIDER_ORDER = ['claude', 'codex', 'agy', 'devin']
+
+function globalProviderName(provider: string): string {
+  switch (provider) {
+    case 'claude':
+      return 'Claude'
+    case 'codex':
+      return 'Codex'
+    case 'agy':
+      return 'Antigravity'
+    case 'devin':
+      return 'Devin'
+    default:
+      return provider ? provider.charAt(0).toUpperCase() + provider.slice(1) : ''
+  }
+}
+
+type GlobalWinKind = 'five_hour' | 'daily' | 'weekly' | 'monthly'
+
+interface GlobalWinSummary {
+  kind: GlobalWinKind
+  nameKey: I18nKey
+  used: number
+  pct: number
+  remainingPct: number
+  isExpired: boolean
+  end: number
+  tone: '' | 'warn' | 'danger'
+  usedText: string
+  remainingText: string
+  resetText: string
+  groupName?: string
+}
+
+interface GlobalPlatformSummary {
+  provider: string
+  label: string
+  plan?: string
+  primary: GlobalWinSummary
+  windows: GlobalWinSummary[]
+  tone: '' | 'warn' | 'danger'
+}
+
+function pickSubItemWindows(item: SubscriptionItem, nowSec: number): GlobalWinSummary[] {
+  const q = item.quota
+  if (!q?.known) return []
+  const groups = q.groups
+  const multiGroup = (groups?.length ?? 0) > 1
+  const pickFromGroups = (pick: (g: NonNullable<typeof groups>[number]) => SubQuotaWindow | undefined) => {
+    const win = pickMostUsedQuotaWindow(groups, pick, nowSec)
+    if (!win) return undefined
+    const gName = groups?.find((g) => pick(g) === win)?.name
+    return { window: win, groupName: multiGroup ? gName : undefined }
+  }
+  const five = q.five_hour ? { window: q.five_hour, groupName: undefined } : pickFromGroups((g) => g.five_hour)
+  const daily = q.daily ? { window: q.daily, groupName: undefined } : undefined
+  const weekly = q.weekly ? { window: q.weekly, groupName: undefined } : pickFromGroups((g) => g.weekly)
+  const monthly = q.monthly ? { window: q.monthly, groupName: undefined } : undefined
+
+  const specs: readonly [GlobalWinKind, I18nKey, I18nKey, I18nKey, I18nKey, { window: SubQuotaWindow; groupName?: string } | undefined][] = [
+    ['five_hour', 'quota.fiveHour', 'wb.quotaUsedFiveHour', 'wb.quotaRemainingFiveHour', 'wb.quotaResetFiveHour', five],
+    ['daily', 'quota.daily', 'wb.quotaUsedDaily', 'wb.quotaRemainingDaily', 'wb.quotaResetDaily', daily],
+    ['weekly', 'quota.weekly', 'wb.quotaUsedWeekly', 'wb.quotaRemainingWeekly', 'wb.quotaResetWeekly', weekly],
+    ['monthly', 'quota.monthly', 'wb.quotaUsedMonthly', 'wb.quotaRemainingMonthly', 'wb.quotaResetMonthly', monthly],
+  ]
+
+  const out: GlobalWinSummary[] = []
+  for (const [kind, nameKey, usedKey, remKey, resetKey, picked] of specs) {
+    if (!picked) continue
+    const w = picked.window
+    const isExpired = w.resets_at > 0 && w.resets_at <= nowSec
+    const used = isExpired ? 0 : Math.max(0, Math.min(100, w.used))
+    const pct = Math.round(used)
+    const remainingPct = isExpired ? 100 : Math.max(0, Math.min(100, 100 - pct))
+    const tone: '' | 'warn' | 'danger' = isExpired ? '' : used >= 95 ? 'danger' : used >= 80 ? 'warn' : ''
+    const usedText = isExpired ? t(resetKey) : t(usedKey, { n: pct })
+    const remainingText = t(remKey, { n: remainingPct })
+    const resetText = !isExpired && w.resets_at > nowSec ? t('wb.quotaResetsIn', { d: untilShort(w.resets_at - nowSec) }) : ''
+    out.push({
+      kind,
+      nameKey,
+      used,
+      pct,
+      remainingPct,
+      isExpired,
+      end: w.resets_at,
+      tone,
+      usedText,
+      remainingText,
+      resetText,
+      groupName: picked.groupName,
+    })
+  }
+  return out
+}
+
+export function GlobalQuotaOverviewChip({ compact = false }: { compact?: boolean } = {}) {
+  useRedraw(60000)
+  const [quotaMode, setQuotaMode] = useQuotaDisplayMode()
+  const ver = useSyncExternalStore(subscribeGlobalSubs, getGlobalSubsVersion, getGlobalSubsVersion)
+  const activeChipVer = useSyncExternalStore(subscribeActiveQuotaChips, getActiveQuotaChipVer, getActiveQuotaChipVer)
+  const [popOpen, setPopOpen] = useState(false)
+  const [popPos, setPopPos] = useState<{ left: number; bottom: number } | null>(null)
+  const [winW, setWinW] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 1440))
+  const wrapRef = useRef<HTMLSpanElement>(null)
+  const popRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    ensureGlobalSubsFetched()
+    if (typeof document === 'undefined' || typeof window === 'undefined') return
+    const onVis = () => {
+      if (!document.hidden) ensureGlobalSubsFetched()
+    }
+    const onResize = () => setWinW(window.innerWidth)
+    document.addEventListener('visibilitychange', onVis)
+    window.addEventListener('resize', onResize)
+    return () => {
+      document.removeEventListener('visibilitychange', onVis)
+      window.removeEventListener('resize', onResize)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (popOpen) ensureGlobalSubsFetched()
+  }, [popOpen])
+
+  useLayoutEffect(() => {
+    if (!popOpen) {
+      setPopPos(null)
+      return
+    }
+    setPopPos(computeQuotaPopPos(wrapRef.current))
+  }, [popOpen])
+
+  useEffect(() => {
+    if (!popOpen) return
+    const onDown = (e: PointerEvent) => {
+      const tgt = e.target instanceof Node ? e.target : null
+      if (tgt && (wrapRef.current?.contains(tgt) || popRef.current?.contains(tgt))) return
+      setPopOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPopOpen(false)
+    }
+    const onResize = () => setPopOpen(false)
+    document.addEventListener('pointerdown', onDown, true)
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('resize', onResize)
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true)
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('resize', onResize)
+    }
+  }, [popOpen])
+
+  const nowSec = Date.now() / 1000
+  const platforms = useMemo((): GlobalPlatformSummary[] => {
+    void ver
+    const items = globalSubsCache
+    if (!items || items.length === 0) return []
+    const byProvider = new Map<string, { plan?: string; winsByKind: Map<GlobalWinKind, GlobalWinSummary> }>()
+    for (const item of items) {
+      if (item.hidden || !item.quota?.known) continue
+      const wins = pickSubItemWindows(item, nowSec)
+      if (wins.length === 0) continue
+      let bucket = byProvider.get(item.provider)
+      if (!bucket) {
+        bucket = { plan: item.plan || item.quota.plan, winsByKind: new Map() }
+        byProvider.set(item.provider, bucket)
+      } else if (!bucket.plan && (item.plan || item.quota.plan)) {
+        bucket.plan = item.plan || item.quota.plan
+      }
+      for (const w of wins) {
+        const prev = bucket.winsByKind.get(w.kind)
+        if (!prev || w.used > prev.used || (w.used === prev.used && !w.isExpired && prev.isExpired)) {
+          bucket.winsByKind.set(w.kind, w)
+        }
+      }
+    }
+
+    const order: GlobalWinKind[] = ['five_hour', 'daily', 'weekly', 'monthly']
+    const list: GlobalPlatformSummary[] = []
+    for (const [provider, bucket] of byProvider) {
+      const windows = order.map((k) => bucket.winsByKind.get(k)).filter((w): w is GlobalWinSummary => !!w)
+      if (windows.length === 0) continue
+      const primary = windows.reduce((worst, cur) => (cur.used > worst.used ? cur : worst), windows[0])
+      const tone: '' | 'warn' | 'danger' = windows.some((w) => w.tone === 'danger')
+        ? 'danger'
+        : windows.some((w) => w.tone === 'warn')
+          ? 'warn'
+          : ''
+      list.push({
+        provider,
+        label: globalProviderName(provider),
+        plan: bucket.plan,
+        primary,
+        windows,
+        tone,
+      })
+    }
+
+    list.sort((a, b) => {
+      const ia = PROVIDER_ORDER.indexOf(a.provider)
+      const ib = PROVIDER_ORDER.indexOf(b.provider)
+      if (ia !== -1 && ib !== -1) return ia - ib
+      if (ia !== -1) return -1
+      if (ib !== -1) return 1
+      return a.provider.localeCompare(b.provider)
+    })
+    return list
+  }, [ver, nowSec])
+
+  const shownPlatforms = useMemo(() => {
+    void activeChipVer
+    if (!compact) return platforms
+    return platforms.filter((p) => (activeQuotaChipCounts.get(p.provider as ActiveQuotaProvider) ?? 0) === 0)
+  }, [compact, platforms, activeChipVer])
+
+  if (shownPlatforms.length === 0) return null
+
+  const maxSlots = compact ? (winW < 1120 ? 2 : 3) : winW < 1040 ? 3 : shownPlatforms.length
+  const providerSelection = selectVisibleStatusProviders(
+    shownPlatforms.map((p) => ({ ...p, usedPct: p.primary.used, limited: p.primary.used >= 100 })),
+    maxSlots,
+  )
+
+  const overallTone: '' | 'warn' | 'danger' = shownPlatforms.some((p) => p.tone === 'danger')
+    ? 'danger'
+    : shownPlatforms.some((p) => p.tone === 'warn')
+      ? 'warn'
+      : ''
+
+  const ariaSummary = shownPlatforms
+    .map((p) => {
+      const fmt = formatQuotaPercent(p.primary.used, quotaMode, { limited: p.primary.used >= 100 })
+      const modeText = quotaMode === 'remaining' ? p.primary.remainingText : p.primary.usedText
+      const tail = p.primary.resetText ? `${modeText} · ${p.primary.resetText}` : modeText
+      return `${p.label} ${fmt.text} (${tail})`
+    })
+    .join(' · ')
+
+  const title = [
+    t('wb.quotaOverviewTitle'),
+    ...shownPlatforms.map((p) => {
+      const parts = p.windows.map((w) => {
+        const primaryStr = quotaMode === 'remaining' ? w.remainingText : w.usedText
+        return w.resetText ? `${t(w.nameKey)} ${primaryStr} · ${w.resetText}` : `${t(w.nameKey)} ${primaryStr}`
+      })
+      return `${p.label}${t('wb.quotaSep')}${parts.join(' / ')}`
+    }),
+  ].join('\n')
+
+  return (
+    <span className="wb-quota-wrap" ref={wrapRef}>
+      <StatusItem title={title} ariaLabel={ariaSummary} onClick={() => setPopOpen((v) => !v)}>
+        <span className={'wb-quota wb-quota-overview' + (compact ? ' is-compact' : '') + (overallTone ? ' is-' + overallTone : '')}>
+          {providerSelection.visible.map((p, idx) => {
+            const fmt = formatQuotaPercent(p.primary.used, quotaMode, { limited: p.primary.used >= 100 })
+            const shortLabel = compact && p.provider === 'agy' ? 'AGY' : p.label
+            return (
+              <Fragment key={p.provider}>
+                {idx > 0 && <span className="wb-quota-win-sep" aria-hidden="true">·</span>}
+                <span className={'wb-quota-ov-item' + (p.tone ? ' is-' + p.tone : '')}>
+                  <span className="wb-quota-ico" aria-hidden="true">
+                    <AgentIcon program={providerIconProgram(p.provider)} size={12} bare />
+                  </span>
+                  <span className="wb-quota-ov-name">{shortLabel}</span>
+                  <span className="wb-quota-ov-pct">{fmt.text}</span>
+                </span>
+              </Fragment>
+            )
+          })}
+          {providerSelection.overflowCount > 0 && (
+            <span
+              className="wb-quota-ov-more"
+              aria-label={t('quota.moreProvidersLabel', { n: providerSelection.overflowCount })}
+            >
+              {t('quota.moreProviders', { n: providerSelection.overflowCount })}
+            </span>
+          )}
+        </span>
+      </StatusItem>
+      {popOpen &&
+        popPos &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <LazyDialogSlot reset={LazyGlobalQuotaOverviewPopover.reset} onError={() => setPopOpen(false)}>
+            <LazyGlobalQuotaOverviewPopover
+              popRef={popRef}
+              popPos={popPos}
+              platforms={platforms}
+              nowSec={nowSec}
+              quotaMode={quotaMode}
+              setQuotaMode={setQuotaMode}
+              onClose={() => setPopOpen(false)}
+            />
+          </LazyDialogSlot>,
+          document.body,
+        )}
+    </span>
   )
 }
 
@@ -8165,18 +10188,74 @@ function useUpstream(
   return fallback.hit ? fallback.up : null
 }
 
-// What the pane in front says on the workbench's status bar: its branch,
+// What the pane in front says on the workbench's status bar: its cwd, branch,
 // where its requests go, the subscription's quota.
-function StatusFacts({ runsRef, of, meta, bind, gen, agentStatus, via, auth, quota }: { runsRef?: (el: HTMLElement | null) => void; of?: string; meta?: ConvoMeta; bind?: ConvoBind; gen?: number; agentStatus?: string; via?: string; auth?: string; quota?: QuotaOf }) {
+function StatusFacts({ runsRef, of, meta, bind, gen, agentStatus, cwd, fallbackBranch, via, auth, quota, onRestartSession }: { runsRef?: (el: HTMLElement | null) => void; of?: string; meta?: ConvoMeta; bind?: ConvoBind; gen?: number; agentStatus?: string; cwd?: string; fallbackBranch?: string; via?: string; auth?: string; quota?: QuotaOf; onRestartSession?: () => void }) {
   const where = via || (auth === 'bedrock' ? 'Amazon Bedrock' : auth === 'vertex' ? 'Google Vertex AI' : '')
-  const up = useUpstream(of, meta?.branch, bind, gen, agentStatus)
+  const branch = meta?.branch || fallbackBranch
+  const up = useUpstream(of, branch, bind, gen, agentStatus)
   const ab = up ? [up.ahead ? '↑' + up.ahead : '', up.behind ? '↓' + up.behind : ''].filter(Boolean).join(' ') : ''
+  const [copiedCwd, setCopiedCwd] = useState(false)
+  const copiedCwdTimer = useRef<number | null>(null)
+  useEffect(() => {
+    setCopiedCwd(false)
+    if (copiedCwdTimer.current !== null) {
+      window.clearTimeout(copiedCwdTimer.current)
+      copiedCwdTimer.current = null
+    }
+    return () => {
+      if (copiedCwdTimer.current !== null) {
+        window.clearTimeout(copiedCwdTimer.current)
+        copiedCwdTimer.current = null
+      }
+    }
+  }, [cwd])
+  const shortCwd = useMemo(() => {
+    if (!cwd) return ''
+    const cleaned = cwd.replace(/\/+$/, '') || '/'
+    const homeMatch = /^\/(?:home|Users)\/[^/]+(\/.*)?$/.exec(cleaned)
+    const display = homeMatch ? '~' + (homeMatch[1] ?? '') : cleaned
+    const parts = display.split('/').filter(Boolean)
+    if (parts.length <= 3) return display
+    return (display.startsWith('~') ? '~/…/' : '…/') + parts.slice(-2).join('/')
+  }, [cwd])
+  const copyCwdNow = () => {
+    if (!cwd) return
+    void copyText(cwd).then((ok) => {
+      if (!ok) return
+      setCopiedCwd(true)
+      if (copiedCwdTimer.current !== null) window.clearTimeout(copiedCwdTimer.current)
+      copiedCwdTimer.current = window.setTimeout(() => {
+        copiedCwdTimer.current = null
+        setCopiedCwd(false)
+      }, 1500)
+    })
+  }
   return (
     <>
-      {meta?.branch && (
-        <StatusItem title={t('convo.branch', { b: meta.branch }) + (ab && up ? ' · ' + [up.ahead ? t('card.ahead', { n: up.ahead }) : '', up.behind ? t('card.behind', { n: up.behind }) : ''].filter(Boolean).join(' ') + ' ' + up.upstream : '')}>
+      {cwd && (
+        <StatusItem
+          title={cwd}
+          ariaLabel={copiedCwd ? t('convo.copiedPath') : `${t('convo.copyCwdTitle')}: ${cwd}`}
+          onClick={copyCwdNow}
+        >
+          {copiedCwd ? (
+            <>
+              <Check size={12} aria-hidden="true" />
+              <span className="wb-status-cwd">{t('convo.copiedPath')}</span>
+            </>
+          ) : (
+            <>
+              <Folder size={12} aria-hidden="true" />
+              <span className="wb-status-cwd">{shortCwd}</span>
+            </>
+          )}
+        </StatusItem>
+      )}
+      {branch && (
+        <StatusItem title={t('convo.branch', { b: branch }) + (ab && up ? ' · ' + [up.ahead ? t('card.ahead', { n: up.ahead }) : '', up.behind ? t('card.behind', { n: up.behind }) : ''].filter(Boolean).join(' ') + ' ' + up.upstream : '')}>
           <GitBranch size={12} aria-hidden="true" />
-          <span className="wb-status-branch">{meta.branch}</span>
+          <span className="wb-status-branch">{branch}</span>
           {ab && <span className="wb-status-ab">{ab}</span>}
         </StatusItem>
       )}
@@ -8190,7 +10269,7 @@ function StatusFacts({ runsRef, of, meta, bind, gen, agentStatus, via, auth, quo
           <span className="wb-via">{t('convo.via', { host: where })}</span>
         </StatusItem>
       )}
-      {quota && <QuotaChip key={'codex' in quota ? 'codex' : quota.sid + ' ' + quota.session} of={quota} />}
+      {quota && <QuotaChip key={'codex' in quota ? 'codex' : quota.sid + ' ' + quota.session} of={quota} onRestartSession={onRestartSession} />}
     </>
   )
 }
@@ -9280,10 +11359,7 @@ function SidebarRowTip({
           )}
           {(tipRow.sessionGroup || tipSince) && (() => {
             const rawGroup = tipRow.sessionGroup || tipRow.program || ''
-            const tipGroupText =
-              tipRow.mux && rawGroup.endsWith(` · ${tipRow.mux}`)
-                ? rawGroup.slice(0, -(tipRow.mux.length + 3))
-                : rawGroup
+            const tipGroupText = stripTrailingMuxSuffix(rawGroup, tipRow.mux).stripped
             return (
               <div className="convo-row-tip-row">
                 <Server size={12} aria-hidden="true" />
@@ -10287,15 +12363,18 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
                 ) : (
                   <SquareTerminal size={14} className="convo-list-gic" aria-hidden="true" />
                 )}
-                {g.kind === 'session' && g.mux && label.endsWith(` · ${g.mux}`) ? (
-                  <>
-                    <span className="convo-list-gname mux-name">{label.slice(0, -(g.mux.length + 3))}</span>
-                    <span className="sr-only">, </span>
-                    <MuxBadge kind={g.mux} size={12} className="convo-list-gmux" />
-                  </>
-                ) : (
-                  <span className="convo-list-gname mux-name">{label}</span>
-                )}
+                {(() => {
+                  const stripped = g.kind === 'session' ? stripTrailingMuxSuffix(label, g.mux) : { stripped: label, matched: false }
+                  return stripped.matched && g.mux ? (
+                    <>
+                      <span className="convo-list-gname mux-name">{stripped.stripped}</span>
+                      <span className="sr-only">, </span>
+                      <MuxBadge kind={g.mux} size={12} className="convo-list-gmux" />
+                    </>
+                  ) : (
+                    <span className="convo-list-gname mux-name">{label}</span>
+                  )
+                })()}
                 <span className="convo-list-gcount">{g.headerCount}</span>
                 <span className="convo-list-gend">
                   {collapsedDot && <span className={'convo-list-gdot is-' + collapsedDot} aria-hidden="true" />}
@@ -10912,6 +12991,9 @@ export function AgentSidePane({
   hasConversation = false,
   onShownChange,
   empty,
+  sidebarHeader,
+  customBody,
+  isInboxView = false,
 }: {
   rows: ConvoListRow[]
   query: string
@@ -10920,11 +13002,14 @@ export function AgentSidePane({
   hasConversation?: boolean
   onShownChange?: (shown: boolean) => void
   empty?: ReactNode
+  sidebarHeader?: ReactNode
+  customBody?: ReactNode
+  isInboxView?: boolean
 }) {
   const anchorEl = useRef<HTMLSpanElement>(null)
   const sideEl = useRef<HTMLElement>(null)
-  const [sideW, setSideW] = useState(() => Number(local.get(SIDE_W_KEY)) || SIDE_W)
-  const [folded, setFoldedState] = useState(() => local.get(SIDE_KEY) === '0')
+  const [sideW, setSideW] = useState(readConvoSideWidth)
+  const [folded, setFoldedState] = useState(readConvoSideFolded)
   const [wide, setWide] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= SIDE_MIN : true))
   const [viewW, setViewW] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : SIDE_MIN))
   const [searchAsked, setSearchAsked] = useState(0)
@@ -10947,9 +13032,9 @@ export function AgentSidePane({
 
   useEffect(() => {
     const sync = () => {
-      const nextW = Number(local.get(SIDE_W_KEY)) || SIDE_W
+      const nextW = readConvoSideWidth()
       setSideW((curW) => (curW === nextW ? curW : nextW))
-      const nextF = local.get(SIDE_KEY) === '0'
+      const nextF = readConvoSideFolded()
       setFoldedState((curF) => (curF === nextF ? curF : nextF))
     }
     sync()
@@ -11031,10 +13116,8 @@ export function AgentSidePane({
   const keepSideW = (w: number) => {
     const v = sideWidthOf(w, viewW || SIDE_MIN)
     setSideW(v)
-    if (v === SIDE_W) local.remove(SIDE_W_KEY)
-    else local.set(SIDE_W_KEY, String(v))
     if (sideEl.current) sideEl.current.style.width = v + 'px'
-    window.dispatchEvent(new Event(SIDE_CHANGE_EVENT))
+    writeConvoSideWidth(v)
     return v
   }
   const drag = useRef<{ id: number; x: number; w: number; to: number; frame: number } | null>(null)
@@ -11103,8 +13186,11 @@ export function AgentSidePane({
       <span ref={anchorEl} hidden />
       {sideShown && (
         <>
-          <nav className="convo-side" aria-label={t('convo.agents')} style={{ width: sideWidth }} ref={sideEl}>
-            <AgentList rows={rows} menus query={query} onQuery={onQuery} search={searchAsked} onSearchLeft={handleSearchLeft} hint={!isTouchOnly} compact showNew empty={empty} openTaskIds={openTaskIds} />
+          <nav className={'convo-side' + (isInboxView ? ' is-inbox' : '')} aria-label={t('convo.agents')} style={{ width: sideWidth }} ref={sideEl}>
+            {sidebarHeader}
+            {customBody ?? (
+              <AgentList rows={rows} menus query={query} onQuery={onQuery} search={searchAsked} onSearchLeft={handleSearchLeft} hint={!isTouchOnly} compact showNew empty={empty} openTaskIds={openTaskIds} />
+            )}
           </nav>
           <div
             className="convo-side-grip"
@@ -11164,7 +13250,19 @@ export function AgentSidePane({
 // line (how far, what now) that opens to all of it. Folded at first on
 // every screen: the line says what is under way; the thread keeps the room.
 // fold: a question is being answered over it: one line, unless opened then.
-function Tasks({ tasks, fold, open: openProp, onOpenChange }: { tasks: ConvoTask[]; fold?: boolean; open?: boolean; onOpenChange?: (open: boolean) => void }) {
+function Tasks({
+  tasks,
+  fold,
+  activeWorking = true,
+  open: openProp,
+  onOpenChange,
+}: {
+  tasks: ConvoTask[]
+  fold?: boolean
+  activeWorking?: boolean
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
+}) {
   const [opened, setOpened] = useState(false)
   const [asked, setAsked] = useState<boolean | null>(null) // (chosen while folded for a question)
   useEffect(() => setAsked(null), [fold])
@@ -11179,7 +13277,7 @@ function Tasks({ tasks, fold, open: openProp, onOpenChange }: { tasks: ConvoTask
   }
   const done = tasks.filter((x) => x.status === 'completed').length
   if (done === tasks.length) return null
-  const summary = formatTasksSummary(tasks, open, t)
+  const summary = formatTasksSummary(tasks, open, t, activeWorking)
   return (
     <div className="convo-tasks" data-strip-expanded={open ? '1' : undefined}>
       <button type="button" className="convo-tasks-head" aria-expanded={open} onClick={() => setOpen(!open)}>
@@ -11196,7 +13294,7 @@ function Tasks({ tasks, fold, open: openProp, onOpenChange }: { tasks: ConvoTask
               {x.subject}
               {/* (Its state is in its look: said in words too; the one under way, to all.) */}
               {x.status === 'in_progress' ? (
-                <span className="convo-tasks-now">{' · ' + t('convo.taskDoing')}</span>
+                <span className="convo-tasks-now">{' · ' + t(activeWorking ? 'convo.taskDoing' : 'convo.taskPaused')}</span>
               ) : (
                 <span className="sr-only">{' · ' + t(x.status === 'completed' ? 'convo.taskDone' : 'convo.taskTodo')}</span>
               )}
@@ -11210,13 +13308,13 @@ function Tasks({ tasks, fold, open: openProp, onOpenChange }: { tasks: ConvoTask
 
 // A notice with a command's output in it: each of its parts in turn, what
 // it printed as a terminal shows it, any words as a notice's.
-function NoteParts({ e, onCopy }: { e: ConvoEntry; onCopy: (s: string) => void }) {
+function NoteParts({ e, onCopy, onDraft }: { e: ConvoEntry; onCopy: (s: string) => void; onDraft?: (text: string) => void }) {
   // (One element for the one item: the list's places are counted by them.)
   return (
     <div className="convo-note-parts">
       {e.parts.map((p, i) =>
         p.shell ? (
-          <ShellOut key={i} sh={p.shell} onCopy={onCopy} />
+          <ShellOut key={i} sh={p.shell} onCopy={onCopy} onDraft={onDraft} />
         ) : p.text?.trim() ? (
           <p key={i} className="convo-note">
             {p.text}
@@ -11230,7 +13328,7 @@ function NoteParts({ e, onCopy }: { e: ConvoEntry; onCopy: (s: string) => void }
 // What a "!" command printed: as a tool's output is shown (the terminal's
 // letters, a long one by its start and end, all of it on a tap), what it
 // wrote to stderr under it.
-function ShellOut({ sh, onCopy }: { sh: ConvoShell; onCopy: (s: string) => void }) {
+function ShellOut({ sh, onCopy, onDraft }: { sh: ConvoShell; onCopy: (s: string) => void; onDraft?: (text: string) => void }) {
   const [full, setFull] = useState(false)
   const head = sh.out ?? ''
   const tail = sh.out_tail
@@ -11310,6 +13408,26 @@ function ShellOut({ sh, onCopy }: { sh: ConvoShell; onCopy: (s: string) => void 
       {sh.exit_code !== undefined && sh.exit_code !== 0 && (
         <p className="convo-shell-code">
           <span className="convo-failed">{t('convo.exitCode', { n: String(sh.exit_code) })}</span>
+          {onDraft && (
+            <button
+              type="button"
+              className="link-btn convo-shell-fix-btn"
+              title={t('convo.shell.draftFixTitle')}
+              onClick={() =>
+                onDraft(
+                  buildFailureFixDraft({
+                    cmd: '',
+                    exitCode: sh.exit_code!,
+                    stdout: [sh.out, sh.out_tail].filter(Boolean).join('\n'),
+                    stderr: sh.err,
+                  }),
+                )
+              }
+            >
+              <Wrench size={12} aria-hidden="true" />
+              <span>{t('convo.shell.draftFix')}</span>
+            </button>
+          )}
         </p>
       )}
       {!full && (over || outSlice?.truncated || errSlice?.truncated) && (
@@ -11376,6 +13494,8 @@ const ListItem = memo(
     canFork,
     onToggle,
     onShow,
+    onDraft,
+    turnKey,
     summaryOpen,
     summaryKey,
     onToggleSummary,
@@ -11386,20 +13506,22 @@ const ListItem = memo(
     open: boolean
     canFork?: boolean
     onToggle: (key: string, open: boolean) => void
-    onShow: (key: string, path?: string) => void
+    onShow?: (key: string, path?: string) => void
+    onDraft?: (text: string) => void
+    turnKey?: string
     summaryOpen?: boolean
     summaryKey?: string
     onToggleSummary?: (key: string, open: boolean) => void
   }) {
     switch (it.kind) {
       case 'user':
-        return it.bang ? <BangUserTurn e={it.e} bang={it.bang} canFork={canFork} onCopy={copy} /> : <UserTurn e={it.e} canFork={canFork} onCopy={copy} />
+        return it.bang ? <BangUserTurn e={it.e} bang={it.bang} canFork={canFork} onCopy={copy} onDraft={onDraft} /> : <UserTurn e={it.e} canFork={canFork} onCopy={copy} />
       case 'note': {
         const p = it.e.parts[0]
         if (p?.event) return <EventNote ev={p.event} idle={it.idle} sum={sum} summaryOpen={summaryOpen} summaryKey={summaryKey} onToggleSummary={onToggleSummary} />
         // (Retries next to each other: on the first's line, the last's.)
         if (p?.trouble) return <TroubleNote key={troubleKey(p.trouble)} t={(it.last ?? it.e).parts[0]?.trouble ?? p.trouble} />
-        if (it.e.parts.some((x) => x.shell)) return <NoteParts e={it.e} onCopy={copy} />
+        if (it.e.parts.some((x) => x.shell)) return <NoteParts e={it.e} onCopy={copy} onDraft={onDraft} />
         return <p className="convo-note">{noteText(it.e)}</p>
       }
       case 'summary':
@@ -11418,9 +13540,9 @@ const ListItem = memo(
           />
         )
       case 'answer':
-        return <Answer it={it} onCopy={copy} onShow={onShow} />
+        return <Answer it={it} onCopy={copy} onShow={onShow && onShow !== noShow ? onShow : undefined} />
       case 'turnFooter':
-        return <TurnFooter it={it} onShow={onShow} />
+        return <TurnFooter it={it} onShow={onShow && onShow !== noShow ? onShow : undefined} />
       case 'text':
         return (
           <div className={'convo-md convo-mid' + (brief(it.text) ? ' is-brief' : '')}>
@@ -11429,7 +13551,7 @@ const ListItem = memo(
           </div>
         )
       case 'work':
-        return <Work it={it} open={open} onToggle={onToggle} onCopy={copy} />
+        return <Work it={it} open={open} onToggle={onToggle} onCopy={copy} onShow={onShow && onShow !== noShow ? onShow : undefined} onDraft={onDraft} turnKey={turnKey} />
       case 'gone':
         return <Gone it={it} copy={copy} />
     }
@@ -11440,6 +13562,8 @@ const ListItem = memo(
     a.canFork === b.canFork &&
     a.onToggle === b.onToggle &&
     a.onShow === b.onShow &&
+    a.onDraft === b.onDraft &&
+    a.turnKey === b.turnKey &&
     a.sum === b.sum &&
     a.summaryOpen === b.summaryOpen &&
     a.summaryKey === b.summaryKey &&
@@ -11492,6 +13616,8 @@ const troubleKey = (tr: ConvoTrouble) => [tr.kind, tr.name ?? '', tr.status ?? '
 
 function TroubleNote({ t: tr }: { t: ConvoTrouble }) {
   const [open, setOpen] = useState(false)
+  const agySwitch = useContext(AgySwitchCtx)
+  const showAgySwitch = Boolean(agySwitch && isAgyQuotaLimitTrouble(tr))
   const said = (tr.text ?? '').trim()
   let head: string
   switch (tr.kind) {
@@ -11531,10 +13657,30 @@ function TroubleNote({ t: tr }: { t: ConvoTrouble }) {
             {tr.cut && <span className="convo-trouble-cut">{t('convo.trouble.cut.more')}</span>}
           </p>
         )}
-        {said && (
-          <button type="button" className="link-btn" aria-expanded={open} onClick={() => setOpen(!open)}>
-            {t(open ? 'convo.trouble.less' : 'convo.trouble.more')}
-          </button>
+        {(said || showAgySwitch) && (
+          <div className="convo-trouble-acts">
+            {showAgySwitch && agySwitch && (
+              <button
+                type="button"
+                className="convo-trouble-switch-btn"
+                onClick={() =>
+                  openAgyAccountSwitchModal({
+                    hostId: agySwitch.hostId,
+                    hostName: agySwitch.hostName,
+                    currentAgySid: agySwitch.agySid,
+                  })
+                }
+              >
+                <ArrowLeftRight size={12} aria-hidden="true" />
+                <span>{t('agySwitch.switchAction')}</span>
+              </button>
+            )}
+            {said && (
+              <button type="button" className="link-btn" aria-expanded={open} onClick={() => setOpen(!open)}>
+                {t(open ? 'convo.trouble.less' : 'convo.trouble.more')}
+              </button>
+            )}
+          </div>
         )}
       </div>
     </div>
@@ -11652,6 +13798,7 @@ function EventNote({
 }) {
   const [open, setOpen] = useState(false)
   const showTerminal = useContext(ShowTerminal)
+  const agySwitch = useContext(AgySwitchCtx)
   if (ev.kind === 'peer') return <PeerNote ev={ev} />
   // What went on while the person was away; a goal set or judged; any other notice.
   if (ev.kind === 'recap' || ev.kind === 'goal' || ev.kind === 'notice') {
@@ -11708,6 +13855,24 @@ function EventNote({
         <div className="convo-trouble-body">
           <p className="convo-trouble-head">{head}</p>
           {ev.kind === 'limit_cancelled' && ev.text && <p className="convo-trouble-said">{ev.text}</p>}
+          {ev.kind === 'limit' && agySwitch && (
+            <div className="convo-trouble-acts">
+              <button
+                type="button"
+                className="convo-trouble-switch-btn"
+                onClick={() =>
+                  openAgyAccountSwitchModal({
+                    hostId: agySwitch.hostId,
+                    hostName: agySwitch.hostName,
+                    currentAgySid: agySwitch.agySid,
+                  })
+                }
+              >
+                <ArrowLeftRight size={12} aria-hidden="true" />
+                <span>{t('agySwitch.switchAction')}</span>
+              </button>
+            </div>
+          )}
           {ev.kind === 'limit_wait' && showTerminal && (
             <button type="button" className="link-btn" onClick={showTerminal}>
               {t('convo.showTerminal')}
@@ -11854,26 +14019,54 @@ export function fullPath(p: string): string | null {
 function PathCode({ path, lines, text, copy = text }: { path: string; lines?: LineSpan; text: string; copy?: string }) {
   const acts = useContext(FileActsOf)!
   const copyOf = useContext(CopyOf)
+  const [ctx, setCtx] = useState<{ anchor: DOMRect; el: HTMLElement | null } | null>(null)
   const dir = path.endsWith('/')
   const at = lines ? ':' + lines.from + (lines.to > lines.from ? '-' + lines.to : '') : ''
+  const menuItems = (): MenuItem[] =>
+    [
+      { label: t('convo.path.copy'), icon: <Copy size={16} />, onSelect: () => copyOf?.(copy) },
+      !dir && previewable(path) ? { label: t(IMAGE_EXT.test(path) ? 'convo.path.view' : 'preview.item'), icon: IMAGE_EXT.test(path) ? <ImageIcon size={16} /> : <Eye size={16} />, onSelect: () => acts.view(path, undefined, lines) } : null,
+      { label: t('convo.path.reveal'), icon: <FolderOpen size={16} />, onSelect: () => acts.reveal(dir ? path.replace(/\/+$/, '') || '/' : path) },
+      dir ? null : { label: t('convo.path.download'), icon: <Download size={16} />, onSelect: () => acts.download(path) },
+    ].filter(Boolean) as MenuItem[]
   return (
-    <Menu
-      label={path + at}
-      heading={path + at}
-      items={() =>
-        [
-          { label: t('convo.path.copy'), icon: <Copy size={16} />, onSelect: () => copyOf?.(copy) },
-          !dir && previewable(path) ? { label: t(IMAGE_EXT.test(path) ? 'convo.path.view' : 'preview.item'), icon: IMAGE_EXT.test(path) ? <ImageIcon size={16} /> : <Eye size={16} />, onSelect: () => acts.view(path, undefined, lines) } : null,
-          { label: t('convo.path.reveal'), icon: <FolderOpen size={16} />, onSelect: () => acts.reveal(dir ? path.replace(/\/+$/, '') || '/' : path) },
-          dir ? null : { label: t('convo.path.download'), icon: <Download size={16} />, onSelect: () => acts.download(path) },
-        ].filter(Boolean) as MenuItem[]
-      }
-      button={(open, toggle) => (
-        <button type="button" className="md-path" aria-expanded={open} aria-haspopup="menu" onClick={toggle} title={t('convo.path.menu')}>
-          <code>{text}</code>
-        </button>
+    <>
+      <Menu
+        label={path + at}
+        heading={path + at}
+        items={menuItems}
+        button={(open, toggle) => (
+          <button
+            type="button"
+            className="md-path"
+            aria-expanded={open}
+            aria-haspopup="menu"
+            onClick={toggle}
+            onContextMenu={(e) => {
+              if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+              e.preventDefault()
+              e.stopPropagation()
+              setCtx({ anchor: new DOMRect(e.clientX, e.clientY, 0, 0), el: e.currentTarget })
+            }}
+            title={t('convo.path.menu')}
+          >
+            <code>{text}</code>
+          </button>
+        )}
+      />
+      {ctx && (
+        <MenuLayer
+          label={path + at}
+          heading={path + at}
+          anchor={ctx.anchor}
+          at="point"
+          sheet={false}
+          trigger={() => ctx.el}
+          items={menuItems()}
+          onClose={() => setCtx(null)}
+        />
       )}
-    />
+    </>
   )
 }
 const CopyOf = createContext<((s: string) => void) | undefined>(undefined)
@@ -11883,6 +14076,7 @@ const ForkAtOf = createContext<{ go: (e: ConvoEntry) => void; can: (e: ConvoEntr
 const RewindAtOf = createContext<{ idle: boolean; go: (e: ConvoEntry, text: string) => void; panel?: boolean } | undefined>(undefined)
 type ExpandLevel = 0 | 1 | 2
 const OpenAllOf = createContext<ExpandLevel>(0)
+const ConvoActiveOf = createContext<boolean>(true)
 const ClaudeBangOf = createContext<boolean>(false)
 
 // A file a step acted on: its whole path, and what can be done with it.
@@ -12083,7 +14277,7 @@ function SubPanel({ of, sub, parentAgent, depth, ancestors, live, nav, onOpen, o
             <SubReadOnlyHint.Provider value={cliNestedHint}>
             <WordsAsWritten.Provider value={true}>
             {list.map((it) => (
-              <ListItem key={itemKey(it)} it={it} copy={copy} open={it.kind === 'work' ? !!opened[it.key] : false} onToggle={toggle} onShow={noShow} />
+              <ListItem key={itemKey(it)} it={it} copy={copy} open={it.kind === 'work' ? !!opened[it.key] : false} onToggle={toggle} onShow={undefined} />
             ))}
             </WordsAsWritten.Provider>
             {report && (
@@ -12416,7 +14610,7 @@ function Gone({ it, copy }: { it: Extract<Item, { kind: 'gone' }>; copy: (s: str
       {open && (
         <div className="convo-gone-body">
           {inner.map((x) => (
-            <ListItem key={itemKey(x)} it={x} copy={copy} open={!!opened[itemKey(x)]} onToggle={toggle} onShow={noShow} />
+            <ListItem key={itemKey(x)} it={x} copy={copy} open={!!opened[itemKey(x)]} onToggle={toggle} onShow={undefined} />
           ))}
         </div>
       )}
@@ -12660,37 +14854,122 @@ function PicTile({ path, n, one, thumb, onOpen }: { path: string | null; n: numb
   )
 }
 
-function BangUserTurn({ e, bang, canFork, onCopy }: { e: ConvoEntry; bang: BangCardData; canFork?: boolean; onCopy: (s: string) => void }) {
+function shouldOpenTurnContextMenu(e: React.MouseEvent<HTMLElement>): boolean {
+  if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return false
+  if (e.defaultPrevented) return false
+  if (typeof window !== 'undefined' && window.getSelection()?.toString().trim()) return false
+  const tgt = e.target instanceof Element ? e.target : null
+  if (tgt?.closest('a[href], input, textarea, [contenteditable="true"]')) return false
+  return true
+}
+
+function buildMetaActItems({
+  copy,
+  fork,
+  rewind,
+}: {
+  copy?: () => void
+  fork?: () => void
+  rewind?: { disabled: boolean; panel?: boolean; onSelect: () => void }
+}): MenuItem[] {
+  const rewindLabel = rewind?.panel ? t('rewind.openPanel') : t('rewind.at')
+  const rewindHint = rewind
+    ? rewind.panel
+      ? rewind.disabled
+        ? t('rewind.openPanelOnlyIdle')
+        : t('rewind.openPanelHint')
+      : rewind.disabled
+        ? t('rewind.onlyIdle')
+        : t('rewind.atHint')
+    : ''
+  return [
+    copy ? { label: t('common.copy'), icon: <Copy size={16} />, onSelect: copy } : null,
+    fork ? { label: t('fork.at'), icon: <GitBranch size={16} />, hint: t('fork.atHint'), onSelect: fork } : null,
+    rewind ? { label: rewindLabel, icon: <RotateCcw size={16} />, hint: rewindHint, disabled: rewind.disabled, onSelect: rewind.onSelect } : null,
+  ].filter(Boolean) as MenuItem[]
+}
+
+function BangUserTurn({ e, bang, canFork, onCopy, onDraft }: { e: ConvoEntry; bang: BangCardData; canFork?: boolean; onCopy: (s: string) => void; onDraft?: (text: string) => void }) {
   const text = e.parts
     .filter((p) => p.kind === 'text')
     .map((p) => p.text)
     .join('\n')
   const forkAt = useContext(ForkAtOf)
   const rewindAt = useContext(RewindAtOf)
+  const [ctx, setCtx] = useState<{ anchor: DOMRect; el: HTMLElement | null } | null>(null)
   const allowFork = !!forkAt && !e.mid && !e.gone && !!e.id && (canFork !== undefined ? canFork : forkAt.can(e))
-  const metaActs = (
-    <MetaActs
-      copy={text ? () => onCopy(text) : undefined}
-      fork={allowFork ? () => forkAt.go(e) : undefined}
-      rewind={rewindAt && !e.mid && !e.gone && e.id && text.trim() ? { disabled: !rewindAt.idle, panel: rewindAt.panel, onSelect: () => rewindAt.go(e, text) } : undefined}
-    />
+  const copyAct = text ? () => onCopy(text) : undefined
+  const forkAct = allowFork ? () => forkAt.go(e) : undefined
+  const rewindAct = rewindAt && !e.mid && !e.gone && e.id && text.trim() ? { disabled: !rewindAt.idle, panel: rewindAt.panel, onSelect: () => rewindAt.go(e, text) } : undefined
+  const ctxItems = buildMetaActItems({ copy: copyAct, fork: forkAct, rewind: rewindAct })
+  const metaActs = <MetaActs copy={copyAct} fork={forkAct} rewind={rewindAct} />
+  return (
+    <div
+      onContextMenu={(ev) => {
+        if (!ctxItems.length || !shouldOpenTurnContextMenu(ev)) return
+        ev.preventDefault()
+        setCtx({ anchor: new DOMRect(ev.clientX, ev.clientY, 0, 0), el: ev.currentTarget })
+      }}
+    >
+      <ShellCommandCard
+        cmd={bang.cmd}
+        shell={bang.shell}
+        running={bang.running}
+        time={clock(e.ts)}
+        mid={e.mid}
+        truncated={e.parts.some((p) => p.truncated)}
+        onCopy={onCopy}
+        onDraftFix={onDraft}
+        meta={
+          <div className="convo-meta">
+            {e.mid && <span>{t('convo.midSent')}</span>}
+            {metaActs}
+          </div>
+        }
+      />
+      {ctx && ctxItems.length > 0 && (
+        <MenuLayer
+          label={t('common.more')}
+          anchor={ctx.anchor}
+          at="point"
+          sheet={false}
+          trigger={() => ctx.el}
+          items={ctxItems}
+          onClose={() => setCtx(null)}
+        />
+      )}
+    </div>
+  )
+}
+
+function PendingUserBubble({ p, meta, note }: { p: ConvoPending; meta: ReactNode; note: ReactNode }) {
+  const acts = useContext(FileActsOf)
+  const { picPaths, hasAnyPic, hasWords } = useMemo(() => {
+    const out: string[] = []
+    let any = false
+    for (const m of p.text.matchAll(PICTURE_PATH)) {
+      any = true
+      if (m[1].startsWith('/') && !out.includes(m[1])) out.push(m[1])
+    }
+    return {
+      picPaths: out,
+      hasAnyPic: any,
+      hasWords: any ? p.text.replace(PICTURE_PATH, '').trim() !== '' : true,
+    }
+  }, [p.text])
+  const hasGrid = Boolean(acts?.thumb && picPaths.length > 0)
+  const view = acts ? (path: string) => acts.view(path, picPaths.length ? picPaths : undefined) : null
+  const body = useMemo(
+    () => (hasAnyPic ? withPictures(p.text, view, acts?.thumb) : (p.shown ?? p.text)),
+    [hasAnyPic, p.text, p.shown, acts, picPaths],
   )
   return (
-    <ShellCommandCard
-      cmd={bang.cmd}
-      shell={bang.shell}
-      running={bang.running}
-      time={clock(e.ts)}
-      mid={e.mid}
-      truncated={e.parts.some((p) => p.truncated)}
-      onCopy={onCopy}
-      meta={
-        <div className="convo-meta">
-          {e.mid && <span>{t('convo.midSent')}</span>}
-          {metaActs}
-        </div>
-      }
-    />
+    <div className={'convo-user convo-pending' + (p.state === 'sending' ? ' is-sending' : '')}>
+      {hasGrid && <PicGrid paths={picPaths} thumb={acts!.thumb!} onOpen={(path) => acts!.view(path, picPaths)} />}
+      {(hasWords || !hasGrid) && <div className="convo-user-text">{body}</div>}
+      {meta}
+      {note}
+    </div>
   )
 }
 
@@ -12732,21 +15011,64 @@ function UserTurn({ e, canFork, onCopy }: { e: ConvoEntry; canFork?: boolean; on
   const rewindAt = useContext(RewindAtOf)
   // (A long one — a pasted command, a log — folded to its first lines, opened at a tap.)
   const written = useContext(WordsAsWritten) && !shell
+  const parsedReview = useMemo(() => (!shell && !written ? parseReviewCommentsMessage(text) : null), [shell, written, text])
   // (A subagent's task, in its panel: what it was asked, a few lines of it —
   // what it does now is what is looked for there, most of all on a phone.)
   const long = written ? text.split('\n').length > 4 || text.length > 280 : text.split('\n').length > LONG_LINES || text.length > LONG_CHARS
   const [whole, setWhole] = useState(false)
+  const [reviewOpen, setReviewOpen] = useState(false)
+  const [ctx, setCtx] = useState<{ anchor: DOMRect; el: HTMLElement | null } | null>(null)
   const words = written ? <Markdown text={text} /> : shown
+  const copyAct = text ? () => onCopy(text) : undefined
+  const forkAct = forkAt && !e.mid && !e.gone && e.id && (canFork !== undefined ? canFork : forkAt.can(e)) ? () => forkAt.go(e) : undefined
+  const rewindAct = rewindAt && !e.mid && !e.gone && !e.no_rewind && e.id && (text.trim() || images > 0) ? { disabled: !rewindAt.idle, panel: rewindAt.panel, onSelect: () => rewindAt.go(e, text) } : undefined
+  const ctxItems = buildMetaActItems({ copy: copyAct, fork: forkAct, rewind: rewindAct })
   return (
-    <div className={'convo-user' + (e.mid ? ' is-mid' : '')}>
+    <div
+      className={'convo-user' + (e.mid ? ' is-mid' : '')}
+      onContextMenu={(ev) => {
+        if (!ctxItems.length || !shouldOpenTurnContextMenu(ev)) return
+        ev.preventDefault()
+        setCtx({ anchor: new DOMRect(ev.clientX, ev.clientY, 0, 0), el: ev.currentTarget })
+      }}
+    >
       {grid && <PicGrid paths={grid} thumb={acts!.thumb!} onOpen={(p) => acts!.view(p, group)} />}
       {(text.trim() || !grid) && (
-      <div className={'convo-user-text' + (shell ? ' is-shell' : '') + (written ? ' convo-md is-written' : '')}>
-        {long && !whole ? <span className="convo-user-fold">{words}</span> : words}
-        {long && (
-          <button type="button" className="link-btn convo-user-more" aria-expanded={whole} onClick={() => setWhole(!whole)}>
-            {t(whole ? 'convo.userLess' : 'convo.userMore')}
-          </button>
+      <div className={'convo-user-text' + (shell ? ' is-shell' : '') + (written ? ' convo-md is-written' : '') + (parsedReview ? ' is-review-card' : '')}>
+        {parsedReview ? (
+          <div className="convo-review-card">
+            <div className="convo-review-card-head">
+              <span className="convo-review-card-title">
+                <MessageSquare size={13} aria-hidden="true" />
+                <span>{t('convo.reviewCardTitle', { n: parsedReview.commentCount, m: parsedReview.files.length })}</span>
+              </span>
+              <button
+                type="button"
+                className="link-btn convo-review-card-toggle"
+                aria-expanded={reviewOpen}
+                onClick={() => setReviewOpen((v) => !v)}
+              >
+                {t(reviewOpen ? 'convo.reviewCardHide' : 'convo.reviewCardShow')}
+              </button>
+            </div>
+            <div className="convo-review-card-files">
+              {parsedReview.files.map((f) => (
+                <span key={f.path} className="convo-review-file-pill" title={f.path}>
+                  {f.baseName} ({f.count})
+                </span>
+              ))}
+            </div>
+            {reviewOpen && <div className="convo-review-card-body">{shown}</div>}
+          </div>
+        ) : (
+          <>
+            {long && !whole ? <span className="convo-user-fold">{words}</span> : words}
+            {long && (
+              <button type="button" className="link-btn convo-user-more" aria-expanded={whole} onClick={() => setWhole(!whole)}>
+                {t(whole ? 'convo.userLess' : 'convo.userMore')}
+              </button>
+            )}
+          </>
         )}
         {images > 0 && !told.some(Boolean) && !/\[Image #\d+\]/.test(text) && <span className="convo-image">{t(images === 1 ? 'convo.images1' : 'convo.images', { n: images })}</span>}
         {any && !grid && (
@@ -12770,12 +15092,19 @@ function UserTurn({ e, canFork, onCopy }: { e: ConvoEntry; canFork?: boolean; on
       <div className="convo-meta">
         {e.mid && <span>{t('convo.midSent')}</span>}
         <span>{clock(e.ts)}</span>
-        <MetaActs
-          copy={text ? () => onCopy(text) : undefined}
-          fork={forkAt && !e.mid && !e.gone && e.id && (canFork !== undefined ? canFork : forkAt.can(e)) ? () => forkAt.go(e) : undefined}
-          rewind={rewindAt && !e.mid && !e.gone && !e.no_rewind && e.id && (text.trim() || images > 0) ? { disabled: !rewindAt.idle, panel: rewindAt.panel, onSelect: () => rewindAt.go(e, text) } : undefined}
-        />
+        <MetaActs copy={copyAct} fork={forkAct} rewind={rewindAct} />
       </div>
+      {ctx && ctxItems.length > 0 && (
+        <MenuLayer
+          label={t('common.more')}
+          anchor={ctx.anchor}
+          at="point"
+          sheet={false}
+          trigger={() => ctx.el}
+          items={ctxItems}
+          onClose={() => setCtx(null)}
+        />
+      )}
     </div>
   )
 }
@@ -12824,11 +15153,7 @@ function MetaActs({ copy, fork, rewind }: { copy?: () => void; fork?: () => void
       </span>
       <Menu
         label={t('common.more')}
-        items={() => [
-          copy ? { label: t('common.copy'), icon: <Copy size={16} />, onSelect: copy } : null,
-          fork ? { label: t('fork.at'), icon: <GitBranch size={16} />, hint: t('fork.atHint'), onSelect: fork } : null,
-          rewind ? { label: rewindLabel, icon: <RotateCcw size={16} />, hint: rewindHint, disabled: rewind.disabled, onSelect: rewind.onSelect } : null,
-        ]}
+        items={() => buildMetaActItems({ copy, fork, rewind })}
         button={(open, toggle) => (
           <button type="button" className="convo-meta-more" aria-expanded={open} aria-haspopup="menu" onClick={toggle} aria-label={t('common.more')}>
             <MoreHorizontal size={16} aria-hidden="true" />
@@ -12843,6 +15168,8 @@ function MetaActs({ copy, fork, rewind }: { copy?: () => void; fork?: () => void
 
 function ApiErrorCard({ err, onCopy }: { err: ParsedApiError; onCopy: (s: string) => void }) {
   const [showRaw, setShowRaw] = useState(false)
+  const agySwitch = useContext(AgySwitchCtx)
+  const showAgySwitch = Boolean(agySwitch && isAgyQuotaLimitApiError(err))
   return (
     <div className="convo-api-err" role="alert">
       <div className="convo-api-err-head">
@@ -12863,6 +15190,22 @@ function ApiErrorCard({ err, onCopy }: { err: ParsedApiError; onCopy: (s: string
         </div>
       )}
       <div className="convo-api-err-foot">
+        {showAgySwitch && agySwitch && (
+          <button
+            type="button"
+            className="convo-trouble-switch-btn"
+            onClick={() =>
+              openAgyAccountSwitchModal({
+                hostId: agySwitch.hostId,
+                hostName: agySwitch.hostName,
+                currentAgySid: agySwitch.agySid,
+              })
+            }
+          >
+            <ArrowLeftRight size={12} aria-hidden="true" />
+            <span>{t('agySwitch.switchAction')}</span>
+          </button>
+        )}
         <button type="button" className="link-btn" aria-expanded={showRaw} onClick={() => setShowRaw((v) => !v)}>
           {t(showRaw ? 'convo.apiErr.hideRaw' : 'convo.apiErr.raw')}
         </button>
@@ -12872,109 +15215,284 @@ function ApiErrorCard({ err, onCopy }: { err: ParsedApiError; onCopy: (s: string
   )
 }
 
-function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: string; onShow: (key: string, path?: string) => void }) {
+function splitFilePathParts(path: string): { name: string; dir: string } {
+  const sp = shortPath(path)
+  const slash = sp.lastIndexOf('/')
+  if (slash < 0) return { name: sp, dir: '' }
+  return { name: sp.slice(slash + 1), dir: sp.slice(0, slash + 1) }
+}
+
+const TURN_EDITS_INIT_LIMIT = 5
+
+function TurnEditsBadge({ edits, turnKey, onShow }: { edits: Edits; turnKey: string; onShow?: (key: string, path?: string) => void }) {
   const [open, setOpen] = useState(false)
+  const [showAllFiles, setShowAllFiles] = useState(false)
   const [openFiles, setOpenFiles] = useState<Record<string, boolean>>({})
+  const [fileCtx, setFileCtx] = useState<{ file: Edits['files'][number]; anchor: DOMRect; el: HTMLElement | null } | null>(null)
+  const acts = useContext(FileActsOf)
+  const copyOf = useContext(CopyOf)
+  const canOpenDock = Boolean(onShow && onShow !== noShow)
   const { totalFiles, allDeletedUncounted, uncountedNote } = describeEditsBadge(edits, t)
   const toggleFile = (path: string) => setOpenFiles((prev) => ({ ...prev, [path]: !prev[path] }))
+  const openFileCtx = (e: React.MouseEvent<HTMLElement>, f: Edits['files'][number]) => {
+    if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+    e.preventDefault()
+    e.stopPropagation()
+    setFileCtx({ file: f, anchor: new DOMRect(e.clientX, e.clientY, 0, 0), el: e.currentTarget })
+  }
+  const fileCtxLayer = (() => {
+    if (!fileCtx) return null
+    const f = fileCtx.file
+    const full = fullPath(f.path)
+    const itemsList: MenuItem[] = []
+    if (canOpenDock && onShow) {
+      itemsList.push({
+        label: t('turnEdits.openDiff'),
+        icon: <FilePen size={16} />,
+        onSelect: () => onShow(turnKey, f.deleted ? undefined : f.path),
+      })
+    }
+    if (acts && full && !f.deleted && previewable(full)) {
+      itemsList.push({
+        label: t(IMAGE_EXT.test(full) ? 'convo.path.view' : 'preview.item'),
+        icon: IMAGE_EXT.test(full) ? <ImageIcon size={16} /> : <Eye size={16} />,
+        onSelect: () => acts.view(full),
+      })
+    }
+    if (acts && full) {
+      itemsList.push({
+        label: t('convo.path.reveal'),
+        icon: <FolderOpen size={16} />,
+        onSelect: () => acts.reveal(full),
+      })
+    }
+    itemsList.push({
+      label: t('convo.path.copy'),
+      icon: <Copy size={16} />,
+      separator: itemsList.length > 0,
+      onSelect: () => {
+        if (copyOf) copyOf(full ?? f.path)
+        else void copyText(full ?? f.path)
+      },
+    })
+    return (
+      <MenuLayer
+        label={f.path}
+        heading={f.path}
+        anchor={fileCtx.anchor}
+        at="point"
+        sheet={false}
+        trigger={() => fileCtx.el}
+        items={itemsList}
+        onClose={() => setFileCtx(null)}
+      />
+    )
+  })()
+
+  const renderInlineDiff = (f: Edits['files'][number]) => (
+    <div className="convo-inline-diff" data-inline-diff={f.path}>
+      {f.tools.map((tl, idx) => {
+        const h = tl.patch ?? created(tl)
+        return (
+          <div key={tl.id ? `${tl.id}-${idx}` : idx} className={'convo-panel-edit' + (madeFile(tl) ? ' is-new' : '')}>
+            {f.tools.length > 1 && <div className="convo-hunk-gap">{t('convo.editN', { n: idx + 1 })}</div>}
+            {tl.same ? (
+              <div className="convo-hunk-gap">{t('convo.noChange')}</div>
+            ) : h?.length ? (
+              <Hunks hunks={h} cut={tl.patch_cut} />
+            ) : isDeleteWithoutLines(tl) ? (
+              <div className="convo-hunk-gap">{t('convo.deletedNoLines')}</div>
+            ) : tl.patch_cut ? (
+              <div className="convo-hunk-gap">{t('convo.patchCut')}</div>
+            ) : (
+              <Diff old={tl.old ?? ''} new={tl.new ?? ''} />
+            )}
+          </div>
+        )
+      })}
+    </div>
+  )
+
+  // Single-file turn (with no truncated overflow): sleek 1-line direct-jump strip
+  // opening Right Dock Changes focused straight on that file when dock is available;
+  // falls back to inline diff expansion when dock is unavailable (subagent/gone views).
+  if (edits.files.length === 1 && !(edits.more ?? 0)) {
+    const f = edits.files[0]
+    const { name, dir } = splitFilePathParts(f.path)
+    const omitCounts = !!f.uncounted && f.add === 0 && f.del === 0
+    const singleInner = (
+      <>
+        <FilePen size={13} className="convo-edits-ic" aria-hidden="true" />
+        <span className="convo-edits-fname">{name}</span>
+        {dir && <span className="convo-edits-dir">{dir}</span>}
+        {f.deleted && <span className="convo-del-tag">{t('convo.deletedFile')}</span>}
+        {!omitCounts && <LineCounts add={f.add} del={f.del} />}
+        <ChevronRight size={14} className="convo-chev" aria-hidden="true" />
+      </>
+    )
+    if (canOpenDock && onShow) {
+      return (
+        <div className="convo-edits-wrap is-single" data-turn-edits={turnKey}>
+          <button
+            type="button"
+            className="convo-edits-pill is-single-direct"
+            onClick={() => onShow(turnKey, f.deleted ? undefined : f.path)}
+            onContextMenu={(e) => openFileCtx(e, f)}
+            title={f.path}
+          >
+            {singleInner}
+          </button>
+          {fileCtxLayer}
+        </div>
+      )
+    }
+    return (
+      <div className={'convo-edits-wrap is-single' + (open ? ' is-open' : '')} data-turn-edits={turnKey}>
+        <button
+          type="button"
+          className="convo-edits-pill is-single-direct"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+          onContextMenu={(e) => openFileCtx(e, f)}
+          title={f.path}
+        >
+          {singleInner}
+        </button>
+        {open && <div className="convo-changes convo-edits-drawer">{renderInlineDiff(f)}</div>}
+        {fileCtxLayer}
+      </div>
+    )
+  }
+
+  const visibleFiles = showAllFiles ? edits.files : edits.files.slice(0, TURN_EDITS_INIT_LIMIT)
+  const hiddenLocalCount = Math.max(0, edits.files.length - visibleFiles.length)
   const showLines = edits.add > 0 || edits.del > 0
+  const multiSummary = (
+    <>
+      <FilePen size={13} className="convo-edits-ic" aria-hidden="true" />
+      <span className="convo-edits-count">
+        {t(totalFiles === 1 ? 'turnEdits.summaryOne' : 'turnEdits.summary', { n: totalFiles })}
+      </span>
+      {allDeletedUncounted ? (
+        <span className="convo-del-tag">{t('convo.deletedFile')}</span>
+      ) : (
+        showLines && <LineCounts add={edits.add} del={edits.del} />
+      )}
+      {uncountedNote && <span className="convo-edits-uncounted">· {uncountedNote}</span>}
+    </>
+  )
+
   return (
     <div className={'convo-edits-wrap' + (open ? ' is-open' : '')} data-turn-edits={turnKey}>
-      <button
-        type="button"
-        className="convo-edits-pill"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
-        {allDeletedUncounted ? (
-          <span className="convo-del-tag">{t('convo.deletedFile')}</span>
-        ) : (
-          <LineCounts add={edits.add} del={edits.del} />
-        )}
-        {(showLines || allDeletedUncounted) && <span className="convo-edits-dot" aria-hidden="true">·</span>}
-        <span className="convo-edits-count">
-          {t(totalFiles === 1 ? 'convo.changesBadge1' : 'convo.changesBadge', { n: totalFiles })}
-        </span>
-        {uncountedNote && (
-          <>
-            <span className="convo-edits-dot" aria-hidden="true">·</span>
-            <span className="convo-edits-uncounted">{uncountedNote}</span>
-          </>
-        )}
-        <ChevronRight size={14} className="convo-chev" aria-hidden="true" />
-      </button>
+      {canOpenDock && onShow ? (
+        <div className="convo-edits-pill is-multi">
+          <button
+            type="button"
+            className="convo-edits-jump"
+            onClick={() => onShow(turnKey)}
+            title={t('turnEdits.openDiff')}
+          >
+            {multiSummary}
+          </button>
+          <span className="convo-edits-sep" aria-hidden="true" />
+          <button
+            type="button"
+            className="convo-edits-open-btn"
+            onClick={() => onShow(turnKey)}
+          >
+            {t('turnEdits.openDiff')}
+          </button>
+          <button
+            type="button"
+            className="convo-edits-toggle"
+            aria-expanded={open}
+            aria-label={t(open ? 'turnEdits.collapse' : 'turnEdits.expand')}
+            title={t(open ? 'turnEdits.collapse' : 'turnEdits.expand')}
+            onClick={() => setOpen((v) => !v)}
+          >
+            <ChevronDown size={14} className="convo-chev" aria-hidden="true" />
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          className="convo-edits-pill"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+        >
+          {multiSummary}
+          <ChevronRight size={14} className="convo-chev" aria-hidden="true" />
+        </button>
+      )}
       {open && (
         <div className="convo-changes convo-edits-drawer">
-          <div className="convo-changes-head">
-            <span>
-              {t(totalFiles === 1 ? 'convo.changes1' : 'convo.changes', { n: totalFiles })}{' '}
-              {allDeletedUncounted ? (
-                <span className="convo-del-tag">{t('convo.deletedFile')}</span>
-              ) : (
-                <LineCounts add={edits.add} del={edits.del} />
-              )}
-              {uncountedNote && <span className="convo-edits-uncounted"> · {uncountedNote}</span>}
-            </span>
-            <button type="button" className="btn btn-ghost convo-changes-see" onClick={() => onShow(turnKey)}>
-              {t('convo.changesOpenPanel')}
-            </button>
-          </div>
-          {edits.files.map((f) => {
+          {visibleFiles.map((f) => {
+            const { name, dir } = splitFilePathParts(f.path)
+            const omitCounts = !!f.uncounted && f.add === 0 && f.del === 0
+            if (canOpenDock && onShow) {
+              if (f.deleted) {
+                return (
+                  <div key={f.path} className="convo-changes-file is-deleted" onContextMenu={(e) => openFileCtx(e, f)} title={f.path}>
+                    <span className="convo-edits-fname">{name}</span>
+                    {dir && <span className="convo-edits-dir">{dir}</span>}
+                    <span className="convo-edits-spacer" />
+                    <span className="convo-del-tag">{t('convo.deletedFile')}</span>
+                    {!omitCounts && <LineCounts add={f.add} del={f.del} />}
+                  </div>
+                )
+              }
+              return (
+                <button
+                  key={f.path}
+                  type="button"
+                  className="convo-changes-file is-direct"
+                  onClick={() => onShow(turnKey, f.path)}
+                  onContextMenu={(e) => openFileCtx(e, f)}
+                  title={f.path}
+                >
+                  <span className="convo-edits-fname">{name}</span>
+                  {dir && <span className="convo-edits-dir">{dir}</span>}
+                  <span className="convo-edits-spacer" />
+                  {!omitCounts && <LineCounts add={f.add} del={f.del} />}
+                  <ChevronRight size={13} className="convo-chev" aria-hidden="true" />
+                </button>
+              )
+            }
             const fileOpen = !!openFiles[f.path]
-            const deletedNoLines = !!f.deleted && !!f.uncounted && f.add === 0 && f.del === 0
             return (
               <div key={f.path} className={'convo-changes-file-wrap' + (fileOpen ? ' is-open' : '')}>
                 <button
                   type="button"
-                  className="convo-changes-file"
+                  className={'convo-changes-file is-direct' + (f.deleted ? ' is-deleted' : '')}
                   aria-expanded={fileOpen}
                   onClick={() => toggleFile(f.path)}
+                  onContextMenu={(e) => openFileCtx(e, f)}
                   title={f.path}
                 >
-                  <ChevronRight size={14} className="convo-chev" aria-hidden="true" />
-                  <span className="convo-changes-path">{shortPath(f.path)}</span>
-                  {deletedNoLines ? (
-                    <span className="convo-del-tag">{t('convo.deletedFile')}</span>
-                  ) : (
-                    <>
-                      {f.deleted && <span className="convo-del-tag">{t('convo.deletedFile')}</span>}
-                      <LineCounts add={f.add} del={f.del} />
-                    </>
-                  )}
+                  <ChevronRight size={13} className="convo-chev" aria-hidden="true" />
+                  <span className="convo-edits-fname">{name}</span>
+                  {dir && <span className="convo-edits-dir">{dir}</span>}
+                  <span className="convo-edits-spacer" />
+                  {f.deleted && <span className="convo-del-tag">{t('convo.deletedFile')}</span>}
+                  {!omitCounts && <LineCounts add={f.add} del={f.del} />}
                 </button>
-                {fileOpen && (
-                  <div className="convo-inline-diff" data-inline-diff={f.path}>
-                    {f.tools.map((tl, idx) => {
-                      const h = tl.patch ?? created(tl)
-                      return (
-                        <div key={tl.id ? `${tl.id}-${idx}` : idx} className={'convo-panel-edit' + (madeFile(tl) ? ' is-new' : '')}>
-                          {f.tools.length > 1 && <div className="convo-hunk-gap">{t('convo.editN', { n: idx + 1 })}</div>}
-                          {tl.same ? (
-                            <div className="convo-hunk-gap">{t('convo.noChange')}</div>
-                          ) : h?.length ? (
-                            <Hunks hunks={h} cut={tl.patch_cut} />
-                          ) : isDeleteWithoutLines(tl) ? (
-                            <div className="convo-hunk-gap">{t('convo.deletedNoLines')}</div>
-                          ) : tl.patch_cut ? (
-                            <div className="convo-hunk-gap">{t('convo.patchCut')}</div>
-                          ) : (
-                            <Diff old={tl.old ?? ''} new={tl.new ?? ''} />
-                          )}
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
+                {fileOpen && renderInlineDiff(f)}
               </div>
             )
           })}
-          {(edits.more ?? 0) > 0 && (
+          {hiddenLocalCount > 0 && (
+            <button type="button" className="convo-changes-file convo-changes-more" onClick={() => setShowAllFiles(true)}>
+              {t('convo.moreFiles', { n: hiddenLocalCount })}
+            </button>
+          )}
+          {(edits.more ?? 0) > 0 && canOpenDock && onShow && (
             <button type="button" className="convo-changes-file convo-changes-more" onClick={() => onShow(turnKey)}>
               {t('convo.moreFiles', { n: edits.more ?? 0 })}
             </button>
           )}
         </div>
       )}
+      {fileCtxLayer}
     </div>
   )
 }
@@ -12989,7 +15507,7 @@ function WorkedDivider({ span }: { span: number }) {
   )
 }
 
-function TurnFooter({ it, onShow }: { it: Extract<Item, { kind: 'turnFooter' }>; onShow: (key: string, path?: string) => void }) {
+function TurnFooter({ it, onShow }: { it: Extract<Item, { kind: 'turnFooter' }>; onShow?: (key: string, path?: string) => void }) {
   return (
     <div className="convo-answer convo-turn-footer">
       {it.edits && <TurnEditsBadge edits={it.edits} turnKey={it.key} onShow={onShow} />}
@@ -12998,10 +15516,20 @@ function TurnFooter({ it, onShow }: { it: Extract<Item, { kind: 'turnFooter' }>;
   )
 }
 
-function Answer({ it, onCopy, onShow }: { it: Extract<Item, { kind: 'answer' }>; onCopy: (s: string) => void; onShow: (key: string, path?: string) => void }) {
+function Answer({ it, onCopy, onShow }: { it: Extract<Item, { kind: 'answer' }>; onCopy: (s: string) => void; onShow?: (key: string, path?: string) => void }) {
   const apiErr = useMemo(() => parseApiError(it.text), [it.text])
+  const [ctx, setCtx] = useState<{ anchor: DOMRect; el: HTMLElement | null } | null>(null)
+  const copyAct = it.text ? () => onCopy(it.text) : undefined
+  const ctxItems = buildMetaActItems({ copy: copyAct })
   return (
-    <div className="convo-answer">
+    <div
+      className="convo-answer"
+      onContextMenu={(ev) => {
+        if (!ctxItems.length || !shouldOpenTurnContextMenu(ev)) return
+        ev.preventDefault()
+        setCtx({ anchor: new DOMRect(ev.clientX, ev.clientY, 0, 0), el: ev.currentTarget })
+      }}
+    >
       {apiErr ? (
         <ApiErrorCard err={apiErr} onCopy={onCopy} />
       ) : (
@@ -13013,9 +15541,20 @@ function Answer({ it, onCopy, onShow }: { it: Extract<Item, { kind: 'answer' }>;
       {it.edits && <TurnEditsBadge edits={it.edits} turnKey={it.key} onShow={onShow} />}
       <div className="convo-meta">
         <span>{clock(it.ts)}</span>
-        <MetaActs copy={() => onCopy(it.text)} />
+        <MetaActs copy={copyAct} />
       </div>
       {it.span !== undefined && <WorkedDivider span={it.span} />}
+      {ctx && ctxItems.length > 0 && (
+        <MenuLayer
+          label={t('common.more')}
+          anchor={ctx.anchor}
+          at="point"
+          sheet={false}
+          trigger={() => ctx.el}
+          items={ctxItems}
+          onClose={() => setCtx(null)}
+        />
+      )}
     </div>
   )
 }
@@ -13032,29 +15571,30 @@ function LineCounts({ add, del }: { add: number; del: number }) {
 
 const SENT_SHOWN = 6
 
-// Tracks whether an element has entered (or come near) the viewport, so
-// auto-translation only triggers lazily for visible thinking blocks.
-function useSeen(el: HTMLElement | null): boolean {
-  const [seen, setSeen] = useState(false)
+// Tracks whether an element is currently in (or near) the viewport so thinking
+// translation/summarization only requests visible blocks in the active tab.
+function useInViewport(el: HTMLElement | null): boolean {
+  const [inView, setInView] = useState(false)
   useEffect(() => {
-    if (seen || !el) return
+    if (!el) {
+      setInView(false)
+      return
+    }
     if (typeof IntersectionObserver === 'undefined') {
-      setSeen(true)
+      setInView(true)
       return
     }
     const io = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setSeen(true)
-          io.disconnect()
-        }
+        const last = entries[entries.length - 1]
+        if (last) setInView(last.isIntersecting)
       },
-      { rootMargin: '200px 0px' },
+      { rootMargin: '240px 0px' },
     )
     io.observe(el)
     return () => io.disconnect()
-  }, [el, seen])
-  return seen
+  }, [el])
+  return inView
 }
 
 // A run of steps between what the agent wrote: one line (what it did; while
@@ -13217,9 +15757,26 @@ function childRowTextCandidates(entry: VisibleStepEntry): string[] {
   return []
 }
 
-function Work({ it, open: openProp, onToggle, onCopy }: { it: Extract<Item, { kind: 'work' }>; open: boolean; onToggle: (key: string, open: boolean) => void; onCopy: (s: string) => void }) {
+function Work({
+  it,
+  open: openProp,
+  onToggle,
+  onCopy,
+  onShow,
+  onDraft,
+  turnKey,
+}: {
+  it: Extract<Item, { kind: 'work' }>
+  open: boolean
+  onToggle: (key: string, open: boolean) => void
+  onCopy: (s: string) => void
+  onShow?: (key: string, path?: string) => void
+  onDraft?: (text: string) => void
+  turnKey?: string
+}) {
   const [workEl, setWorkEl] = useState<HTMLDivElement | null>(null)
-  const seen = useSeen(workEl)
+  const convoActive = useContext(ConvoActiveOf)
+  const inView = useInViewport(workEl)
   const runbarShown = useContext(RunbarShown)
   const workCtx = useContext(WorkStepCtx)
   const activeStep = useMemo(
@@ -13357,7 +15914,7 @@ function Work({ it, open: openProp, onToggle, onCopy }: { it: Extract<Item, { ki
   const previewThoughtText = usingHeadThought
     ? (!thoughtStreaming ? (thought.text ?? '') : '')
     : (!isSolo && !open ? (lastThought?.text ?? '') : '')
-  const previewTr = useThoughtTranslation(previewThoughtText, { active: seen && !!previewThoughtText })
+  const previewTr = useThoughtTranslation(previewThoughtText, { active: convoActive && inView && !!previewThoughtText })
   const previewLoading =
     (usingHeadThought ? !thoughtStreaming : true) &&
     !!previewThoughtText &&
@@ -13421,6 +15978,19 @@ function Work({ it, open: openProp, onToggle, onCopy }: { it: Extract<Item, { ki
       </div>
     )
   }
+  const liveBusyHead =
+    showBusyInHead && asks ? (
+      <span className="convo-work-text is-live is-asking">
+        <span className="convo-asking-text">{waitText(busy!.tool)}</span>
+        {since > 0 && now >= since && <span className="convo-live-time">{t('convo.waitedFor', { d: duration(now - since) })}</span>}
+      </span>
+    ) : showBusyInHead ? (
+      <span className="convo-work-text is-live">
+        <span ref={setShine} className="convo-shimmer">{busy!.tool ? liveText(busy!.tool) : t('convo.live.thinking')}</span>
+        <LiveFigures secs={secs} live={!!it.live} thinking={thinking} />
+      </span>
+    ) : null
+
   // (Nothing yet to open — the agent just begun, its step under way said on this line: a line, not a
   // button that opens on nothing. 11-13: "Working ›" opened on an empty run every time.)
   if (!isSolo && vis.bodySteps.length === 0)
@@ -13428,23 +15998,15 @@ function Work({ it, open: openProp, onToggle, onCopy }: { it: Extract<Item, { ki
       <div ref={setWorkEl} className="convo-work" data-work={it.key}>
         <div className={'convo-work-head is-static' + ((showBusyInHead && !asks) || between ? ' is-live' : '')}>
           <Mark size={16} strokeWidth={1.75} className="convo-step-ic" aria-hidden="true" />
-          {showBusyInHead && asks ? (
-            <span className="convo-work-text is-live is-asking">
-              <span className="convo-asking-text">{waitText(busy!.tool)}</span>
-              {since > 0 && now >= since && <span className="convo-live-time">{t('convo.waitedFor', { d: duration(now - since) })}</span>}
-            </span>
-          ) : showBusyInHead ? (
-            <span className="convo-work-text is-live">
-              <span ref={setShine} className="convo-shimmer">{busy!.tool ? liveText(busy!.tool) : t('convo.live.thinking')}</span>
-              <LiveFigures secs={secs} live={!!it.live} thinking={thinking} />
-            </span>
-          ) : between ? (
-            <span className="convo-work-text is-live">
-              <span ref={setShine} className="convo-shimmer">{resolvedHead.text}</span>
-              <LiveFigures secs="" live={!!it.live} thinking={false} />
-            </span>
-          ) : (
-            <span className="convo-work-text">{resolvedHead.text}</span>
+          {liveBusyHead ?? (
+            between ? (
+              <span className="convo-work-text is-live">
+                <span ref={setShine} className="convo-shimmer">{resolvedHead.text}</span>
+                <LiveFigures secs="" live={!!it.live} thinking={false} />
+              </span>
+            ) : (
+              <span className="convo-work-text">{resolvedHead.text}</span>
+            )
           )}
         </div>
       </div>
@@ -13477,17 +16039,7 @@ function Work({ it, open: openProp, onToggle, onCopy }: { it: Extract<Item, { ki
         <button type="button" className={'convo-work-head' + ((showBusyInHead && !asks) || between ? ' is-live' : '') + (!showBusyInHead && failed > 0 ? ' is-failed' : '')} aria-expanded={open} onClick={() => onToggle(it.key, !open)} title={isTouchOnly ? undefined : t(open ? (mac ? 'convo.foldHint' : 'convo.foldHintPlain') : mac ? 'convo.openHint' : 'convo.openHintPlain')}>
           <ChevronRight size={14} strokeWidth={1.75} className="convo-chev" aria-hidden="true" />
           <Mark size={16} strokeWidth={1.75} className="convo-step-ic" aria-hidden="true" />
-          {showBusyInHead && asks ? (
-            <span className="convo-work-text is-live is-asking">
-              <span className="convo-asking-text">{waitText(busy!.tool)}</span>
-              {since > 0 && now >= since && <span className="convo-live-time">{t('convo.waitedFor', { d: duration(now - since) })}</span>}
-            </span>
-          ) : showBusyInHead ? (
-            <span className="convo-work-text is-live">
-              <span ref={setShine} className="convo-shimmer">{busy!.tool ? liveText(busy!.tool) : t('convo.live.thinking')}</span>
-              <LiveFigures secs={secs} live={!!it.live} thinking={thinking} />
-            </span>
-          ) : (
+          {liveBusyHead ?? (
             <span className={'convo-work-text' + (resolvedHead.isThoughtTitle ? ' is-thought' : '')}>
               {/* (Thinking: the mark says it was; the words are its first line.) */}
               {resolvedHead.isThoughtTitle && <span className="sr-only">{t('convo.thinking')} </span>}
@@ -13541,13 +16093,13 @@ function Work({ it, open: openProp, onToggle, onCopy }: { it: Extract<Item, { ki
             const s = entry.step
             if (isNote(s)) {
               if (s.role === 'summary') {
-                return <ListItem key={entry.key} it={{ kind: 'summary', e: s }} copy={onCopy} open={false} onToggle={onToggle} onShow={noShow} />
+                return <ListItem key={entry.key} it={{ kind: 'summary', e: s }} copy={onCopy} open={false} onToggle={onToggle} onShow={onShow} />
               }
               if (s.parts[0]?.event) {
                 return <EventNote key={entry.key} ev={s.parts[0].event} />
               }
               if (s.parts.some((x) => x.shell)) {
-                return <NoteParts key={entry.key} e={s} onCopy={onCopy} />
+                return <NoteParts key={entry.key} e={s} onCopy={onCopy} onDraft={onDraft} />
               }
               if (s.parts[0]?.trouble) {
                 return <TroubleNote key={entry.key} t={s.parts[0].trouble!} />
@@ -13565,6 +16117,9 @@ function Work({ it, open: openProp, onToggle, onCopy }: { it: Extract<Item, { ki
                   live={false}
                   statusMeta={isSolo ? soloMeta : undefined}
                   unfinishedState={entry.tool.done ? undefined : unfinishedStateOf(entry)}
+                  turnKey={turnKey}
+                  onOpenFileDiff={onShow}
+                  onDraft={onDraft}
                 />
               )
             }
@@ -13626,7 +16181,9 @@ function waitText(tool?: ConvoTool): string {
   if (!tool) return t('convo.status.blocked')
   // (A command: the command itself, as while it runs — that is what is to be let run.)
   const cmd = firstLine((tool.detail ?? '').replace(/^cd\s+(?:"[^"]*"|'[^']*'|[^\s&;|]+)\s*&&\s*/, ''))
-  const o = tool.stdin ? '' : verbOf(tool.name) === 'cmd' && cmd ? cmd : object(tool).text
+  const rawObj = tool.stdin ? '' : verbOf(tool.name) === 'cmd' && cmd ? cmd : object(tool).text
+  const cleaned = rawObj ? sanitizeDisplaySnippet(rawObj) || rawObj.replace(/\s+/g, ' ').trim() : ''
+  const o = cleaned.length > 120 ? cleaned.slice(0, 120) + '…' : cleaned
   const ask = verbOf(tool.name) === 'ask' || tool.name === 'AskUserQuestion' || tool.name === 'ExitPlanMode'
   return o ? t(ask ? 'convo.waitAnswer' : 'convo.waitApprove', { s: o }) : t('convo.status.blocked')
 }
@@ -13669,8 +16226,17 @@ export function glanceOf(sessionId: string, pane: string | undefined, status: st
   if (status === 'working' && open?.tool) return liveText(open.tool)
   const said = [...parts].reverse().find((p) => p.kind === 'text' && p.text?.trim())
   if (!said?.text) return ''
-  // (Its first line of words: no heading or list marks, no code quotes.)
-  const line = said.text.split('\n').map((l) => l.replace(/^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|>\s*)/, '').replace(/[`*_]/g, '').trim()).find(Boolean) ?? ''
+  // (Its first line of words: skip markdown code-fence headers like ```ts, strip marks, sanitize.)
+  const line =
+    said.text
+      .split('\n')
+      .filter((l) => !/^\s*```/.test(l))
+      .map((l) =>
+        sanitizeDisplaySnippet(
+          l.replace(/^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|>\s*)/, '').replace(/[`*_]/g, '').trim(),
+        ),
+      )
+      .find(Boolean) ?? ''
   return line.length > 120 ? line.slice(0, 120) + '…' : line
 }
 
@@ -13783,9 +16349,13 @@ function Thinking({ text, live, streaming }: { text: string; live?: boolean; str
   const open = manual ?? wantOpen
   const [showOrig, setShowOrig] = useState(false)
   const [el, setEl] = useState<HTMLDivElement | null>(null)
-  const seen = useSeen(el)
+  const convoActive = useContext(ConvoActiveOf)
+  const inView = useInViewport(el)
   const isStreaming = Boolean(live || streaming)
-  const tr = useThoughtTranslation(text, { active: !isStreaming && (seen || open), priority: open })
+  const tr = useThoughtTranslation(text, {
+    active: convoActive && !isStreaming && inView,
+    priority: manual === true && inView,
+  })
   if (live) return null // (said under the steps, as the step under way)
   const translated = tr.status === 'done' && !!tr.text
   const isSummary = tr.mode === 'summarize'
@@ -13968,6 +16538,9 @@ function ToolRow({
   statusMeta,
   unfinishedState,
   hlQuery,
+  turnKey,
+  onOpenFileDiff,
+  onDraft,
 }: {
   tool: ConvoTool
   stepKey?: string
@@ -13977,6 +16550,9 @@ function ToolRow({
   statusMeta?: ToolRowStatusMeta
   unfinishedState?: ToolUnfinishedState
   hlQuery?: string
+  turnKey?: string
+  onOpenFileDiff?: (turnKey: string, path?: string) => void
+  onDraft?: (text: string) => void
 }) {
   const openSub = useContext(OpenSub)
   const subReadOnlyHint = useContext(SubReadOnlyHint)
@@ -14126,8 +16702,22 @@ function ToolRow({
         : statusMeta?.kind === 'running'
           ? ' is-running'
           : ''
+  const editJumpPath = cat === 'edit' && !!d && !d.includes('\n') ? d : ''
+  const canJumpEditDiff =
+    !statusMeta &&
+    cat === 'edit' &&
+    Boolean((tool.add ?? 0) > 0 || (tool.del ?? 0) > 0) &&
+    Boolean(turnKey && editJumpPath && onOpenFileDiff)
+  const canDraftCmdFix =
+    !statusMeta &&
+    v === 'cmd' &&
+    !!tool.done &&
+    !!tool.error &&
+    !tool.rejected &&
+    !!onDraft
+  const hasHeadActs = canJumpEditDiff || canDraftCmdFix
   return (
-    <div className={'convo-step' + rowStateClass} data-tool={tool.id} data-step-key={stepKey}>
+    <div className={'convo-step' + rowStateClass + (hasHeadActs ? ' has-head-acts' : '')} data-tool={tool.id} data-step-key={stepKey}>
       <button
         type="button"
         className={'convo-step-head' + (statusMeta ? ' is-live' + (statusMeta.kind === 'waiting' ? ' is-asking' : '') : '')}
@@ -14165,7 +16755,7 @@ function ToolRow({
                 says it alone: "Run local server…" is not to be read after "Run". It is kept for the screen reader.) */}
             <span className={told ? 'sr-only' : 'convo-step-verb'}>{tool.stdin ? stdinSaid(tool.stdin).verb : toolVerbLabel(tool.name)}</span>
             <span ref={objRef} className={'convo-step-obj' + (obj.code ? ' is-code' : '')}>{v === 'cmd' && obj.code ? <Code text={obj.text} lang="bash" /> : obj.text}</span>
-            {cat === 'edit' && <LineCounts add={tool.add ?? 0} del={tool.del ?? 0} />}
+            {cat === 'edit' && !canJumpEditDiff && <LineCounts add={tool.add ?? 0} del={tool.del ?? 0} />}
             {tool.rejected ? (
               <span className="convo-rejected" data-tool-status="rejected">
                 <Ban size={13} aria-hidden="true" />
@@ -14190,6 +16780,41 @@ function ToolRow({
           </>
         )}
       </button>
+      {canJumpEditDiff && (
+        <button
+          type="button"
+          className="convo-lines-btn"
+          title={t('convo.jumpFileDiff', { path: editJumpPath })}
+          aria-label={t('convo.jumpFileDiff', { path: editJumpPath })}
+          onClick={(e) => {
+            e.stopPropagation()
+            onOpenFileDiff!(turnKey!, editJumpPath)
+          }}
+        >
+          <LineCounts add={tool.add ?? 0} del={tool.del ?? 0} />
+        </button>
+      )}
+      {canDraftCmdFix && (
+        <button
+          type="button"
+          className="link-btn convo-step-fix-btn"
+          title={t('convo.shell.draftFixTitle')}
+          onClick={(e) => {
+            e.stopPropagation()
+            const parsedCode = Number(code)
+            onDraft!(
+              buildFailureFixDraft({
+                cmd: d || tool.title || '',
+                exitCode: Number.isFinite(parsedCode) && parsedCode !== 0 ? parsedCode : 1,
+                stderr: result || undefined,
+              }),
+            )
+          }}
+        >
+          <Wrench size={12} aria-hidden="true" />
+          <span>{t('convo.shell.draftFix')}</span>
+        </button>
+      )}
       {isArtifact && (
         <ArtifactBanner
           path={artifactPath}
@@ -14489,6 +17114,66 @@ function Diff({ old, new: nw }: { old: string; new: string }) {
       ))}
       {rows.length > shown.length && <span className="convo-more">{t('convo.moreLines', { n: rows.length - shown.length })}</span>}
     </pre>
+  )
+}
+
+function AcpLivePreview({ live }: { live: ConvoAcpLive }) {
+  const [thoughtOpen, setThoughtOpen] = useState(false)
+  const hasThought = Boolean(live.thought && live.thought.trim())
+  const hasText = Boolean(live.text && live.text.trim())
+  const tools = live.tools ?? []
+  const isEmptyStreaming = !hasThought && !hasText && tools.length === 0
+  if (isEmptyStreaming && live.phase !== 'streaming') return null
+  return (
+    <div className="convo-acp-live" data-phase={live.phase}>
+      {isEmptyStreaming && (
+        <div className="convo-acp-live-gen" role="status">
+          <span className="convo-spin" aria-hidden="true" />
+          <span>{t('convo.acp.generating')}</span>
+        </div>
+      )}
+      {hasThought && (
+        <div className="convo-acp-live-thought">
+          <button
+            type="button"
+            className="link-btn convo-acp-live-thought-toggle"
+            aria-expanded={thoughtOpen}
+            onClick={() => setThoughtOpen((v) => !v)}
+          >
+            <ChevronRight size={13} className={'convo-acp-live-chev' + (thoughtOpen ? ' is-open' : '')} aria-hidden="true" />
+            <span>{t('convo.acp.liveThinking')}</span>
+          </button>
+          {thoughtOpen && <pre className="convo-pre convo-acp-live-thought-body">{live.thought}</pre>}
+        </div>
+      )}
+      {tools.length > 0 && (
+        <div className="convo-acp-live-tools">
+          {tools.map((tl) => {
+            const done = tl.status === 'completed' || tl.status === 'done'
+            const failed = tl.status === 'failed' || tl.status === 'error'
+            return (
+              <div
+                key={tl.tool_call_id}
+                className={'convo-acp-live-tool' + (done ? ' is-done' : failed ? ' is-failed' : ' is-running')}
+              >
+                <span className="convo-acp-live-tool-ic" aria-hidden="true">
+                  {done ? <Check size={12} /> : failed ? <TriangleAlert size={12} /> : <span className="convo-spin" />}
+                </span>
+                <span className="convo-acp-live-tool-name">{tl.title || tl.name}</span>
+                {tl.locations && tl.locations.length > 0 && (
+                  <code className="convo-acp-live-tool-loc">{tl.locations[0]}</code>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      )}
+      {hasText && (
+        <div className="convo-acp-live-text convo-md">
+          <Markdown text={live.text!} />
+        </div>
+      )}
+    </div>
   )
 }
 

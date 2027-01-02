@@ -222,9 +222,30 @@ agy_noninter() {
     /^(acp|agent|agents|agentview|changelog|conversations|help|install|login|logout|mcp|mic-serve|models|plugin|plugins|remote-control|server|update|usage)$/ { print 1; exit }
     { exit }'
 }
+agy_conv_hint() {
+  [ -r "$1/cmdline" ] || return 0
+  tr '\0' '\001' <"$1/cmdline" 2>/dev/null | awk 'BEGIN { RS = "\001" }
+    NR == 1 { next }
+    want { want = 0; v = tolower($0); if (length(v) == 36 && v ~ /^[0-9a-f-]+$/) hint = v; next }
+    skip { skip = 0; next }
+    /^--$/ { exit }
+    /^(--conversation|--resume|-r)$/ { want = 1; next }
+    /^(--conversation=|--resume=|-r=)/ {
+      sub(/^[^=]*=/, ""); v = tolower($0)
+      if (length(v) == 36 && v ~ /^[0-9a-f-]+$/) hint = v
+      next
+    }
+    /^(-i|--prompt-interactive|--add-dir|--agent|--effort|--hub-port|--input-format|--json-schema|--log-file|--mode|--model|--output-format|--print-timeout|--project|--settings)$/ { skip = 1; next }
+    END { if (hint != "") print hint }'
+}
 agy_fds() {
   agysid= agylog= agybase=
   agynl=$(printf '\nx'); agynl=${agynl%x}
+  _awant=
+  if [ -n "${2:-}" ] && [ "$2" != 00000000-0000-0000-0000-000000000000 ]; then
+    _awant=$(printf '%s' "$2" | tr 'A-F' 'a-f')
+  fi
+  _abestfd=-1 _abestid= _abestbase= _anlocks=0 _aseen=
   for fd in "$1"/fd/*; do
     l=$(readlink "$fd" 2>/dev/null) || continue
     case $l in
@@ -232,13 +253,46 @@ agy_fds() {
     */presence/????????-????-????-????-????????????.lock)
       id=${l##*/}; id=${id%.lock}
       case $id in *[!0-9a-fA-F-]*) continue;; esac
-      agysid=$(printf '%s' "$id" | tr 'A-F' 'a-f')
-      agybase=${l%/presence/*}
-      cand="$agybase/brain/$agysid/.system_generated/logs/transcript_full.jsonl"
-      [ -f "$cand" ] && agylog=$cand
-      break ;;
+      _aid=$(printf '%s' "$id" | tr 'A-F' 'a-f')
+      _abase=${l%/presence/*}
+      if [ -n "$_awant" ] && [ "$_aid" = "$_awant" ]; then
+        _abestid=$_aid _abestbase=$_abase
+        break
+      fi
+      _anlocks=$((_anlocks + 1))
+      _aseen="${_aseen}${agynl}${_aid}	${_abase}"
+      _afdn=${fd##*/}
+      case $_afdn in
+      ''|*[!0-9]*)
+        if [ -z "$_abestid" ]; then _abestid=$_aid _abestbase=$_abase; fi ;;
+      *)
+        if [ "$_abestfd" -lt 0 ] || [ "$_afdn" -lt "$_abestfd" ]; then
+          _abestfd=$_afdn _abestid=$_aid _abestbase=$_abase
+        fi ;;
+      esac ;;
     esac
   done
+  if [ -z "$_awant" ] && [ "$_anlocks" -ge 2 ]; then
+    _ahint=$(agy_conv_hint "$1")
+    if [ -n "$_ahint" ]; then
+      _arest=$_aseen
+      while [ -n "$_arest" ]; do
+        _arest=${_arest#"$agynl"}
+        _aline=${_arest%%"$agynl"*}
+        if [ "$_aline" = "$_arest" ]; then _arest=; else _arest=${_arest#*"$agynl"}; fi
+        _asid=${_aline%%	*}
+        if [ "$_asid" = "$_ahint" ]; then
+          _abestid=$_asid _abestbase=${_aline#*	}
+          break
+        fi
+      done
+    fi
+  fi
+  if [ -n "$_abestid" ]; then
+    agysid=$_abestid agybase=$_abestbase
+    cand="$agybase/brain/$agysid/.system_generated/logs/transcript_full.jsonl"
+    [ -f "$cand" ] && agylog=$cand
+  fi
 }
 `
 
@@ -407,7 +461,7 @@ var (
 	agyOptionOneLineRe      = regexp.MustCompile(`^[ \t]*(?:[>›❯][ \t]*)?1\.[ \t]`)
 	agyFooterCheckboxLineRe = regexp.MustCompile(`^[ \t]*\[[ xX✓]\][ \t]`)
 	agyCol0AssistantRe      = regexp.MustCompile(`^●[ \t]`)
-	agyActiveItemRowRe      = regexp.MustCompile(`(?i)^(?:●[ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|(?:.*[ \t]+)?\((?:running|working|queued|in progress)\)[ \t]*$)|(?:[ \t]+●|[ \t]*[◐○◌▸►▶])[ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|.*[ \t]+(?:running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ \t]*$))`)
+	agyActiveItemRowRe      = regexp.MustCompile(`(?i)^(?:●[ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|(?:.*[ \t]+)?\((?:running|working|queued|in progress)\)[ \t]*$)|(?:[ \t]+●|[ \t]*[◐◑◒◓○◌▸►▶⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✽✢✳✶✻✼])[ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|(?:agent|bash|run|command|task|timer|tool|mcp|skill)\([^)\n]*|.*(?:\.\.\.|…)[ \t]*$|.*[ \t]+(?:running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ \t]*$))`)
 	agyActiveSummaryRe      = regexp.MustCompile(`(?i)^[ \t]*(?:·[ \t]*)?[0-9]+[ \t]+(?:background[ \t]+tasks?|task\(s\)|subagents?)(?:[^a-z0-9_]|$)`)
 	agyFooterMoreRe         = regexp.MustCompile(`(?i)^[ \t]*[↑↓][ \t]+[0-9]+[ \t]+more(?:[ \t]+(?:lines?|items?|tasks?|subagents?|agents?))?[ \t]*$`)
 	agyFooterStatusRe       = regexp.MustCompile(`(?i)(?:^[ \t]*(?:\? for shortcuts|esc to cancel|hold shift \(or alt\) to select text|press (?:↑|up) to edit queued messages|press \? for help|update available|shift\+tab|bash mode|reverse-i-search|search mode|-- (?:normal|insert|visual|v-line|replace) --)(?:[ \t]|$)|^[ \t]*press[ \t]+[^ \t]+(?:[ \t]+[^ \t]+)?[ \t]+again[ \t]+to[ \t]+(?:exit|detach|send|clear|interrupt|cancel|quit)(?:[^a-z0-9_]|$)|^[ \t]*(?:auto|plan|accept[- ]edits|default)[ \t]+·(?:[ \t]|$)|[ \t]{2,}(?:auto|plan|accept[- ]edits)[ \t]+·(?:[ \t]|$)|^[ \t]*(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*[ \t]+·[ \t]+(?:none|low|medium|high|xhigh|max|extra)(?:[ \t·]|$)|^[ \t]*·[ \t]*(?:none|low|medium|high|xhigh|max|extra|/agents|/tasks|ai(?:[ \t]+credits)?:[ \t]*[0-9]|[0-9]+[ \t]+(?:background[ \t]+tasks?|task\(s\)|subagents?))(?:[ \t·]|$)|^[ \t]*(?:·[ \t]*)?ai(?:[ \t]+credits)?:[ \t]*[0-9]|^[ \t]*(?:·[ \t]*)?/(?:agents|tasks)(?:[ \t·]|$)|⚑[ \t]*[0-9]+[ \t]+needs[ \t]+you|alt\+\[[ \t]*agents)`)
@@ -846,12 +900,28 @@ var (
 	hex16Digest               = regexp.MustCompile(`^[0-9a-f]{16}$`)
 )
 
+var (
+	agySteadySpinnerRe     = regexp.MustCompile(`^([ \t]*)(?:⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|◐|◑|◒|◓|○|◌|✽|✢|✳|✶|✻|✼)([ \t]+)`)
+	agySteadyTrailDurRe    = regexp.MustCompile(`[ \t]*·[ \t]*[0-9]+[hms](?:[ \t]*[0-9]+[hms])*$`)
+	agySteadyParenDurRe    = regexp.MustCompile(`[ \t]*\([0-9]+[hms](?:[ \t]*[0-9]+[hms])*\)`)
+	agySteadyTimerPrefixRe = regexp.MustCompile(`\[[0-9]{2}:[0-9]{2}:[0-9]{2}\][ \t]+[0-9]+[hms][0-9hms]*[ \t]+timer[ \t]+running`)
+)
+
+func agySteadyNormalizeLine(line string) string {
+	l := trimRightAgyASCIISpace(line)
+	l = agySteadySpinnerRe.ReplaceAllString(l, "${1} ${2}")
+	l = agySteadyTrailDurRe.ReplaceAllString(l, "")
+	l = agySteadyParenDurRe.ReplaceAllString(l, "")
+	l = agySteadyTimerPrefixRe.ReplaceAllString(l, "[timer] timer running")
+	return trimRightAgyASCIISpace(l)
+}
+
 func agyScreenDigest16(raw []byte) string {
 	norm := lookNormalized(raw)
 	s := strings.ReplaceAll(string(norm), "\r", "")
 	lines := strings.Split(s, "\n")
 	for i, l := range lines {
-		lines[i] = trimRightAgyASCIISpace(l)
+		lines[i] = agySteadyNormalizeLine(l)
 	}
 	for len(lines) > 0 && lines[len(lines)-1] == "" {
 		lines = lines[:len(lines)-1]
@@ -2669,7 +2739,9 @@ func agyBoxBoundsWithPromptColsOpt(rawLines, plainLines []string, paneCols int, 
 			break
 		}
 		if agyHasCol0Chevron(l) {
-			return 0, 0, 0, false
+			if !(hasTabComplete && strings.HasPrefix(l, ">") && len(l) > 1 && isAgyASCIISpace(rune(l[1])) && trimAgyASCIISpace(l[1:]) != "") {
+				return 0, 0, 0, false
+			}
 		}
 		footerNonBlank++
 		if footerNonBlank > agyBoxMaxFooterScan {
@@ -3250,7 +3322,7 @@ function is_modal_excl_nb(s,  low) {
 function is_active_item_row(s,  low) {
   low = tolower(s)
   if (low ~ /^\342\227\217[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|(.*[ 	]+)?\((running|working|queued|in progress)\)[ 	]*$)/) return 1
-  return (low ~ /^([ 	]+\342\227\217|[ 	]*(\342\227\220|\342\227\213|\342\227\214|\342\226\270|\342\226\272|\342\226\266))[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|.*[ 	]+(running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ 	]*$)/)
+  return (low ~ /^([ 	]+\342\227\217|[ 	]*(\342\227\220|\342\227\221|\342\227\222|\342\227\223|\342\227\213|\342\227\214|\342\226\270|\342\226\272|\342\226\266|\342\240\213|\342\240\231|\342\240\271|\342\240\270|\342\240\274|\342\240\264|\342\240\246|\342\240\247|\342\240\207|\342\240\217|\342\234\275|\342\234\242|\342\234\263|\342\234\266|\342\234\273|\342\234\274))[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|(agent|bash|run|command|task|timer|tool|mcp|skill)\([^)]*|.*(\.\.\.|\342\200\246)[ 	]*$|.*[ 	]+(running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ 	]*$)/)
 }
 function is_modal_hard(s,  low) {
   if (s ~ /^\342\227\217[ 	]/ && !is_active_item_row(s)) return 1
@@ -3531,7 +3603,7 @@ function emit_prompt_box(canon,  ws, i, cand_bot, fn, has_tab, has_ud, prev_nb, 
   for (i = NR; i >= 1; i--) {
     if (pl[i] ~ /^[ 	]*$/) continue
     if (is_cand_div(pl[i])) { cand_bot = i; break }
-    if (is_col0_chev(pl[i])) return 0
+    if (is_col0_chev(pl[i]) && !(has_tab && pl[i] ~ /^>[ 	]+[^ 	]/)) return 0
     fn++
     if (fn > 24) return 0
     if (is_modal_hard(pl[i]) || is_picker_close(pl[i]) || (prev_nb != "" && is_modal_pair(pl[i], prev_nb))) return 0
@@ -3718,7 +3790,7 @@ function is_af(s,  low) {
   if (low ~ /(\342\232\221[ 	]*[0-9]+[ 	]+needs[ 	]+you|alt\+\[[ 	]*agents)/) return 1
   if (low ~ /^[ 	]*(\342\206\221|\342\206\223)[ 	]+[0-9]+[ 	]+more([ 	]+(lines?|items?|tasks?|subagents?|agents?))?[ 	]*$/) return 1
   if (low ~ /^\342\227\217[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|(.*[ 	]+)?\((running|working|queued|in progress)\)[ 	]*$)/) return 1
-  if (low ~ /^([ 	]+\342\227\217|[ 	]*(\342\227\220|\342\227\213|\342\227\214|\342\226\270|\342\226\272|\342\226\266))[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|.*[ 	]+(running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ 	]*$)/) return 1
+  if (low ~ /^([ 	]+\342\227\217|[ 	]*(\342\227\220|\342\227\221|\342\227\222|\342\227\223|\342\227\213|\342\227\214|\342\226\270|\342\226\272|\342\226\266|\342\240\213|\342\240\231|\342\240\271|\342\240\270|\342\240\274|\342\240\264|\342\240\246|\342\240\247|\342\240\207|\342\240\217|\342\234\275|\342\234\242|\342\234\263|\342\234\266|\342\234\273|\342\234\274))[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|(agent|bash|run|command|task|timer|tool|mcp|skill)\([^)]*|.*(\.\.\.|\342\200\246)[ 	]*$|.*[ 	]+(running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ 	]*$)/) return 1
   return (low ~ /^[ 	]*(\302\267[ 	]*)?[0-9]+[ 	]+(background[ 	]+tasks?|task\(s\)|subagents?)([^a-z0-9_]|$)/)
 }
 function strip_cb(s,  t) {
@@ -3858,8 +3930,8 @@ function is_active_run_item(l,  low) {
   if (l ~ /^[ 	]*(\342\227\217|\342\234\223|\342\234\224|\342\234\227|\342\234\230)([ 	]|$)/) return 0
   low = tolower(l)
   if (low ~ /(^|[^a-z0-9_])(finished|completed|done|failed|error|cancelled|canceled|stopped|exited|passed)([^a-z0-9_]|$)/) return 0
-  if (l ~ /^[ 	]*(\342\240[\200-\277]|\342\241[\200-\277]|\342\227\220|\342\227\221|\342\227\222|\342\227\223|\342\234\275|\342\234\242|\342\234\263|\342\234\266|\342\234\273|\342\234\274)[ 	]*[^ 	]/) return 1
-  return (low ~ /^[ 	]*(\342\227\220|\342\227\221|\342\227\222|\342\227\223|\342\227\213|\342\227\214|\342\226\270|\342\226\272|\342\226\266)[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|.*[ 	]+(running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ 	]*$)/)
+  if (l ~ /^[ 	]*(\342\240\213|\342\240\231|\342\240\271|\342\240\270|\342\240\274|\342\240\264|\342\240\246|\342\240\247|\342\240\207|\342\240\217|\342\227\220|\342\227\221|\342\227\222|\342\227\223|\342\234\275|\342\234\242|\342\234\263|\342\234\266|\342\234\273|\342\234\274)[ 	]*[^ 	]/) return 1
+  return (low ~ /^[ 	]*(\342\227\220|\342\227\221|\342\227\222|\342\227\223|\342\227\213|\342\227\214|\342\226\270|\342\226\272|\342\226\266)[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|(agent|bash|run|command|task|timer|tool|mcp|skill)\([^)]*|.*(\.\.\.|\342\200\246)[ 	]*$|.*[ 	]+(running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ 	]*$)/)
 }
 function has_pos_run_foot(min_i, max_i,  i, low) {
   for (i = min_i; i <= max_i; i++) {
@@ -4014,7 +4086,13 @@ END {
     if (nt24 < 12 && is_wc(pl[i])) has_wc = 1
     rev24[++nt24] = pl[i]
   }
-  if (nt24 == 0) { print (has_wc ? "working" : "unknown"); exit }
+  if (nt24 == 0) {
+    if (has_wc) {
+      if (has_pos_run(NR)) { print "running"; exit }
+      print "working_unverified"; exit
+    }
+    print "unknown"; exit
+  }
   for (i = 1; i <= nt24; i++) tl24[i] = rev24[nt24 - i + 1]
   nt = (nt24 > 12 ? 12 : nt24)
   off12 = nt24 - nt
@@ -4129,18 +4207,21 @@ END {
   }
   if (is_p || (has_nav && has_esc)) { print (has_wc ? "dialog_working" : "dialog"); exit }
   if (index(lf, "enter confirm") > 0 || index(lf, "\342\206\221/\342\206\223 navigate") > 0 || has_choice) { print "waiting"; exit }
+  if (has_search_or_ac(NR)) { print "autocomplete"; exit }
   if (has_wc) {
-    if (!has_search_or_ac(NR) && has_pos_run(NR)) { print "running"; exit }
+    if (has_pos_run(NR)) { print "running"; exit }
     print "working_unverified"; exit
   }
   print "unknown"
 }'`
 
 // agyScreenDigest16Pipe mirrors agyScreenDigest16 on the host: strips ANSI SGR,
-// normalizes blinking/spinner lines via lookNormPipe, strips CR and trailing
-// horizontal whitespace + trailing blank lines, hashes with sha256sum, and
-// outputs the first 16 lowercase hex characters.
-var agyScreenDigest16Pipe = lookNormPipe + ` | tr -d '\r' | LC_ALL=C awk '{sub(/[ 	]+$/, ""); a[NR]=$0} END {n=NR; while(n>0 && a[n]=="") n--; for(i=1;i<=n;i++) print a[i]}' | sha256sum | cut -c1-16`
+// normalizes blinking/spinner lines via lookNormPipe, normalizes agy
+// ActiveItemsModel live-ticking spinners/elapsed timers/parenthesized durations
+// and bracketed wall-clock timer rows, strips CR and trailing horizontal
+// whitespace + trailing blank lines, hashes with sha256sum, and outputs the
+// first 16 lowercase hex characters.
+var agyScreenDigest16Pipe = lookNormPipe + ` | tr -d '\r' | LC_ALL=C awk 'BEGIN{sp="\342\240\213|\342\240\231|\342\240\271|\342\240\270|\342\240\274|\342\240\264|\342\240\246|\342\240\247|\342\240\207|\342\240\217|\342\227\220|\342\227\221|\342\227\222|\342\227\223|\342\227\213|\342\227\214|\342\234\275|\342\234\242|\342\234\263|\342\234\266|\342\234\273|\342\234\274"} {sub(/[ 	]+$/, ""); if (match($0, "^[ 	]*(" sp ")[ 	]+")) sub("(" sp ")", " "); sub(/[ 	]*\302\267[ 	]*[0-9]+[hms]([ 	]*[0-9]+[hms])*$/, ""); gsub(/[ 	]*\([0-9]+[hms]([ 	]*[0-9]+[hms])*\)/, ""); gsub(/\[[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\][ 	]+[0-9]+[hms][0-9hms]*[ 	]+timer[ 	]+running/, "[timer] timer running"); sub(/[ 	]+$/, ""); a[NR]=$0} END {n=NR; while(n>0 && a[n]=="") n--; for(i=1;i<=n;i++) print a[i]}' | sha256sum | cut -c1-16`
 
 // agyTrustPipe parses Antigravity CLI's WorkspaceTrustModel startup screen on
 // the host in strict parity with convo.ParseAgyWorkspaceTrust.
@@ -4900,6 +4981,9 @@ func (s *Server) agyWaits(ctx context.Context, sess *term.Session, st *convoStat
 	paneCols := s.agyPaneCols(sess, b.Pane)
 	waits := err == nil && agyScreenAsksWithCols(screen, paneCols)
 	if err == nil {
+		if b != nil && b.Session != "" && strings.Contains(screen, "Models & Quota") {
+			s.observeAgyModelsQuotaScreen(rctx, sess, b.Session, b.Pane, b.PID, b.Start, screen)
+		}
 		var queued []convo.Queued
 		if !waits {
 			queued = agyQueuedOnScreenWithCols(screen, paneCols)
@@ -4981,6 +5065,9 @@ func (s *Server) agyScreenMode(ctx context.Context, sess *term.Session, st *conv
 	defer cancel()
 	scr, ok := s.readFreshAgentScreen(rctx, sess, b)
 	if ok && scr != "" {
+		if b.Session != "" && strings.Contains(scr, "Models & Quota") {
+			s.observeAgyModelsQuotaScreen(rctx, sess, b.Session, b.Pane, b.PID, b.Start, scr)
+		}
 		if m := agyModeOnScreen(scr); m != "" {
 			st.agyMode, st.agyModeAt, st.agyModeFor = m, now, who
 			return m

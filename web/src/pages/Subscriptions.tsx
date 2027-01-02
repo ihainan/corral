@@ -1,13 +1,14 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, ChevronRight, Eye, EyeOff, Gauge, Info, RefreshCw } from 'lucide-react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { AlertTriangle, ArrowLeftRight, ChevronRight, Copy, Eye, EyeOff, Gauge, Info, RefreshCw } from 'lucide-react'
 import { api, ApiError, authGen, errorText, onAuthChange, type Host } from '../api'
 import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { useConnect } from '../connect'
 import { formatDateTime, getLang, t } from '../i18n'
 import { navigate } from '../router'
-import { BackButton, EmptyState, LoadError, useToast } from '../components/ui'
+import { BackButton, EmptyState, LoadError, MenuLayer, copyText, useToast, type MenuItem } from '../components/ui'
 import { AgentIcon } from '../terminal/agentIcons'
-import { emitSubscriptionQuotaInvalidate, emitSubscriptionQuotaSync, quotaPlanLabel } from '../terminal/quotaPlan'
+import { AGY_ACCOUNT_SWITCH_COMPLETED, openAgyAccountSwitchModal } from '../terminal/agyAccountSwitchModal'
+import { emitSubscriptionQuotaInvalidate, quotaPlanLabel } from '../terminal/quotaPlan'
 import { whenText } from './pageText'
 import {
   consumePendingPaletteAction,
@@ -29,6 +30,7 @@ import {
   formatRefreshWaitButton,
   formatResetCountdown,
   hasRefreshingSubscriptions,
+  isSubscriptionAccountInactive,
   isSubscriptionStale,
   isSubscriptionUnfetched,
   mergeSubscriptionItems,
@@ -72,6 +74,7 @@ function WindowRow({
   capturedAt,
   nowSec,
   stale,
+  inactive = false,
 }: {
   label: string
   kind: ForecastWindowKind
@@ -79,6 +82,7 @@ function WindowRow({
   capturedAt: number
   nowSec: number
   stale: boolean
+  inactive?: boolean
 }) {
   const lang = getLang()
   const st = subscriptionWindowState(win, nowSec, stale)
@@ -94,8 +98,13 @@ function WindowRow({
   let detail: string
   let fullTitle: string
   if (mode === 'expired') {
-    detail = t('subs.windowCompactReset')
-    fullTitle = t('subs.windowReset', { n: st.usedPct })
+    if (inactive) {
+      detail = t('subs.windowPastResetShort')
+      fullTitle = t('subs.windowInactiveExpiredNote')
+    } else {
+      detail = t('subs.windowCompactReset')
+      fullTitle = t('subs.windowReset', { n: st.usedPct })
+    }
   } else if (mode === 'stale') {
     detail = `${st.usedPct}%`
     fullTitle = t('subs.windowUsedStale', { n: st.usedPct })
@@ -111,7 +120,12 @@ function WindowRow({
   const toneCls = tone ? ` is-${tone}` : ''
   const showProj = !st.expired && fc.status !== 'none' && fc.barEndPct !== undefined && fc.barEndPct > rawUsed
   const forecastText = formatForecastSummary(fc, nowSec, lang)
-  const secondaryNote = mode === 'expired' ? t('subs.windowExpiredNote', { n: st.usedPct }) : null
+  const secondaryNote =
+    mode === 'expired'
+      ? inactive
+        ? t('subs.windowInactiveExpiredNote')
+        : t('subs.windowExpiredNote', { n: st.usedPct })
+      : null
   return (
     <div className="subs-win">
       <div className="subs-win-row">
@@ -278,9 +292,12 @@ export function SubscriptionCard({
   otherRefreshing = false,
   openingHost,
   hiding = false,
+  multiAgyAccounts = false,
   onRefresh,
   onOpenHost,
   onHide,
+  onSwitchAccount,
+  onContextMenu,
 }: {
   item: SubscriptionItem
   nowSec: number
@@ -288,9 +305,12 @@ export function SubscriptionCard({
   otherRefreshing?: boolean
   openingHost: boolean
   hiding?: boolean
+  multiAgyAccounts?: boolean
   onRefresh: (item: SubscriptionItem) => void
   onOpenHost: (hostId: number) => void
   onHide?: (item: SubscriptionItem) => void
+  onSwitchAccount?: (hostId: number, hostName: string) => void
+  onContextMenu?: (e: ReactMouseEvent<HTMLElement>) => void
 }) {
   const lang = getLang()
   const refreshHintId = useId()
@@ -320,7 +340,14 @@ export function SubscriptionCard({
       : refreshBtn.labelKind === 'cooldown'
         ? formatRefreshWaitButton(cooldownLeft, lang)
         : t('subs.refresh')
-  const isOffline = item.refresh_reason === 'host_offline'
+  const isAccountInactive = isSubscriptionAccountInactive(item)
+  const isActiveAgyOnHost = item.provider === 'agy' && item.active_on_host === true && multiAgyAccounts
+  const isOffline = !isAccountInactive && item.refresh_reason === 'host_offline'
+  const switchHostId =
+    item.provider === 'agy' ? (item.host_id > 0 ? item.host_id : (primaryHost?.hostId ?? 0)) : 0
+  const switchHostName = primaryHost?.hostName || item.host_name || ''
+  const canSwitchAgy = item.provider === 'agy' && switchHostId > 0 && !isOffline && Boolean(onSwitchAccount)
+  const canSwitchAgyInline = canSwitchAgy && !isAccountInactive
   const bgErrKey = !isUpdating ? subscriptionBackgroundErrorKey(item.refresh_error) : null
   const scopedWeekly = validWeeklyScoped(item.quota.weekly_scoped)
   const hasGroups = (item.quota.groups?.length ?? 0) > 0
@@ -348,10 +375,13 @@ export function SubscriptionCard({
   const metaTitle = [sourceFull, updatedTitle ? t('subs.updatedAt', { at: updatedTitle }) : ''].filter(Boolean).join(' · ')
 
   const showCooldown = item.can_refresh && refreshBtn.labelKind === 'cooldown' && cooldownLeft > 0
-  const showSubRight = stale || unfetched || showCooldown || isUpdating || !!freshnessText
+  const showSubRight = stale || unfetched || isAccountInactive || isActiveAgyOnHost || showCooldown || isUpdating || !!freshnessText
 
   return (
-    <article className={'subs-card' + (stale ? ' is-stale' : '') + (unfetched ? ' is-unfetched' : '')}>
+    <article
+      className={'subs-card' + (stale ? ' is-stale' : '') + (unfetched ? ' is-unfetched' : '') + (isAccountInactive ? ' is-inactive' : '')}
+      onContextMenu={onContextMenu}
+    >
       <header className="subs-card-head">
         <div className="subs-card-top">
           <div className="subs-id">
@@ -366,6 +396,18 @@ export function SubscriptionCard({
             )}
           </div>
           <div className="subs-card-right">
+            {canSwitchAgyInline && (
+              <button
+                type="button"
+                className="subs-switch-btn"
+                aria-label={t('agySwitch.switchAction')}
+                title={t('agySwitch.switchActionHint')}
+                onClick={() => onSwitchAccount!(switchHostId, switchHostName)}
+              >
+                <ArrowLeftRight size={12} aria-hidden="true" />
+                <span>{t('agySwitch.switchAction')}</span>
+              </button>
+            )}
             {item.can_refresh && (
               <div className="subs-act">
                 <button
@@ -429,6 +471,12 @@ export function SubscriptionCard({
           </div>
           {showSubRight && (
             <div className="subs-sub-right">
+              {isActiveAgyOnHost && <span className="subs-badge is-active-host">{t('subs.activeOnHost')}</span>}
+              {isAccountInactive && (
+                <span className="subs-badge is-inactive" title={t('subs.accountInactiveHint')}>
+                  {t('subs.accountInactive')}
+                </span>
+              )}
               {stale && (
                 <span className="subs-badge is-stale" title={t('subs.staleHint')}>
                   <AlertTriangle size={11} aria-hidden="true" />
@@ -471,6 +519,7 @@ export function SubscriptionCard({
                   capturedAt={quotaWindowCapturedAt(g.five_hour.at, item.updated_at)}
                   nowSec={nowSec}
                   stale={!unfetched && isSubscriptionStale(quotaWindowCapturedAt(g.five_hour.at, item.updated_at), nowSec)}
+                  inactive={isAccountInactive}
                 />
               )}
               {g.weekly && (
@@ -481,6 +530,7 @@ export function SubscriptionCard({
                   capturedAt={quotaWindowCapturedAt(g.weekly.at, item.updated_at)}
                   nowSec={nowSec}
                   stale={!unfetched && isSubscriptionStale(quotaWindowCapturedAt(g.weekly.at, item.updated_at), nowSec)}
+                  inactive={isAccountInactive}
                 />
               )}
             </div>
@@ -498,6 +548,7 @@ export function SubscriptionCard({
                   !unfetched &&
                   isSubscriptionStale(quotaWindowCapturedAt(item.quota.five_hour.at, item.updated_at), nowSec)
                 }
+                inactive={isAccountInactive}
               />
             )}
             {item.quota.daily && (
@@ -510,6 +561,7 @@ export function SubscriptionCard({
                 stale={
                   !unfetched && isSubscriptionStale(quotaWindowCapturedAt(item.quota.daily.at, item.updated_at), nowSec)
                 }
+                inactive={isAccountInactive}
               />
             )}
             {item.quota.weekly && (
@@ -522,6 +574,7 @@ export function SubscriptionCard({
                 stale={
                   !unfetched && isSubscriptionStale(quotaWindowCapturedAt(item.quota.weekly.at, item.updated_at), nowSec)
                 }
+                inactive={isAccountInactive}
               />
             )}
             {scopedWeekly.length > 0 && (
@@ -619,30 +672,12 @@ function syncSubscriptionItemsToQuotaBar(list: readonly SubscriptionItem[]) {
     if (!item.quota?.known) continue
     const updatedAt = Math.max(item.quota.updated_at ?? 0, item.updated_at ?? 0)
     if (updatedAt <= 0) continue
-    if (item.provider === 'agy') {
-      // Antigravity subscriptions are strictly host-scoped (`account_key: "host:<host_id>"`),
-      // so `item.host_id` unambiguously identifies that single host's current quota.
-      if (item.host_id > 0) {
-        emitSubscriptionQuotaSync({
-          provider: 'agy',
-          host_id: item.host_id,
-          updated_at: updatedAt,
-          quota: {
-            known: true,
-            updated_at: updatedAt,
-            plan: item.quota.plan || item.plan,
-            five_hour: item.quota.five_hour,
-            weekly: item.quota.weekly,
-            groups: item.quota.groups,
-          },
-        })
-      }
-      continue
-    }
-    if (item.provider === 'claude') {
-      // Claude `item.hosts` retains historical host associations across account switches:
-      // never push another account's payload directly into a host's status bar; emit a
-      // cache-invalidation signal so mounted views re-fetch their host's actual current account.
+    if (item.provider === 'agy' || item.provider === 'claude') {
+      // Both Antigravity and Claude can have multiple accounts on the same host
+      // (and `item.hosts` retains historical associations across account switches):
+      // never push one account's payload directly into another session's status bar.
+      // Emit a cache-invalidation signal so each open conversation re-fetches its
+      // own session-bound cached quota snapshot.
       const hostIds = new Set<number>()
       if (item.host_id > 0) hostIds.add(item.host_id)
       for (const h of item.hosts ?? []) {
@@ -650,7 +685,7 @@ function syncSubscriptionItemsToQuotaBar(list: readonly SubscriptionItem[]) {
       }
       for (const hid of hostIds) {
         emitSubscriptionQuotaInvalidate({
-          provider: 'claude',
+          provider: item.provider,
           host_id: hid,
           updated_at: updatedAt,
         })
@@ -751,6 +786,7 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
   const [showHidden, setShowHidden] = useState(false)
   const [togglingKeys, setTogglingKeys] = useState<Record<string, boolean>>({})
+  const [ctxMenu, setCtxMenu] = useState<{ item: SubscriptionItem; anchor: DOMRect; trigger: HTMLElement | null } | null>(null)
   const hiddenSectionRef = useRef<HTMLDivElement | null>(null)
   const codexRecheckDoneRef = useRef(false)
   const pendingHiddenByKeyRef = useRef<Map<string, number>>(new Map())
@@ -862,6 +898,28 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
     }
   }, [reload])
 
+  // Reload subscriptions list whenever an Antigravity account switch completes or cancels.
+  useEffect(() => {
+    const onSwitchCompleted = () => {
+      void reload()
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener(AGY_ACCOUNT_SWITCH_COMPLETED, onSwitchCompleted)
+      return () => window.removeEventListener(AGY_ACCOUNT_SWITCH_COMPLETED, onSwitchCompleted)
+    }
+  }, [reload])
+
+  const onSwitchAccount = useCallback(
+    (hostId: number, hostName: string) => {
+      openAgyAccountSwitchModal({
+        hostId,
+        hostName: hostName || undefined,
+        onCompleted: () => void reload(),
+      })
+    },
+    [reload],
+  )
+
   // Poll GET /api/subscriptions every 3s while any entry is updating in the
   // background (capped at 40s, paused while hidden, stopped on unmount).
   useEffect(() => {
@@ -890,6 +948,10 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
 
   const sorted = useMemo(() => (items ? sortSubscriptions(items) : []), [items])
   const visibleItems = useMemo(() => sorted.filter((it) => !it.hidden), [sorted])
+  const multiAgyAccounts = useMemo(
+    () => visibleItems.filter((it) => it.provider === 'agy').length >= 2,
+    [visibleItems],
+  )
   const hiddenItems = useMemo(() => sorted.filter((it) => !!it.hidden), [sorted])
   const refreshable = useMemo(() => refreshableSubscriptions(visibleItems, nowSec), [visibleItems, nowSec])
 
@@ -1059,7 +1121,7 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
   const onOpenHost = async (hostId: number) => {
     if (openingHostId !== null || busyHost !== null) return
     if (hostId <= 0) {
-      navigate('/')
+      navigate('/hosts')
       return
     }
     setOpeningHostId(hostId)
@@ -1067,7 +1129,7 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
       const h = await api<Host>('GET', '/api/hosts/' + hostId)
       connect(h)
     } catch {
-      navigate('/')
+      navigate('/hosts')
     } finally {
       setOpeningHostId(null)
     }
@@ -1298,9 +1360,20 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
                     otherRefreshing={refreshingKey !== '' && refreshingKey !== itemKey}
                     openingHost={targetHostId > 0 && (openingHostId === targetHostId || busyHost === targetHostId)}
                     hiding={!!togglingKeys[itemKey]}
+                    multiAgyAccounts={multiAgyAccounts}
                     onRefresh={onRefresh}
                     onOpenHost={onOpenHost}
                     onHide={onHide}
+                    onSwitchAccount={onSwitchAccount}
+                    onContextMenu={(e) => {
+                      if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                      e.preventDefault()
+                      setCtxMenu({
+                        item,
+                        anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                        trigger: e.currentTarget,
+                      })
+                    }}
                   />
                 )
               })}
@@ -1373,7 +1446,19 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
                       item.updated_at > 0 ? whenText(item.updated_at, nowSec * 1000) : t('subs.notRefreshedYet')
                     const detailParts = [accountLabel, hostLabel, updatedWhen].filter(Boolean)
                     return (
-                      <div key={itemKey} className="subs-hidden-row">
+                      <div
+                        key={itemKey}
+                        className="subs-hidden-row"
+                        onContextMenu={(e) => {
+                          if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+                          e.preventDefault()
+                          setCtxMenu({
+                            item,
+                            anchor: new DOMRect(e.clientX, e.clientY, 0, 0),
+                            trigger: e.currentTarget,
+                          })
+                        }}
+                      >
                         <div className="subs-hidden-main">
                           <div className="subs-hidden-title">
                             <AgentIcon program={providerIconProgram(item.provider)} size={16} bare />
@@ -1404,6 +1489,74 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
           )}
         </>
       )}
+      {ctxMenu && (() => {
+        const it = ctxMenu.item
+        const key = subscriptionItemKey(it)
+        const hosts = subscriptionHostsSummary(it)
+        const copyVal = dedupedSubscriptionAccountLabel(it, hosts) || hosts[0] || subscriptionDisplayName(it)
+        const refreshDisabled =
+          refreshingAll ||
+          refreshingKey !== '' ||
+          !!it.refreshing ||
+          refreshCooldownRemaining(it.next_refresh_at, nowSec) > 0
+        const menuTitle = subscriptionDisplayName(it)
+        const ctxPrimaryHost = subscriptionPrimaryHost(it)
+        const ctxSwitchHostId =
+          it.provider === 'agy' ? (it.host_id > 0 ? it.host_id : (ctxPrimaryHost?.hostId ?? 0)) : 0
+        const ctxSwitchHostName = ctxPrimaryHost?.hostName || it.host_name || ''
+        const ctxIsOffline = !isSubscriptionAccountInactive(it) && it.refresh_reason === 'host_offline'
+        return (
+          <MenuLayer
+            label={menuTitle}
+            heading={menuTitle}
+            anchor={ctxMenu.anchor}
+            at="point"
+            sheet={false}
+            trigger={() => ctxMenu.trigger}
+            items={[
+              !it.hidden && it.provider === 'agy' && ctxSwitchHostId > 0 && !ctxIsOffline
+                ? {
+                    label: t('agySwitch.switchAction'),
+                    icon: <ArrowLeftRight size={16} />,
+                    onSelect: () => onSwitchAccount(ctxSwitchHostId, ctxSwitchHostName),
+                  }
+                : null,
+              !it.hidden && it.can_refresh
+                ? {
+                    label: t('subs.refresh'),
+                    icon: <RefreshCw size={16} />,
+                    disabled: refreshDisabled,
+                    onSelect: () => void onRefresh(it),
+                  }
+                : null,
+              it.hidden
+                ? {
+                    label: t('subs.show'),
+                    icon: <Eye size={16} />,
+                    disabled: !!togglingKeys[key],
+                    onSelect: () => void setItemHidden(it, false),
+                  }
+                : {
+                    label: t('subs.hide'),
+                    icon: <EyeOff size={16} />,
+                    disabled: !!togglingKeys[key],
+                    onSelect: () => onHide(it),
+                  },
+              {
+                label: t('common.copy'),
+                icon: <Copy size={16} />,
+                separator: true,
+                onSelect: () => {
+                  void copyText(copyVal).then((ok) => {
+                    if (ok) toast(t('common.copied'))
+                  })
+                },
+              },
+            ].filter(Boolean) as MenuItem[]}
+            onClose={() => setCtxMenu(null)}
+          />
+        )
+      })()}
       {dialogs}
       </section>
     </>

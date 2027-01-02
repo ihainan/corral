@@ -90,6 +90,7 @@ type subscriptionItem struct {
 	Quota           quotaInfo                `json:"quota"`
 	UpdatedAt       int64                    `json:"updated_at"`
 	SeenAt          int64                    `json:"seen_at"`
+	ActiveOnHost    bool                     `json:"active_on_host,omitempty"`
 	CanRefresh      bool                     `json:"can_refresh"`
 	RefreshReason   string                   `json:"refresh_reason,omitempty"`
 	RefreshError    string                   `json:"refresh_error,omitempty"` // error code from latest background refresh attempt
@@ -316,7 +317,53 @@ func (s *Server) findRunningSessionForHosts(ownerID, primaryHostID int64, hosts 
 	return nil
 }
 
+func (s *Server) findRunningSessionForAgyAccount(ownerID int64, sn *store.SubscriptionSnapshot, hostAuths map[int64]*store.AgyHostAuthState) *term.Session {
+	if s.terms == nil || sn == nil {
+		return nil
+	}
+	if sn.Provider == "agy" && strings.HasPrefix(sn.AccountKey, "acct:") && len(hostAuths) > 0 {
+		email := agyEmailFromAccountKey(sn.AccountKey)
+		tryIfActive := func(hid int64) *term.Session {
+			if hid <= 0 {
+				return nil
+			}
+			st := hostAuths[hid]
+			if st == nil || st.SignedOut || !strings.EqualFold(st.ActiveEmail, email) {
+				return nil
+			}
+			for _, sess := range s.terms.Running(ownerID, hid) {
+				if sess.State() == term.StateRunning {
+					return sess
+				}
+			}
+			return nil
+		}
+		if sess := tryIfActive(sn.HostID); sess != nil {
+			return sess
+		}
+		for _, h := range sn.Hosts {
+			if h.HostID == sn.HostID {
+				continue
+			}
+			if sess := tryIfActive(h.HostID); sess != nil {
+				return sess
+			}
+		}
+	}
+	return s.findRunningSessionForHosts(ownerID, sn.HostID, sn.Hosts)
+}
+
 func (s *Server) subscriptionItemOf(sn *store.SubscriptionSnapshot, ownerID, now int64) subscriptionItem {
+	var hostAuths map[int64]*store.AgyHostAuthState
+	if sn != nil && sn.Provider == "agy" && s.store != nil {
+		rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		hostAuths, _ = s.store.ListAgyHostAuthStates(rctx, ownerID)
+		rcancel()
+	}
+	return s.subscriptionItemOfWithAuths(sn, ownerID, now, hostAuths)
+}
+
+func (s *Server) subscriptionItemOfWithAuths(sn *store.SubscriptionSnapshot, ownerID, now int64, hostAuths map[int64]*store.AgyHostAuthState) subscriptionItem {
 	var q quotaInfo
 	_ = json.Unmarshal(sn.QuotaJSON, &q)
 	if q.Plan == "" {
@@ -329,6 +376,8 @@ func (s *Server) subscriptionItemOf(sn *store.SubscriptionSnapshot, ownerID, now
 	if label == "" {
 		if sn.Provider == "opencode" {
 			label = strings.TrimSpace(sn.HostName)
+		} else if sn.Provider == "agy" && strings.HasPrefix(sn.AccountKey, "acct:") {
+			label = agyEmailFromAccountKey(sn.AccountKey)
 		} else {
 			label = shortAccountLabel(sn.AccountKey)
 		}
@@ -351,21 +400,47 @@ func (s *Server) subscriptionItemOf(sn *store.SubscriptionSnapshot, ownerID, now
 	cooldownSec := int64(subscriptionCooldownFor(sn.Provider) / time.Second)
 	effectiveLastRefresh := sn.LastRefreshAt
 	targetHostID := sn.HostID
-	if sess := s.findRunningSessionForHosts(ownerID, sn.HostID, sn.Hosts); sess != nil {
-		targetHostID = sess.HostID
+	var runningSess *term.Session
+	if sn.Provider == "agy" {
+		runningSess = s.findRunningSessionForAgyAccount(ownerID, sn, hostAuths)
+	} else {
+		runningSess = s.findRunningSessionForHosts(ownerID, sn.HostID, sn.Hosts)
 	}
-	if (sn.Provider == "opencode" || sn.Provider == "agy" || sn.Provider == "devin") && s.store != nil && targetHostID > 0 {
+	if runningSess != nil {
+		targetHostID = runningSess.HostID
+	}
+	isAgyAcct := sn.Provider == "agy" && strings.HasPrefix(sn.AccountKey, "acct:")
+	if (sn.Provider == "opencode" || (sn.Provider == "agy" && !isAgyAcct) || sn.Provider == "devin") && s.store != nil && targetHostID > 0 {
 		rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
 		if hostLast, err := s.store.GetSubscriptionHostRefreshAt(rctx, ownerID, targetHostID, sn.Provider); err == nil && hostLast > effectiveLastRefresh {
 			effectiveLastRefresh = hostLast
 		}
 		rcancel()
 	}
+	var nextRefreshSec int64
 	if sn.Provider == "agy" {
 		if sn.UpdatedAt > effectiveLastRefresh {
 			effectiveLastRefresh = sn.UpdatedAt
 		}
-		if targetHostID > 0 {
+		if isAgyAcct && targetHostID > 0 {
+			if s.store != nil {
+				rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+				if acctLast, err := s.store.GetAgyAccountRefreshAt(rctx, ownerID, targetHostID, sn.AccountKey); err == nil && acctLast > effectiveLastRefresh {
+					effectiveLastRefresh = acctLast
+				}
+				if capNext, err := s.store.GetAgyHostDistinctRefreshCapNextAt(rctx, ownerID, targetHostID, sn.AccountKey, cooldownSec, agyMaxDistinctAccountsPerWindow); err == nil && capNext > nextRefreshSec {
+					nextRefreshSec = capNext
+				}
+				rcancel()
+			}
+			cacheKey := agyQuotaCacheKey(ownerID, targetHostID, sn.AccountKey)
+			if memLast := s.agyQuota.lastRun(cacheKey); !memLast.IsZero() && memLast.Unix() > effectiveLastRefresh {
+				effectiveLastRefresh = memLast.Unix()
+			}
+			if memNext := s.agyQuota.nextAllowed(cacheKey, time.Unix(now, 0)); !memNext.IsZero() && memNext.Unix() > nextRefreshSec {
+				nextRefreshSec = memNext.Unix()
+			}
+		} else if targetHostID > 0 {
 			if memLast := s.agyQuota.lastRun(fmt.Sprintf("%d\x00%d", ownerID, targetHostID)); !memLast.IsZero() && memLast.Unix() > effectiveLastRefresh {
 				effectiveLastRefresh = memLast.Unix()
 			}
@@ -376,15 +451,30 @@ func (s *Server) subscriptionItemOf(sn *store.SubscriptionSnapshot, ownerID, now
 			effectiveLastRefresh = memLast.Unix()
 		}
 	}
-	if effectiveLastRefresh > 0 && effectiveLastRefresh+cooldownSec > now {
-		item.NextRefreshAt = effectiveLastRefresh + cooldownSec
+	if effectiveLastRefresh > 0 && effectiveLastRefresh+cooldownSec > nextRefreshSec {
+		nextRefreshSec = effectiveLastRefresh + cooldownSec
+	}
+	if nextRefreshSec > now {
+		item.NextRefreshAt = nextRefreshSec
 	}
 	switch sn.Provider {
 	case "codex":
 		item.CanRefresh = false
 		item.RefreshReason = "passive_only"
-	case "claude", "agy", "opencode", "devin":
-		if s.findRunningSessionForHosts(ownerID, sn.HostID, sn.Hosts) != nil {
+	case "agy":
+		activeOnHost, knownInactive := agySnapshotActiveState(sn, hostAuths)
+		item.ActiveOnHost = activeOnHost
+		if knownInactive {
+			item.CanRefresh = false
+			item.RefreshReason = "account_inactive"
+		} else if runningSess != nil {
+			item.CanRefresh = true
+		} else {
+			item.CanRefresh = false
+			item.RefreshReason = "host_offline"
+		}
+	case "claude", "opencode", "devin":
+		if runningSess != nil {
 			item.CanRefresh = true
 		} else {
 			item.CanRefresh = false
@@ -424,31 +514,60 @@ func (s *Server) sessionHasAgyPane(sessID string) bool {
 	return s.convos.hasAgy(sessID)
 }
 
-// refreshStaleAgyOnSubscriptionsView reports host IDs with an in-flight
-// Antigravity refresh and starts non-blocking on-demand refreshes strictly for
-// online hosts whose cached snapshot is missing (with an active agy pane) or
-// older than 15 minutes, subject to both gateway memory and SQLite host
-// cooldowns. Never waits for SSH.
-func (s *Server) refreshStaleAgyOnSubscriptionsView(ctx context.Context, ownerID int64, snaps []*store.SubscriptionSnapshot, nowTime time.Time) map[int64]bool {
+// refreshStaleAgyOnSubscriptionsView reports host IDs and account keys with an
+// in-flight Antigravity refresh and starts non-blocking on-demand refreshes
+// strictly for online hosts whose active account's cached snapshot is missing
+// (with an active agy pane) or older than 15 minutes, subject to gateway memory
+// and SQLite cooldowns. Never waits for SSH.
+func (s *Server) refreshStaleAgyOnSubscriptionsView(
+	ctx context.Context,
+	ownerID int64,
+	snaps []*store.SubscriptionSnapshot,
+	hostAuths map[int64]*store.AgyHostAuthState,
+	nowTime time.Time,
+) (map[int64]bool, map[string]bool) {
 	if s.terms == nil {
-		return nil
+		return nil, nil
 	}
-	var refreshing map[int64]bool
-	markRefreshing := func(hid int64) {
-		if refreshing == nil {
-			refreshing = map[int64]bool{}
+	var refreshingHosts map[int64]bool
+	var refreshingAccts map[string]bool
+	markRefreshing := func(hid int64, accKey string) {
+		if refreshingHosts == nil {
+			refreshingHosts = map[int64]bool{}
 		}
-		refreshing[hid] = true
+		refreshingHosts[hid] = true
+		if strings.HasPrefix(accKey, "acct:") {
+			if refreshingAccts == nil {
+				refreshingAccts = map[string]bool{}
+			}
+			refreshingAccts[accKey] = true
+		}
 	}
+	activeAccountForHost := func(hid int64) (accKey string, signedOut bool) {
+		if st := hostAuths[hid]; st != nil {
+			if st.SignedOut {
+				return "", true
+			}
+			if e := cleanAgyEmail(st.ActiveEmail); e != "" {
+				return agyAccountKey(e), false
+			}
+		}
+		return fmt.Sprintf("host:%d", hid), false
+	}
+
 	checkedInFlight := map[int64]bool{}
 	checkInFlight := func(hid int64) {
 		if hid <= 0 || checkedInFlight[hid] {
 			return
 		}
 		checkedInFlight[hid] = true
-		cacheKey := fmt.Sprintf("%d\x00%d", ownerID, hid)
-		if s.agyQuota.isInFlight(cacheKey) {
-			markRefreshing(hid)
+		accKey, _ := activeAccountForHost(hid)
+		if accKey != "" && s.agyQuota.isInFlight(agyQuotaCacheKey(ownerID, hid, accKey)) {
+			markRefreshing(hid, accKey)
+			return
+		}
+		if s.agyQuota.isInFlight(fmt.Sprintf("%d\x00%d", ownerID, hid)) {
+			markRefreshing(hid, "")
 		}
 	}
 	for _, sn := range snaps {
@@ -458,6 +577,16 @@ func (s *Server) refreshStaleAgyOnSubscriptionsView(ctx context.Context, ownerID
 		checkInFlight(sn.HostID)
 		for _, h := range sn.Hosts {
 			checkInFlight(h.HostID)
+		}
+		if strings.HasPrefix(sn.AccountKey, "acct:") {
+			if sn.HostID > 0 && s.agyQuota.isInFlight(agyQuotaCacheKey(ownerID, sn.HostID, sn.AccountKey)) {
+				markRefreshing(sn.HostID, sn.AccountKey)
+			}
+			for _, h := range sn.Hosts {
+				if h.HostID > 0 && s.agyQuota.isInFlight(agyQuotaCacheKey(ownerID, h.HostID, sn.AccountKey)) {
+					markRefreshing(h.HostID, sn.AccountKey)
+				}
+			}
 		}
 	}
 	hiddenAgyHosts := map[int64]bool{}
@@ -497,52 +626,113 @@ func (s *Server) refreshStaleAgyOnSubscriptionsView(ctx context.Context, ownerID
 	}
 	nowSec := nowTime.Unix()
 	agyCooldownSec := int64(agyQuotaEvery / time.Second)
-	freshHosts := map[int64]bool{}
+	freshAccountKeys := map[string]bool{}
+	freshLegacyHosts := map[int64]bool{}
 	for _, sn := range snaps {
 		if sn.Provider != "agy" || sn.HiddenAt > 0 {
 			continue
 		}
 		if sn.UpdatedAt > 0 && nowSec-sn.UpdatedAt < agyCooldownSec {
-			if sn.HostID > 0 {
-				freshHosts[sn.HostID] = true
-			}
-			for _, h := range sn.Hosts {
-				if h.HostID > 0 {
-					freshHosts[h.HostID] = true
+			freshAccountKeys[sn.AccountKey] = true
+			if !strings.HasPrefix(sn.AccountKey, "acct:") {
+				if sn.HostID > 0 {
+					freshLegacyHosts[sn.HostID] = true
+				}
+				for _, h := range sn.Hosts {
+					if h.HostID > 0 {
+						freshLegacyHosts[h.HostID] = true
+					}
 				}
 			}
 		}
 	}
+
+	hostNeedsRefresh := func(hid int64) (accKey string, needed bool) {
+		ak, signedOut := activeAccountForHost(hid)
+		if signedOut {
+			return "", false
+		}
+		if strings.HasPrefix(ak, "acct:") {
+			if freshAccountKeys[ak] {
+				return ak, false
+			}
+			return ak, true
+		}
+		if freshLegacyHosts[hid] {
+			return ak, false
+		}
+		return ak, true
+	}
+
 	targets := map[int64]*term.Session{}
+	probeOnlyHosts := map[int64]*term.Session{}
 	for _, sn := range snaps {
-		if sn.Provider != "agy" || sn.HiddenAt > 0 || freshHosts[sn.HostID] {
+		if sn.Provider != "agy" || sn.HiddenAt > 0 {
 			continue
 		}
-		if sess := s.findRunningSessionForHosts(ownerID, sn.HostID, sn.Hosts); sess != nil && !freshHosts[sess.HostID] {
-			targets[sess.HostID] = sess
+		if sess := s.findRunningSessionForAgyAccount(ownerID, sn, hostAuths); sess != nil {
+			if _, needed := hostNeedsRefresh(sess.HostID); needed {
+				targets[sess.HostID] = sess
+			} else {
+				probeOnlyHosts[sess.HostID] = sess
+			}
 		}
 	}
 	for _, sess := range runningAll {
 		if sess.OwnerID != ownerID || sess.State() != term.StateRunning || sess.HostID <= 0 {
 			continue
 		}
-		if freshHosts[sess.HostID] || targets[sess.HostID] != nil || (hiddenAgyHosts[sess.HostID] && !visibleAgyHosts[sess.HostID]) {
+		if hiddenAgyHosts[sess.HostID] && !visibleAgyHosts[sess.HostID] {
 			continue
 		}
-		if s.sessionHasAgyPane(sess.ID) {
-			targets[sess.HostID] = sess
+		if !s.sessionHasAgyPane(sess.ID) {
+			continue
+		}
+		if _, needed := hostNeedsRefresh(sess.HostID); needed {
+			if targets[sess.HostID] == nil {
+				targets[sess.HostID] = sess
+			}
+		} else if probeOnlyHosts[sess.HostID] == nil {
+			probeOnlyHosts[sess.HostID] = sess
 		}
 	}
+
+	// Best-effort non-blocking auth probe on fresh/signed-out hosts so switching
+	// accounts on a host is detected without blocking GET /api/subscriptions.
+	for hid, sess := range probeOnlyHosts {
+		if targets[hid] != nil || s.closed.Load() {
+			continue
+		}
+		hostKey := fmt.Sprintf("%d\x00%d", ownerID, hid)
+		if !s.agyAuthProbe.tryStartAsync(hostKey) {
+			continue
+		}
+		runSess := sess
+		go func() {
+			defer s.agyAuthProbe.finishAsync(hostKey)
+			pctx, pcancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer pcancel()
+			_, newAuth := s.probeAgyHostAuth(pctx, runSess, "", 0, false)
+			if newAuth != nil && !newAuth.SignedOut && newAuth.ActiveEmail != "" {
+				newKey := agyAccountKey(newAuth.ActiveEmail)
+				if !freshAccountKeys[newKey] {
+					s.startAgyQuotaAsyncForAccount(pctx, runSess, newKey)
+				}
+			}
+		}()
+	}
+
 	if len(targets) == 0 {
-		return refreshing
+		return refreshingHosts, refreshingAccts
 	}
 	for _, sess := range targets {
-		if refreshing[sess.HostID] {
+		accKey, needed := hostNeedsRefresh(sess.HostID)
+		if !needed {
 			continue
 		}
-		cacheKey := fmt.Sprintf("%d\x00%d", ownerID, sess.HostID)
+		cacheKey := agyQuotaCacheKey(ownerID, sess.HostID, accKey)
 		if s.agyQuota.isInFlight(cacheKey) {
-			markRefreshing(sess.HostID)
+			markRefreshing(sess.HostID, accKey)
 			continue
 		}
 		if !s.agyQuota.nextAllowed(cacheKey, nowTime).IsZero() {
@@ -550,17 +740,31 @@ func (s *Server) refreshStaleAgyOnSubscriptionsView(ctx context.Context, ownerID
 		}
 		if s.store != nil {
 			rctx, rcancel := context.WithTimeout(ctx, 2*time.Second)
-			hostLast, herr := s.store.GetSubscriptionHostRefreshAt(rctx, ownerID, sess.HostID, "agy")
+			blocked := false
+			if strings.HasPrefix(accKey, "acct:") {
+				if acctLast, herr := s.store.GetAgyAccountRefreshAt(rctx, ownerID, sess.HostID, accKey); herr == nil && acctLast > 0 && nowSec-acctLast < agyCooldownSec {
+					blocked = true
+				}
+				if !blocked {
+					if capNext, cerr := s.store.GetAgyHostDistinctRefreshCapNextAt(rctx, ownerID, sess.HostID, accKey, agyCooldownSec, agyMaxDistinctAccountsPerWindow); cerr == nil && capNext > nowSec {
+						blocked = true
+					}
+				}
+			} else {
+				if hostLast, herr := s.store.GetSubscriptionHostRefreshAt(rctx, ownerID, sess.HostID, "agy"); herr == nil && hostLast > 0 && nowSec-hostLast < agyCooldownSec {
+					blocked = true
+				}
+			}
 			rcancel()
-			if herr == nil && hostLast > 0 && nowSec-hostLast < agyCooldownSec {
+			if blocked {
 				continue
 			}
 		}
-		if s.startAgyQuotaAsync(ctx, sess) {
-			markRefreshing(sess.HostID)
+		if s.startAgyQuotaAsyncForAccount(ctx, sess, accKey) {
+			markRefreshing(sess.HostID, accKey)
 		}
 	}
-	return refreshing
+	return refreshingHosts, refreshingAccts
 }
 
 func hostSetMatches(set map[int64]bool, primaryHostID int64, hosts []store.SubscriptionHost) bool {
@@ -593,6 +797,22 @@ func (s *Server) claimSubscriptionRefreshCooldowns(
 		return allowed, retryAfter, nextAt, 0, false, err
 	}
 	claimedAt = nextAt - cooldownSec
+	if provider == "agy" && strings.HasPrefix(accountKey, "acct:") && targetHostID > 0 {
+		acctAllowed, acctRetry, acctNextAt, aerr := s.store.TryClaimAgyAccountRefresh(ctx, ownerID, targetHostID, accountKey, cooldownSec, agyMaxDistinctAccountsPerWindow)
+		if aerr != nil {
+			rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = s.store.ResetSubscriptionRefresh(rctx, ownerID, provider, accountKey, claimedAt, prevRefreshAt)
+			rcancel()
+			return false, 0, 0, 0, false, aerr
+		}
+		if !acctAllowed {
+			rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = s.store.ResetSubscriptionRefresh(rctx, ownerID, provider, accountKey, claimedAt, prevRefreshAt)
+			rcancel()
+			return false, acctRetry, acctNextAt, 0, true, nil
+		}
+		return true, 0, nextAt, claimedAt, false, nil
+	}
 	if (provider == "opencode" || provider == "agy" || provider == "devin") && targetHostID > 0 {
 		hostAllowed, hostRetry, hostNextAt, herr := s.store.TryClaimSubscriptionHostRefresh(ctx, ownerID, targetHostID, provider, cooldownSec)
 		if herr != nil {
@@ -952,8 +1172,10 @@ func (s *Server) apiListSubscriptions(w http.ResponseWriter, r *http.Request) {
 	const maxConsistencyRounds = 3
 	var (
 		snaps                  []*store.SubscriptionSnapshot
+		hostAuths              map[int64]*store.AgyHostAuthState
 		nowTime                time.Time
 		refreshingAgyHosts     map[int64]bool
+		refreshingAgyAccounts  map[string]bool
 		refreshingOpenCodeKeys map[string]bool
 		refreshingDevinHosts   map[int64]bool
 		refreshingClaudeHosts  map[int64]bool
@@ -972,8 +1194,9 @@ func (s *Server) apiListSubscriptions(w http.ResponseWriter, r *http.Request) {
 			s.internalError(w, r, err)
 			return
 		}
+		hostAuths, _ = s.store.ListAgyHostAuthStates(r.Context(), u.ID)
 		nowTime = s.subscriptionNow()
-		refreshingAgyHosts = s.refreshStaleAgyOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime)
+		refreshingAgyHosts, refreshingAgyAccounts = s.refreshStaleAgyOnSubscriptionsView(r.Context(), u.ID, snaps, hostAuths, nowTime)
 		refreshingOpenCodeKeys = s.refreshStaleOpenCodeOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime)
 		refreshingDevinHosts = s.refreshDevinOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime)
 		refreshingClaudeHosts = s.sweepClaudeLogoutOnSubscriptionsView(u.ID, snaps, nowTime)
@@ -987,11 +1210,15 @@ func (s *Server) apiListSubscriptions(w http.ResponseWriter, r *http.Request) {
 	now := nowTime.Unix()
 	items := make([]subscriptionItem, 0, len(snaps))
 	for _, sn := range snaps {
-		item := s.subscriptionItemOf(sn, u.ID, now)
+		item := s.subscriptionItemOfWithAuths(sn, u.ID, now, hostAuths)
 		if sn.HiddenAt == 0 {
 			switch sn.Provider {
 			case "agy":
-				if hostSetMatches(refreshingAgyHosts, sn.HostID, sn.Hosts) {
+				if strings.HasPrefix(sn.AccountKey, "acct:") {
+					if refreshingAgyAccounts[sn.AccountKey] {
+						item.Refreshing = true
+					}
+				} else if hostSetMatches(refreshingAgyHosts, sn.HostID, sn.Hosts) {
 					item.Refreshing = true
 				}
 			case "opencode":
@@ -1017,7 +1244,7 @@ func (s *Server) apiListSubscriptions(w http.ResponseWriter, r *http.Request) {
 		Items:           items,
 		ServerTime:      now,
 		CooldownSeconds: int64(subscriptionRefreshCooldown / time.Second),
-		Refreshing:      forceRefreshing || len(refreshingAgyHosts) > 0 || len(refreshingOpenCodeKeys) > 0 || len(refreshingDevinHosts) > 0 || len(refreshingClaudeHosts) > 0,
+		Refreshing:      forceRefreshing || len(refreshingAgyHosts) > 0 || len(refreshingAgyAccounts) > 0 || len(refreshingOpenCodeKeys) > 0 || len(refreshingDevinHosts) > 0 || len(refreshingClaudeHosts) > 0,
 	})
 }
 
@@ -1125,9 +1352,17 @@ func (s *Server) apiRefreshSubscription(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	var hostAuths map[int64]*store.AgyHostAuthState
+	if req.Provider == "agy" && s.store != nil {
+		hostAuths, _ = s.store.ListAgyHostAuthStates(r.Context(), u.ID)
+	}
 	var sess *term.Session
 	if s.subscriptionRefreshFn == nil {
-		sess = s.findRunningSessionForHosts(u.ID, sn.HostID, sn.Hosts)
+		if req.Provider == "agy" {
+			sess = s.findRunningSessionForAgyAccount(u.ID, sn, hostAuths)
+		} else {
+			sess = s.findRunningSessionForHosts(u.ID, sn.HostID, sn.Hosts)
+		}
 		if sess == nil {
 			writeError(w, http.StatusConflict, "host_offline", "no active session on this account's host")
 			return
@@ -1235,15 +1470,17 @@ func (s *Server) apiRefreshSubscription(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if !handled {
-		// Antigravity is strictly capped at once every 15 minutes across all triggers
-		// (popover, Subscriptions open, manual Refresh, and gateway memory).
+		// Antigravity is strictly capped at once every 15 minutes per account
+		// (and at most 3 distinct accounts per host per 15 minutes) across all
+		// triggers (popover, Subscriptions open, manual Refresh, and memory).
 		if req.Provider == "agy" {
 			var nextSec int64
 			if sn.UpdatedAt > 0 && nowSec-sn.UpdatedAt < cooldownSec {
 				nextSec = sn.UpdatedAt + cooldownSec
 			}
 			if targetHostID > 0 {
-				if memNext := s.agyQuota.nextAllowed(fmt.Sprintf("%d\x00%d", u.ID, targetHostID), nowTime); !memNext.IsZero() && memNext.Unix() > nextSec {
+				cacheKey := agyQuotaCacheKey(u.ID, targetHostID, req.AccountKey)
+				if memNext := s.agyQuota.nextAllowed(cacheKey, nowTime); !memNext.IsZero() && memNext.Unix() > nextSec {
 					nextSec = memNext.Unix()
 				}
 			}
@@ -1399,10 +1636,15 @@ func (s *Server) apiRefreshSubscription(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		if errors.Is(refreshErr, errSubscriptionAccountChanged) {
-			// Never release OpenCode or Devin cooldowns on account_changed; Claude keeps its existing rollback.
+			// Never release OpenCode or Devin cooldowns on account_changed; Claude
+			// and agy release the requested account's claim (for agy, the host's
+			// actual account already had its fresh snapshot & cooldown recorded).
 			if req.Provider != "opencode" && req.Provider != "devin" && !joined {
 				rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
 				_ = s.store.ResetSubscriptionRefresh(rctx, u.ID, req.Provider, req.AccountKey, claimedAt, prevRefreshAt)
+				if req.Provider == "agy" && strings.HasPrefix(req.AccountKey, "acct:") && targetHostID > 0 {
+					_ = s.store.ResetAgyAccountRefresh(rctx, u.ID, targetHostID, req.AccountKey, claimedAt, 0)
+				}
 				rcancel()
 			}
 			writeError(w, http.StatusConflict, "account_changed", "another account is currently signed in on this host")
@@ -1472,7 +1714,7 @@ func (s *Server) refreshSubscriptionOnSession(ctx context.Context, sess *term.Se
 	now := s.subscriptionNow()
 	switch provider {
 	case "agy":
-		q, throttled, nextAt, err := s.readAgyQuotaOnDemand(ctx, sess, nil)
+		q, throttled, nextAt, err := s.readAgyQuotaOnDemandForAccount(ctx, sess, expectedAccountKey, nil)
 		if throttled {
 			return "", false, &agyThrottledError{nextAt: nextAt}
 		}
@@ -1481,6 +1723,11 @@ func (s *Server) refreshSubscriptionOnSession(ctx context.Context, sess *term.Se
 		}
 		if !q.Known {
 			return "", false, errors.New("antigravity quota unavailable")
+		}
+		if q.Account != "" {
+			if actualKey := agyAccountKey(q.Account); actualKey != "" {
+				return actualKey, false, nil
+			}
 		}
 		return expectedAccountKey, false, nil
 

@@ -806,7 +806,8 @@ func TestExitedAgentsRestartRecoveryAnd5Agents(t *testing.T) {
 		"address":  "10.0.0.1",
 		"port":     22,
 		"username": "alice",
-		"auth":     "ask",
+		"auth":     "password",
+		"password": "test-pass",
 	})
 	if hostResp.Status != 201 && hostResp.Status != 200 {
 		t.Fatalf("create host = %d %s", hostResp.Status, hostResp.Body)

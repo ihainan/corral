@@ -94,6 +94,12 @@ func ReadJSON(r io.Reader, dst any) error {
 	return nil
 }
 
+// DecodeFrameJSON is an alias for ReadJSON used by agent-package bridges so
+// manifest capability AST scans (which match proto.Read*) stay unambiguous.
+func DecodeFrameJSON(r io.Reader, dst any) error {
+	return ReadJSON(r, dst)
+}
+
 func writeAll(w io.Writer, buf []byte) error {
 	for len(buf) > 0 {
 		n, err := w.Write(buf)

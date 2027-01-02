@@ -59,22 +59,26 @@ var (
 // Its workspaces/agents layout mirrors herdrSummary so the frontend list,
 // sorting, badges, grouping and search work uniformly across both multiplexers.
 type tmuxSummary struct {
-	T             string           `json:"t"`
-	Session       string           `json:"session"`
-	SessionID     string           `json:"session_id,omitempty"`
-	ServerPID     string           `json:"server_pid,omitempty"`
-	SocketPath    string           `json:"socket_path,omitempty"`
-	HostShort     string           `json:"host_short,omitempty"`
-	Workspaces    []herdrWorkspace `json:"workspaces"`
-	Waiting       int              `json:"waiting"`
-	FocusedWindow string           `json:"focused_window,omitempty"`
-	FocusedPane   string           `json:"focused_pane,omitempty"`
-	FocusedAgent  string           `json:"focused_agent,omitempty"`
-	FocusedCmd    string           `json:"focused_cmd,omitempty"`
-	ScanSeq       uint64           `json:"scan_seq,omitempty"`
-	FGInputSeq    uint64           `json:"fg_input_seq,omitempty"`
-	Lost          bool             `json:"lost,omitempty"`
-	LostAt        int64            `json:"lost_at,omitempty"`
+	T              string                    `json:"t"`
+	Session        string                    `json:"session"`
+	SessionID      string                    `json:"session_id,omitempty"`
+	ServerPID      string                    `json:"server_pid,omitempty"`
+	SocketPath     string                    `json:"socket_path,omitempty"`
+	HostShort      string                    `json:"host_short,omitempty"`
+	Workspaces     []herdrWorkspace          `json:"workspaces"`
+	Waiting        int                       `json:"waiting"`
+	FocusedWindow  string                    `json:"focused_window,omitempty"`
+	FocusedPane    string                    `json:"focused_pane,omitempty"`
+	FocusedAgent   string                    `json:"focused_agent,omitempty"`
+	FocusedCmd     string                    `json:"focused_cmd,omitempty"`
+	ScanSeq        uint64                    `json:"scan_seq,omitempty"`
+	FGInputSeq     uint64                    `json:"fg_input_seq,omitempty"`
+	Lost           bool                      `json:"lost,omitempty"`
+	LostAt         int64                     `json:"lost_at,omitempty"`
+	GitLandedByCwd map[string]*GitLandedInfo `json:"git_landed_by_cwd,omitempty"`
+	// Internal fields populated by HostObserver for Inbox v2 delivery normalization (never serialized).
+	inboxRawStatus map[string]string
+	inboxRawMarks  map[string]string
 }
 
 // tmuxPaneRecord is one row from the fixed read-only `tmux list-panes -a -F ...` query.
@@ -715,6 +719,44 @@ func pickBestTmuxPaneProc(cands []*convoProc) *convoProc {
 
 func tmuxOccupantID(p *convoProc) string {
 	return fmt.Sprintf("%s:%d:%d", p.agent, p.pid, p.start)
+}
+
+// tmuxCanonicalProcIdentity builds a watcher-independent process occupant
+// identity shared by BOTH tmux_watch.go and host_observer.go so live sessions
+// and HostObserver produce byte-identical Inbox v2 event_key and turn_mark.
+func tmuxCanonicalProcIdentity(p *convoProc, serverPID, paneID string) string {
+	if p != nil && p.pid > 0 && p.start > 0 {
+		return fmt.Sprintf("%d:%d", p.pid, p.start)
+	}
+	if p != nil && p.pid > 0 {
+		return fmt.Sprintf("pid:%d", p.pid)
+	}
+	if p != nil && p.sid != "" && p.sid != convoNoSession {
+		return "sid:" + p.sid
+	}
+	if serverPID != "" && paneID != "" {
+		return serverPID + ":" + paneID
+	}
+	return "pane:" + paneID
+}
+
+func tmuxCanonicalProcIdentityFromState(ps *tmuxPaneState, paneID string) string {
+	if ps == nil {
+		return "pane:" + paneID
+	}
+	if ps.pid > 0 && ps.start > 0 {
+		return fmt.Sprintf("%d:%d", ps.pid, ps.start)
+	}
+	if ps.pid > 0 {
+		return fmt.Sprintf("pid:%d", ps.pid)
+	}
+	if ps.sid != "" && ps.sid != convoNoSession {
+		return "sid:" + ps.sid
+	}
+	if ps.serverPID != "" && paneID != "" {
+		return ps.serverPID + ":" + paneID
+	}
+	return "pane:" + paneID
 }
 
 func tmuxTerminalID(serverPID, paneID string, p *convoProc) string {
@@ -2020,6 +2062,15 @@ func (tr *tmuxSessionTracker) applyScanFull(
 							cwd = pane.CurrentPath
 						}
 						thread, bare := codexTitleParts(prev.agent, prev.lastTitle, cwd)
+						if isAgyAgent(prev.agent) {
+							agThread, agBare := agyTitleParts(prev.agent, prev.lastTitle, cwd)
+							if agThread != "" && thread == "" {
+								thread = agThread
+							}
+							if agBare {
+								bare = true
+							}
+						}
 						var wt *agentWorktree
 						if lookupWorktree != nil && cwd != "" {
 							wt = lookupWorktree(cwd)
@@ -2424,8 +2475,14 @@ func (tr *tmuxSessionTracker) applyScanFull(
 		if isCodexAgent(proc.agent) && thread == "" && codexTitleWaits(pane.PaneTitle) {
 			bare = true
 		}
-		if !bare && agyTitleBare(proc.agent, pane.PaneTitle, cwd) {
-			bare = true
+		if isAgyAgent(proc.agent) {
+			agThread, agBare := agyTitleParts(proc.agent, pane.PaneTitle, cwd)
+			if agThread != "" && thread == "" {
+				thread = agThread
+			}
+			if agBare {
+				bare = true
+			}
 		}
 		if isTmuxDefaultHostTitle(pane.PaneTitle, pane.HostShort) {
 			thread, bare = "", true
@@ -2443,6 +2500,7 @@ func (tr *tmuxSessionTracker) applyScanFull(
 		if isAgyAgent(proc.agent) && st.failed != "" && (st.status == herdr.StatusDone || st.status == herdr.StatusIdle) && (st.agyFailedRound == 0 || st.agyFailedRound == st.round) {
 			liveFailed = st.failed
 		}
+		turnTok := tmuxDeliveryTurnToken(tmuxCanonicalProcIdentity(proc, pane.ServerPID, pane.PaneID), st.codexTurnMark)
 		ws.Agents = append(ws.Agents, herdrAgent{
 			PaneID:      pane.PaneID,
 			PaneIndex:   &pIdx,
@@ -2457,6 +2515,8 @@ func (tr *tmuxSessionTracker) applyScanFull(
 			Session:     sid,
 			Since:       st.since,
 			Round:       st.round,
+			Mark:        turnTok,
+			TurnMark:    opaqueTurnMark(turnTok),
 			TerminalID:  termID,
 			WaitKind:    st.waitKind,
 			Interrupted: st.interrupted,
@@ -2627,6 +2687,15 @@ func (tr *tmuxSessionTracker) applyScanFull(
 			ws.Status = higherAgentStatus(ws.Status, ex.status)
 			pIdx := ex.paneIdx
 			thread, bare := codexTitleParts(ex.agent, ex.title, ex.cwd)
+			if isAgyAgent(ex.agent) {
+				agThread, agBare := agyTitleParts(ex.agent, ex.title, ex.cwd)
+				if agThread != "" && thread == "" {
+					thread = agThread
+				}
+				if agBare {
+					bare = true
+				}
+			}
 			var wt *agentWorktree
 			if lookupWorktree != nil && ex.cwd != "" {
 				wt = lookupWorktree(ex.cwd)
@@ -2644,6 +2713,7 @@ func (tr *tmuxSessionTracker) applyScanFull(
 				Session:           ex.sid,
 				Since:             ex.since,
 				Round:             ex.round,
+				TurnMark:          "exit:" + ex.instanceID,
 				TerminalID:        tmuxTerminalID(ex.serverPID, ex.paneID, &convoProc{agent: ex.agent, pid: ex.pid, start: ex.start}),
 				Failed:            ex.failed,
 				Exited:            true,
@@ -3205,18 +3275,37 @@ func (ws *tmuxWatchedSession) publishMeta(seq uint64, b []byte, events *eventHub
 		return
 	}
 	ws.pubMu.Lock()
-	if seq <= ws.publishedSeq {
+	if seq <= ws.publishedSeq || ws.sess.CurrentPersistence() != store.PersistTmux {
 		ws.pubMu.Unlock()
 		return
 	}
-	if ws.sess.CurrentPersistence() != store.PersistTmux {
+	ws.pubMu.Unlock()
+
+	pubBytes := b
+	var inboxSrv string
+	if events != nil && events.s != nil {
+		info := ws.sess.Info()
+		inboxSrv = info.InboxServerKey
+		rawMarks := events.s.tmuxWatch.snapshotTurnMarks(ws.sess.ID)
+		resolved := events.s.recordInboxDeliveriesFromRawMetaForSession(
+			ws.sess, ws.sess.OwnerID, ws.sess.HostID, info.InboxServerKey, info.SourceLabel, "tmux",
+			b, nil, rawMarks, true,
+		)
+		pubBytes = injectTurnMarksIntoTmuxMeta(b, resolved)
+	}
+
+	ws.pubMu.Lock()
+	if seq <= ws.publishedSeq || ws.sess.CurrentPersistence() != store.PersistTmux {
 		ws.pubMu.Unlock()
 		return
 	}
 	ws.publishedSeq = seq
-	ws.sess.PublishMeta(b)
+	ws.sess.PublishMeta(pubBytes)
 	ws.pubMu.Unlock()
 	if events != nil {
+		if events.s != nil {
+			events.s.autoWakeSnoozedFromRawMeta(ws.sess.OwnerID, ws.sess.HostID, inboxSrv, pubBytes)
+		}
 		events.NotifyAgentsChanged(ws.sess.OwnerID, ws.sess.HostID)
 	}
 }
@@ -4182,6 +4271,83 @@ func (m *tmuxWatchManager) waitingCount(userID int64) int {
 		w.mu.Unlock()
 	}
 	return len(seen)
+}
+
+// tmuxDeliveryTurnToken builds a stable, restart-safe turn mark for a tmux
+// pane when an explicit turn mark (such as Codex/Agy transcript turn mark) is
+// available. Returns "" otherwise so inbox_delivery_watermarks handles
+// transition-based sequence numbering ("seq:<N>") without relying on ephemeral
+// display round numbers.
+func tmuxDeliveryTurnToken(procIdentity, codexTurnMark string) string {
+	tm := strings.TrimSpace(codexTurnMark)
+	if tm == "" {
+		return ""
+	}
+	occ := strings.TrimSpace(procIdentity)
+	if occ != "" {
+		return occ + "#" + tm
+	}
+	return tm
+}
+
+// currentTurnMark returns the opaque native Inbox v2 turn mark for a watched
+// tmux pane when an explicit codexTurnMark exists, or "" otherwise (watermarks
+// resolve seq:<N> on demand without mutating tmuxPaneState).
+func (m *tmuxWatchManager) currentTurnMark(sessID, paneID string) string {
+	if m == nil || sessID == "" || paneID == "" {
+		return ""
+	}
+	m.mu.Lock()
+	w := m.sessToHost[sessID]
+	m.mu.Unlock()
+	if w == nil {
+		return ""
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	ws := w.sessions[sessID]
+	if ws == nil || ws.tracker == nil {
+		return ""
+	}
+	ps := ws.tracker.panes[paneID]
+	if ps == nil {
+		return ""
+	}
+	return opaqueTurnMark(tmuxDeliveryTurnToken(tmuxCanonicalProcIdentityFromState(ps, paneID), ps.codexTurnMark))
+}
+
+// snapshotTurnMarks returns a map of paneID -> opaque native turn mark for
+// all live panes in a watched tmux session (only explicit codexTurnMark tokens;
+// panes without codexTurnMark stay empty so watermarks assign seq:<N> cleanly).
+func (m *tmuxWatchManager) snapshotTurnMarks(sessID string) map[string]string {
+	if m == nil || sessID == "" {
+		return nil
+	}
+	m.mu.Lock()
+	w := m.sessToHost[sessID]
+	m.mu.Unlock()
+	if w == nil {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	ws := w.sessions[sessID]
+	if ws == nil || ws.tracker == nil || len(ws.tracker.panes) == 0 {
+		return nil
+	}
+	var out map[string]string
+	for paneID, ps := range ws.tracker.panes {
+		if ps == nil {
+			continue
+		}
+		if tok := opaqueTurnMark(tmuxDeliveryTurnToken(tmuxCanonicalProcIdentityFromState(ps, paneID), ps.codexTurnMark)); tok != "" {
+			if out == nil {
+				out = make(map[string]string)
+			}
+			out[paneID] = tok
+		}
+	}
+	return out
 }
 
 // currentRound returns the current round, status, and turn start time for a

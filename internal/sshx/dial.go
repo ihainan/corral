@@ -6,10 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -69,6 +71,11 @@ type Target struct {
 	// host check only.
 	ProbeOnly bool
 
+	// RequireKeySign, when true with PrivateKey set, fails the dial with
+	// ErrKeyNotChallenged if the SSH handshake succeeds without invoking the
+	// private key signer (e.g. a server accepting SSH "none" auth).
+	RequireKeySign bool
+
 	// Jump, when set, is the host this one is reached through: the gateway
 	// connects to it, and from there to Address:Port. The network guard
 	// applies to the jump host's address; the second hop starts on the jump
@@ -123,6 +130,42 @@ var ErrAuthNotOffered = fmt.Errorf("%w: the host does not offer this way of sign
 // Corral does not support. It is an ErrAuthFailed.
 var ErrInteractiveAuthRequired = fmt.Errorf("%w: the host requires interactive authentication", ErrAuthFailed)
 
+// ErrKeyNotChallenged: the host allowed authentication to succeed without
+// challenging our private key signer (for example, it accepted SSH "none" auth).
+var ErrKeyNotChallenged = fmt.Errorf("%w: the host did not verify the SSH key", ErrAuthFailed)
+
+type trackingSigner struct {
+	ssh.Signer
+	used *atomic.Bool
+}
+
+func (s *trackingSigner) Sign(rand io.Reader, data []byte) (*ssh.Signature, error) {
+	s.used.Store(true)
+	return s.Signer.Sign(rand, data)
+}
+
+type algorithmTrackingSigner struct {
+	ssh.AlgorithmSigner
+	used *atomic.Bool
+}
+
+func (s *algorithmTrackingSigner) Sign(rand io.Reader, data []byte) (*ssh.Signature, error) {
+	s.used.Store(true)
+	return s.AlgorithmSigner.Sign(rand, data)
+}
+
+func (s *algorithmTrackingSigner) SignWithAlgorithm(rand io.Reader, data []byte, algorithm string) (*ssh.Signature, error) {
+	s.used.Store(true)
+	return s.AlgorithmSigner.SignWithAlgorithm(rand, data, algorithm)
+}
+
+func wrapTrackingSigner(signer ssh.Signer, used *atomic.Bool) ssh.Signer {
+	if alg, ok := signer.(ssh.AlgorithmSigner); ok {
+		return &algorithmTrackingSigner{AlgorithmSigner: alg, used: used}
+	}
+	return &trackingSigner{Signer: signer, used: used}
+}
+
 var errInteractiveAuthAbort = errors.New("interactive authentication required")
 
 // ErrProbed: a ProbeOnly dial reached the host as far as signing in (its key
@@ -144,6 +187,7 @@ func Dial(ctx context.Context, guard *netguard.Guard, t Target) (*Result, error)
 	defer cancel()
 
 	var auths []ssh.AuthMethod
+	var keySignUsed atomic.Bool
 	if len(t.PrivateKey) > 0 {
 		var signer ssh.Signer
 		var err error
@@ -154,6 +198,9 @@ func Dial(ctx context.Context, guard *netguard.Guard, t Target) (*Result, error)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("cannot use private key: %w", err)
+		}
+		if t.RequireKeySign {
+			signer = wrapTrackingSigner(signer, &keySignUsed)
 		}
 		auths = append(auths, ssh.PublicKeys(signer))
 	}
@@ -302,6 +349,11 @@ func Dial(ctx context.Context, guard *netguard.Guard, t Target) (*Result, error)
 			return nil, errHandshakeThroughJump
 		}
 		return nil, err
+	}
+	if t.RequireKeySign && len(t.PrivateKey) > 0 && !keySignUsed.Load() {
+		c.Close()
+		closeAll()
+		return nil, ErrKeyNotChallenged
 	}
 	_ = conn.SetDeadline(time.Time{})
 	client := ssh.NewClient(c, chans, reqs)

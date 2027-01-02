@@ -318,7 +318,10 @@ globalThis.__wtTestLogic = logic
 
 const cacheSrc = readFileSync(fileURLToPath(new URL('../src/terminal/worktreeCache.ts', import.meta.url)), 'utf8')
 const patchedCache = cacheSrc
-  .replace(/^import \{ api \} from '\.\.\/api'\r?\n/m, 'const api = (...a) => globalThis.__wtTestApi(...a);\n')
+  .replace(
+    /^import \{[^}]+\} from '\.\.\/api'\r?\n/m,
+    'class ApiError extends Error { constructor(status, code, msg) { super(msg); this.status = status; this.code = code; } }\nconst api = (...a) => globalThis.__wtTestApi(...a);\n',
+  )
   .replace(/^import \{[\s\S]*?\} from '\.\/worktreeLogic'\r?\n/m, 'const { normalizeDirPath } = globalThis.__wtTestLogic;\n')
 const cacheOut = ts.transpileModule(patchedCache, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
@@ -345,13 +348,13 @@ assert.equal(r2.main_path, '/home/alice/acme')
 await cache.fetchHostWorktrees('s1', 10, '/home/alice/acme/nested-wt')
 assert.equal(apiCalls, 1, 'worktree path returned in list should hit cache')
 // Longest-prefix lookup returns linked worktree state for nested subdir, not main repo false state.
-assert.deepEqual(cache.getCachedWorktreeForDir(10, '/home/alice/acme/nested-wt/src'), {
+assert.deepEqual(cache.getCachedWorktreeForDir(10, '/home/alice/acme/nested-wt/src', 's1'), {
   worktree: true,
   path: '/home/alice/acme/nested-wt',
   mainPath: '/home/alice/acme',
   branch: 'feat/nested',
 })
-assert.deepEqual(cache.getCachedWorktreeForDir(10, '/home/alice/acme/src'), {
+assert.deepEqual(cache.getCachedWorktreeForDir(10, '/home/alice/acme/src', 's1'), {
   worktree: false,
   path: '/home/alice/acme',
 })
@@ -447,6 +450,59 @@ assert.deepEqual(cache.getCachedWorktreeForDir(22, '/home/alice/wt-b'), {
   mainPath: '/home/alice/repo-b',
   branch: 'b',
 })
+
+// 10. P1-05: Aborting a coalesced prefetch AbortSignal must NOT poison or reject
+// a concurrent non-aborted caller sharing listInFlight.
+{
+  let resolveFetch
+  let seenSignal = null
+  apiImpl = (_m, _u, _b, opts) => {
+    seenSignal = opts?.signal ?? null
+    return new Promise((resolve) => {
+      resolveFetch = resolve
+    })
+  }
+  const ac = new AbortController()
+  const prefetchP = cache.fetchHostWorktrees('s1', 30, '/home/alice/shared-repo', { signal: ac.signal })
+  const menuP = cache.fetchHostWorktrees('s1', 30, '/home/alice/shared-repo')
+  assert.equal(seenSignal, null, 'shared listInFlight request must not bind caller AbortSignal')
+  ac.abort()
+  await assert.rejects(prefetchP, (err) => err && err.code === 'aborted')
+  resolveFetch({
+    repo: true,
+    main_path: '/home/alice/shared-repo',
+    worktrees: [{ path: '/home/alice/shared-repo', main: true, branch: 'main' }],
+  })
+  const menuRes = await menuP
+  assert.equal(menuRes.repo, true)
+  assert.equal(menuRes.main_path, '/home/alice/shared-repo')
+  // Pre-aborted signal rejects immediately without firing an API call.
+  const callsBefore = apiCalls
+  const preAborted = new AbortController()
+  preAborted.abort()
+  await assert.rejects(
+    cache.fetchHostWorktrees('s1', 30, '/home/alice/never-called', { signal: preAborted.signal }),
+    (err) => err && err.code === 'aborted',
+  )
+  assert.equal(apiCalls, callsBefore)
+}
+
+// 11. P1-06: Fresh non-Git directory must notify worktreeCache subscribers once
+// so draft branch chip hides, while timeout does not notify or cache.
+{
+  const beforeNoRepo = cacheNotifications
+  apiImpl = async () => ({ repo: false, reason: 'norepo' })
+  await cache.fetchHostWorktrees('s1', 31, '/tmp/plain-dir')
+  assert.equal(cacheNotifications, beforeNoRepo + 1, 'fresh non-Git result must notify subscribers')
+  // Repeated identical non-Git result is a no-op notification.
+  await cache.fetchHostWorktrees('s1', 31, '/tmp/plain-dir', { force: true })
+  assert.equal(cacheNotifications, beforeNoRepo + 1, 'identical non-Git result should not spuriously notify')
+  // Timeout must neither cache nor notify.
+  apiImpl = async () => ({ repo: false, reason: 'timeout' })
+  await cache.fetchHostWorktrees('s1', 31, '/tmp/timeout-dir')
+  assert.equal(cache.peekCachedWorktrees(31, '/tmp/timeout-dir', 's1'), null)
+  assert.equal(cacheNotifications, beforeNoRepo + 1)
+}
 unsub()
 
 console.log('test-worktree-recog: all assertions passed')

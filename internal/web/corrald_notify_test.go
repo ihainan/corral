@@ -396,7 +396,7 @@ func setupCorraldNotifyEnvWithToken(t *testing.T, enableCorrald bool, instanceTo
 		},
 	})
 	t.Cleanup(func() { mgr.Close() })
-	h.srv.corrald = mgr
+	h.srv.setCorraldManager(mgr)
 	h.srv.wireCorraldEvents()
 
 	hookURL := hookSrv.URL + "/alice"
@@ -551,7 +551,7 @@ func attachSecondUserOnSameAccount(t *testing.T, env *corraldNotifyEnv, name str
 	}); err != nil {
 		t.Fatal(err)
 	}
-	env.h.srv.corrald.OnHostConnected(context.Background(), uid, hRec.ID, name, env.fp, "testuser", env.sshCl)
+	env.h.srv.CorraldManager().OnHostConnected(context.Background(), uid, hRec.ID, name, env.fp, "testuser", env.sshCl)
 	return uid, hRec.ID
 }
 
@@ -1195,7 +1195,7 @@ func TestCorraldNotify_NoPushOnDisconnectPauseDetachDeleteUserGoneShutdown(t *te
 		_ = waitNote(t, env.notes, 3*time.Second)
 		_ = waitWebhook(t, env.webhooks, 3*time.Second)
 
-		if err := env.h.srv.corrald.Pause(context.Background(), env.uid, env.hostID, "admin"); err != nil {
+		if err := env.h.srv.CorraldManager().Pause(context.Background(), env.uid, env.hostID, "admin"); err != nil {
 			t.Fatalf("Pause failed: %v", err)
 		}
 		waitForAgentsWaiting(t, env.h.srv, env.uid, 0, 2*time.Second)
@@ -1219,7 +1219,7 @@ func TestCorraldNotify_NoPushOnDisconnectPauseDetachDeleteUserGoneShutdown(t *te
 
 		// Detach admin's host and remove it -> NO push, admin waiting=0, bob waiting=1.
 		acct := hostAccountID{fingerprint: env.fp, username: "testuser"}
-		env.h.srv.corrald.DetachHost(env.hostID)
+		env.h.srv.CorraldManager().DetachHost(env.hostID)
 		_ = env.h.store.DeleteHost(context.Background(), env.uid, env.hostID)
 		env.h.srv.onCorraldHostRemoved(context.Background(), env.uid, acct)
 		if env.h.srv.agentsWaiting(env.uid) != 0 || env.h.srv.agentsWaiting(bobID) != 1 {
@@ -1589,7 +1589,7 @@ func TestNoCorrald_Main41d32f4Parity_P2cbScenarios(t *testing.T) {
 	}
 
 	// Verify corrald never subscribes or pushes on a corrald-disabled host.
-	env.h.srv.corrald.OnHostConnected(context.Background(), env.uid, env.hostID, "admin", env.fp, "testuser", env.sshCl)
+	env.h.srv.CorraldManager().OnHostConnected(context.Background(), env.uid, env.hostID, "admin", env.fp, "testuser", env.sshCl)
 	time.Sleep(60 * time.Millisecond)
 	if got := env.daemon.watchCalls.Load(); got != 0 {
 		t.Fatalf("expected 0 agent.watch calls on corrald-disabled host, got %d", got)
@@ -2242,7 +2242,7 @@ func TestCorraldNotify_ReviewJ4_CancelRateLimitedSummaryOnLifecycleClear(t *test
 		_ = waitWebhook(t, env.webhooks, 3*time.Second)
 
 		emit(env, "w1:p2", 1, herdr.StatusWorking, herdr.StatusBlocked)
-		if err := env.h.srv.corrald.Pause(context.Background(), env.uid, env.hostID, "admin"); err != nil {
+		if err := env.h.srv.CorraldManager().Pause(context.Background(), env.uid, env.hostID, "admin"); err != nil {
 			t.Fatalf("Pause failed: %v", err)
 		}
 		waitForAgentsWaiting(t, env.h.srv, env.uid, 0, 2*time.Second)
@@ -2255,7 +2255,7 @@ func TestCorraldNotify_ReviewJ4_CancelRateLimitedSummaryOnLifecycleClear(t *test
 		_ = waitWebhook(t, env.webhooks, 3*time.Second)
 
 		emit(env, "w1:p2", 1, herdr.StatusWorking, herdr.StatusBlocked)
-		env.h.srv.corrald.DetachHost(env.hostID)
+		env.h.srv.CorraldManager().DetachHost(env.hostID)
 		waitForAgentsWaiting(t, env.h.srv, env.uid, 0, 2*time.Second)
 		assertNoWebhook(t, env.webhooks, 450*time.Millisecond)
 	})
@@ -2559,7 +2559,7 @@ func TestCorraldNotify_MultiUserCapIsolation_SharedAndIsolatedConns(t *testing.T
 			t.Cleanup(func() { corraldMaxBlockedPerUser = origCap })
 
 			bobUID, _ := attachSecondUserOnSameAccount(t, env, "bob")
-			if got := env.h.srv.corrald.SharedConnCount(); got != tc.wantConns {
+			if got := env.h.srv.CorraldManager().SharedConnCount(); got != tc.wantConns {
 				t.Fatalf("SharedConnCount() = %d, want %d", got, tc.wantConns)
 			}
 

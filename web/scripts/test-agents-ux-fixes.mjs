@@ -348,7 +348,7 @@ const appCss = readSrc('../src/styles/app.css')
 {
   assert.match(appSrc, /export function PhoneTabBar\b/)
   assert.match(agentsChatSrc, /className="term-bar agents-phone-list-bar"/)
-  assert.match(agentsChatSrc, /\{screen === 'list' && <PhoneTabBar active="agents" \/>\}/)
+  assert.match(agentsChatSrc, /\{screen === 'list' && !\(mobileView === 'inbox' && mobileInboxDetail\) && <PhoneTabBar active="agents" \/>\}/)
   // Phone list header has no navigate('/') back arrow
   const phoneHeaderMatch = /const phoneHeaderBar =[\s\S]*?const phoneBody =/.exec(agentsChatSrc)
   assert.ok(phoneHeaderMatch, 'expected phoneHeaderBar block in AgentsChat.tsx')
@@ -369,9 +369,9 @@ const appCss = readSrc('../src/styles/app.css')
     rankSearchMatches(rows, 'claude').map((r) => r.key),
     ['3', '2', '1'],
   )
-  assert.equal(tZh('agentTabs.new'), '打开另一个智能体')
-  assert.equal(tEn('agentTabs.new'), 'Open another agent')
-  assert.match(agentTabsSrc, /<ListPlus size=\{17\} \/>/)
+  assert.equal(tZh('agentTabs.new'), '新建对话')
+  assert.equal(tEn('agentTabs.new'), 'New conversation')
+  assert.match(agentTabsSrc, /<Plus size=\{16\} \/>/)
   assert.match(agentsChatSrc, /toast\(t\('agentTabs\.alreadyOpen', \{ name \}\)\)/)
 }
 
@@ -415,7 +415,7 @@ const appCss = readSrc('../src/styles/app.css')
 
 // --- 083: Hovering italic preview tab explains replacement & double-click pinning ---
 {
-  assert.equal(tZh('agentTabs.previewTip'), '预览：打开其他智能体时会被替换，双击固定')
+  assert.equal(tZh('agentTabs.previewTip'), '预览：打开其他智能体时会被替换，双击保持打开')
   assert.match(tEn('agentTabs.previewTip'), /double-click/i)
   assert.match(agentTabsSrc, /v\.tab\.preview \? t\('agentTabs\.previewTip'\) : ''/)
 }

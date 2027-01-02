@@ -43,6 +43,8 @@ func NormalizePermissionAgentKind(kind string) string {
 	switch kind {
 	case "", PermissionAgentClaude:
 		return PermissionAgentClaude
+	case PermissionAgentAgyACP:
+		return PermissionAgentAgyACP
 	default:
 		return kind
 	}

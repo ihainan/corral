@@ -347,6 +347,83 @@ const makeSeq = (prefix) => {
   const mig = migrateWorkspaceKey(s2.state, '1||p2', '1||p2-renamed')
   assert.equal(mig.changed, true)
   assert.equal(mig.state.groups[1].tabs[0].key, '1||p2-renamed')
+
+  // Deduplication when both pre-meta key and upgraded key exist in the same group:
+  // pinned pre-meta tab + duplicate preview upgraded tab -> collapses to 1 pinned tab and keeps focus.
+  const oldTmuxKey = '23|tmux||name:demo|%1'
+  const newTmuxKey = '23|tmux|/tmp/tmux-1000/default#99|$0|%1'
+  const dupSameGroup = {
+    groups: [
+      {
+        id: 'g1',
+        tabs: [
+          { id: 't0', key: '1||other', s: 's0', pane: 'p0' },
+          { id: 't-old', key: oldTmuxKey, s: 's-tmux', pane: '%1' },
+          { id: 't-new', key: newTmuxKey, s: 's-tmux', pane: '%1', preview: true },
+        ],
+        front: 't-new',
+      },
+    ],
+    focusedGroupId: 'g1',
+    direction: 'row',
+    ratioRow: 50,
+    ratioCol: 50,
+  }
+  const dedup1 = migrateWorkspaceKey(dupSameGroup, oldTmuxKey, newTmuxKey)
+  assert.equal(dedup1.changed, true)
+  assert.equal(dedup1.state.groups[0].tabs.length, 2)
+  assert.deepEqual(
+    dedup1.state.groups[0].tabs.map((t) => ({ id: t.id, key: t.key, preview: t.preview })),
+    [
+      { id: 't0', key: '1||other', preview: undefined },
+      { id: 't-old', key: newTmuxKey, preview: undefined },
+    ],
+  )
+  assert.equal(dedup1.state.groups[0].front, 't-old', 'front redirects from dropped preview duplicate to surviving pinned tab')
+
+  // Deduplication when preview old tab + pinned new tab exist in same group -> keeps pinned new tab.
+  const dupReverse = {
+    groups: [
+      {
+        id: 'g1',
+        tabs: [
+          { id: 't-old', key: oldTmuxKey, s: 's-tmux', pane: '%1', preview: true },
+          { id: 't-new', key: newTmuxKey, s: 's-tmux', pane: '%1' },
+        ],
+        front: 't-old',
+      },
+    ],
+    focusedGroupId: 'g1',
+    direction: 'row',
+    ratioRow: 50,
+    ratioCol: 50,
+  }
+  const dedup2 = migrateWorkspaceKey(dupReverse, oldTmuxKey, newTmuxKey)
+  assert.equal(dedup2.changed, true)
+  assert.equal(dedup2.state.groups[0].tabs.length, 1)
+  assert.equal(dedup2.state.groups[0].tabs[0].id, 't-new')
+  assert.equal(dedup2.state.groups[0].tabs[0].preview, undefined)
+  assert.equal(dedup2.state.groups[0].front, 't-new')
+
+  // Cross-group deduplication collapses an emptied split group and preserves pinned status.
+  const dupAcrossGroups = {
+    groups: [
+      { id: 'g1', tabs: [{ id: 't-old', key: oldTmuxKey, s: 's-tmux', pane: '%1' }], front: 't-old' },
+      { id: 'g2', tabs: [{ id: 't-new', key: newTmuxKey, s: 's-tmux', pane: '%1', preview: true }], front: 't-new' },
+    ],
+    focusedGroupId: 'g1',
+    direction: 'row',
+    ratioRow: 50,
+    ratioCol: 50,
+  }
+  const dedup3 = migrateWorkspaceKey(dupAcrossGroups, oldTmuxKey, newTmuxKey)
+  assert.equal(dedup3.changed, true)
+  assert.equal(dedup3.state.groups.length, 1)
+  assert.equal(dedup3.state.groups[0].id, 'g2')
+  assert.equal(dedup3.state.groups[0].tabs.length, 1)
+  assert.equal(dedup3.state.groups[0].tabs[0].key, newTmuxKey)
+  assert.equal(dedup3.state.groups[0].tabs[0].preview, undefined, 'pinned status from dropped tab is preserved')
+  assert.equal(dedup3.state.focusedGroupId, 'g2')
 }
 
 // ============================================================================
@@ -561,11 +638,11 @@ const makeSeq = (prefix) => {
 }
 
 // ============================================================================
-// 10. Review #1: Multi-window storage sync must never ping-pong localStorage
+// 10. Model A: Multi-window independent workspaces (per-window storage keys)
 // ============================================================================
 {
   const user = 7
-  const base = {
+  const baseA = {
     groups: [
       { id: 'g1', tabs: [{ id: 't1', key: 'A', s: 's1', pane: 'p1' }], front: 't1' },
       { id: 'g2', tabs: [{ id: 't2', key: 'B', s: 's1', pane: 'p2' }], front: 't2' },
@@ -575,71 +652,47 @@ const makeSeq = (prefix) => {
     ratioRow: 50,
     ratioCol: 50,
   }
-
-  let sharedStorageRaw = JSON.stringify(serializeWorkspace(user, base))
-  let writeCount = 0
-
-  const makeWindow = (initialFocus) => {
-    const res = deserializeWorkspace(sharedStorageRaw, user, { windowFocusedGroupId: initialFocus })
-    return {
-      state: res.state,
-      lastSharedSig: sharedWorkspaceSignature(user, res.state),
-      fromRemote: false,
-    }
+  const baseB = {
+    groups: [{ id: 'g1', tabs: [{ id: 't9', key: 'Z', s: 's9', pane: 'p9' }], front: 't9' }],
+    focusedGroupId: 'g1',
+    direction: 'row',
+    ratioRow: 50,
+    ratioCol: 50,
   }
 
-  const winA = makeWindow('g1')
-  const winB = makeWindow('g2')
-  const windows = [winA, winB]
+  // Each window writes strictly to its own `corral.agentWindow.<winId>` key.
+  const localStore = new Map([
+    ['corral.agentWindow.wA', JSON.stringify({ v: 1, user, winId: 'wA', workspace: serializeWorkspace(user, baseA), savedAt: 1 })],
+    ['corral.agentWindow.wB', JSON.stringify({ v: 1, user, winId: 'wB', workspace: serializeWorkspace(user, baseB), savedAt: 1 })],
+  ])
 
-  const flushPersist = (sender) => {
-    const fromRemote = sender.fromRemote
-    sender.fromRemote = false
-    const decision = shouldPersistWorkspace(sender.lastSharedSig, user, sender.state, fromRemote)
-    sender.lastSharedSig = decision.nextSharedSig
-    if (!decision.write) return
-    const nextRaw = JSON.stringify(serializeWorkspace(user, sender.state))
-    if (nextRaw === sharedStorageRaw) return
-    sharedStorageRaw = nextRaw
-    writeCount++
-    // Deliver storage event to the other window(s).
-    for (const peer of windows) {
-      if (peer === sender) continue
-      deliverStorage(peer)
-    }
+  const readWin = (winId) => {
+    const parsed = JSON.parse(localStore.get('corral.agentWindow.' + winId))
+    return deserializeWorkspace(parsed.workspace, user).state
+  }
+  const writeWin = (winId, state) => {
+    localStore.set('corral.agentWindow.' + winId, JSON.stringify({ v: 1, user, winId, workspace: serializeWorkspace(user, state), savedAt: 2 }))
   }
 
-  const deliverStorage = (receiver) => {
-    const incoming = deserializeWorkspace(sharedStorageRaw, user)
-    if (!incoming) return
-    receiver.state = mergeRemoteWorkspace(receiver.state, incoming.state)
-    receiver.fromRemote = true
-    receiver.lastSharedSig = sharedWorkspaceSignature(user, incoming.state)
-    flushPersist(receiver)
-  }
+  let winAState = readWin('wA')
+  let winBState = readWin('wB')
 
-  // 10a. Two windows with different focusedGroupId exchanging storage events produce 0 writes.
-  deliverStorage(winA)
-  deliverStorage(winB)
-  deliverStorage(winA)
-  deliverStorage(winB)
-  assert.equal(writeCount, 0, 'idle cross-window storage events must cause 0 localStorage writes')
-  assert.equal(winA.state.focusedGroupId, 'g1', 'winA keeps its own focus')
-  assert.equal(winB.state.focusedGroupId, 'g2', 'winB keeps its own focus')
+  // 10a. Opening, splitting, and closing tabs in Window A only mutates Window A's key.
+  winAState = openAgentInWorkspace(winAState, { key: 'C', s: 's1', pane: 'p3' }, 'pinned', () => 't3').state
+  writeWin('wA', winAState)
+  winAState = closeTabsInWorkspace(winAState, new Set(['t2'])).state
+  writeWin('wA', winAState)
 
-  // 10b. Switching focus in either window is window-local and causes 0 localStorage writes.
-  winA.state = focusGroupInWorkspace(winA.state, 'g2').state
-  flushPersist(winA)
-  winB.state = focusGroupInWorkspace(winB.state, 'g1').state
-  flushPersist(winB)
-  assert.equal(writeCount, 0, 'focus switches must not write shared localStorage')
+  // Window B's persisted and in-memory workspace are completely untouched!
+  const winBAfter = readWin('wB')
+  assert.deepEqual(flattenWorkspaceTabs(winBAfter).map((x) => x.key), ['Z'], 'Window A tab changes must NOT mutate Window B')
+  assert.deepEqual(flattenWorkspaceTabs(winBState).map((x) => x.key), ['Z'], 'Window B keeps its own independent tab list')
+  assert.deepEqual(flattenWorkspaceTabs(readWin('wA')).map((x) => x.key), ['A', 'C'], 'Window A persists its own tabs independently')
 
-  // 10c. Opening a real new tab in winA writes ONCE; winB syncs without echoing back.
-  winA.state = openAgentInWorkspace(winA.state, { key: 'C', s: 's1', pane: 'p3' }, 'pinned', () => 't3').state
-  flushPersist(winA)
-  assert.equal(writeCount, 1, 'shared tab change must write exactly once with 0 echo writes')
-  assert.equal(flattenWorkspaceTabs(winB.state).some((x) => x.key === 'C'), true, 'winB received new tab C')
-  assert.equal(winB.state.focusedGroupId, 'g1', 'winB kept its own focused group')
+  // 10b. AgentsChat must NOT subscribe to cross-window workspace storage clobbering.
+  const agentsChatSrc = readSrc('../src/pages/AgentsChat.tsx')
+  assert.equal(agentsChatSrc.includes('isTabsKey'), false, 'Model A removes cross-window isTabsKey storage clobbering')
+  assert.equal(agentsChatSrc.includes('fromOther.current'), false, 'Model A removes cross-window workspace merge overwrite')
 }
 
 // ============================================================================
@@ -869,8 +922,13 @@ const makeSeq = (prefix) => {
   assert.ok(agentsChatSrc.includes('tabTitle={tabTitle}'), 'AgentChat must pass tabTitle to ConversationView')
   assert.ok(agentsChatSrc.includes('tabProgram={tabProgram}'), 'AgentChat must pass tabProgram to ConversationView')
   assert.ok(
-    agentsChatSrc.includes('readWorkspace(user, { ignoreWindowView: true })'),
-    'AgentsChat storage event listener must read remote workspace without overwriting remote front with stale sessionStorage',
+    agentsChatSrc.includes('getCurrentAgentWindow<AgentTab>(user)'),
+    'AgentsChat must initialize its independent per-window workspace from agentWindow ownership',
+  )
+  assert.equal(
+    agentsChatSrc.includes('isTabsKey'),
+    false,
+    'AgentsChat must not clobber per-window workspace from cross-window storage events',
   )
 
   // Simulate left pane = proj, right pane = proj4 (focused):

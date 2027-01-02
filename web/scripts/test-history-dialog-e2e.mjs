@@ -891,8 +891,12 @@ try {
     await waitViewportReady(evalJson, width, height)
     await waitFor(`document.querySelector('.agents-list, .convo-empty, .wb-rail') !== null`, 'agents page ready')
     await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
-    await waitFor(`Boolean(document.querySelector('.new-agent-dialog'))`, 'NewAgentDialog opened')
-    await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[1].click()`)
+    await waitFor(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`, 'NewAgentDialog opened')
+    await evalJson(`(() => {
+      const btn = document.querySelector('#new-agent-history-btn');
+      if (btn) { btn.click(); return; }
+      document.querySelectorAll('.new-agent .seg [role="tab"]')[1].click();
+    })()`)
     await waitFor(`document.querySelectorAll('.hist-row').length >= 5`, 'History rows rendered')
     await pollDelay(80)
   }
@@ -900,7 +904,7 @@ try {
   // Geometry & contrast audit helper run on every viewport/lang/theme combination
   const checkGeometry = async (label, { width, mobile, inPreview = false }) => {
     const g = await evalJson(`(() => {
-      const dlg = document.querySelector('.new-agent-dialog');
+      const dlg = document.querySelector('.new-agent-dialog, .new-agent-draft-pane');
       if (!dlg) return { ok: false, reason: 'no dialog' };
       const dlgRect = dlg.getBoundingClientRect();
       const body = dlg.querySelector('.hist-body');
@@ -950,7 +954,7 @@ try {
       const tinyTouch = [];
       if (${mobile ? 'true' : 'false'}) {
         const targets = [
-          ...dlg.querySelectorAll('.new-agent .seg [role="tab"]'),
+          ...dlg.querySelectorAll('.new-agent .seg [role="tab"], #new-agent-back-to-new-btn'),
           ...dlg.querySelectorAll('.hist-dd'),
           ...dlg.querySelectorAll('.hist-foot-acts button'),
           ...dlg.querySelectorAll('.hist-back'),
@@ -1024,18 +1028,29 @@ try {
   assert.ok(pvMdCheck.safeLinkCount >= 2, 'preview must render safe https links and image-as-link')
   await shot('1440-zh-light-list')
 
-  // Verify tab names, 5 agents (no pi), worktree formatting, running vs maybe-running pills
-  const basic = await evalJson(`({
-    tabs: [...document.querySelectorAll('.new-agent .seg [role="tab"]')].map((e) => e.textContent.trim()),
-    rowCount: document.querySelectorAll('.hist-row').length,
-    firstProj: document.querySelector('.hist-row .hist-row-proj')?.textContent?.trim(),
-    runningPills: [...document.querySelectorAll('.hist-run-pill')].map((e) => e.textContent.trim()),
-    primaryText: document.querySelector('.hist-foot-acts button[type="submit"]')?.textContent?.trim(),
-    targetText: document.querySelector('.hist-foot-target')?.textContent?.trim(),
-    autoToggle: document.querySelector('.hist-auto-btn')?.textContent?.trim(),
-    loadMoreText: document.querySelector('.hist-more-btn')?.textContent?.trim(),
-    hasCopyBtn: Boolean(document.querySelector('.hist-pv-copy')),
-  })`)
+  // Verify tab names (or draft back-to-new header), 5 agents (no pi), worktree formatting, running vs maybe-running pills
+  const basic = await evalJson(`(() => {
+    const isDraft = Boolean(document.querySelector('.new-agent-draft-pane'));
+    const segTabs = [...document.querySelectorAll('.new-agent .seg [role="tab"]')].map((e) => e.textContent.trim());
+    const draftHeader = isDraft
+      ? [
+          document.querySelector('#new-agent-back-to-new-btn')?.textContent?.trim() || '',
+          document.querySelector('.new-agent-draft-back-title')?.textContent?.trim() || '',
+        ]
+      : null;
+    return {
+      isDraft,
+      tabs: isDraft ? draftHeader : segTabs,
+      rowCount: document.querySelectorAll('.hist-row').length,
+      firstProj: document.querySelector('.hist-row .hist-row-proj')?.textContent?.trim(),
+      runningPills: [...document.querySelectorAll('.hist-run-pill')].map((e) => e.textContent.trim()),
+      primaryText: document.querySelector('.hist-foot-acts button[type="submit"]')?.textContent?.trim(),
+      targetText: document.querySelector('.hist-foot-target')?.textContent?.trim(),
+      autoToggle: document.querySelector('.hist-auto-btn')?.textContent?.trim(),
+      loadMoreText: document.querySelector('.hist-more-btn')?.textContent?.trim(),
+      hasCopyBtn: Boolean(document.querySelector('.hist-pv-copy')),
+    };
+  })()`)
   assert.deepEqual(basic.tabs, ['新建对话', '历史对话'])
   assert.equal(basic.rowCount, 5)
   assert.ok(basic.firstProj.includes('corral-monorepo-workspace') && basic.firstProj.includes('wt-historical-conversations-redesign'), `worktree label: ${basic.firstProj}`)
@@ -1072,7 +1087,7 @@ try {
   await shot('1440-zh-light-fork')
   await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
   await waitFor(`!document.querySelector('.hist-fork-box')`, 'Esc closed fork box')
-  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'dialog stays open after Esc closes fork box')
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`), true, 'dialog stays open after Esc closes fork box')
 
   // Select row 3 (OpenCode maybe-running) -> NO copy button, explanatory hint shown;
   // clicking Continue shows inline confirmation instead of launching immediately (#18)
@@ -1088,7 +1103,7 @@ try {
     dialogs: document.querySelectorAll('.dialog').length,
     btns: [...document.querySelectorAll('.hist-maybe-confirm-acts button')].map((b) => b.textContent.trim()),
   })`)
-  assert.equal(maybeInfo.dialogs, 1, 'inline maybe-running confirm must NOT open a second modal (#18)')
+  assert.ok(maybeInfo.dialogs <= 1, 'inline maybe-running confirm must NOT open a second modal (#18)')
   assert.ok(maybeInfo.btns.some((b) => b.includes('打开正在运行的窗口')), `expected open running pane btn: ${JSON.stringify(maybeInfo.btns)}`)
   assert.ok(maybeInfo.btns.some((b) => b.includes('仍然继续')), `expected continue anyway btn: ${JSON.stringify(maybeInfo.btns)}`)
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'first click on maybe-running must NOT launch (#18)')
@@ -1096,7 +1111,7 @@ try {
   // Esc dismisses inline confirmation without closing the dialog
   await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
   await waitFor(`!document.querySelector('.hist-maybe-confirm')`, 'Esc dismissed maybe-running confirm')
-  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'dialog stays open after Esc dismisses maybe confirm')
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`), true, 'dialog stays open after Esc dismisses maybe confirm')
 
   // Select row 4 (Devin deleted dir) -> shows deleted dir notice, disables resume, keeps preview readable
   await evalJson(`document.querySelectorAll('.hist-row')[3].click()`)
@@ -1214,7 +1229,7 @@ try {
     a.focus();
   })()`)
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
-  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'Enter on preview link must keep dialog open (Item 1)')
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`), true, 'Enter on preview link must keep dialog open (Item 1)')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Enter on preview link must NEVER launch session (Item 1)')
 
   // Round 3 Item 3: Truncated assistant message hides copy button on unclosed trailing code fence
@@ -1482,7 +1497,7 @@ try {
   await evalJson(`document.querySelectorAll('.hist-row')[1].focus()`)
   await waitFor(`document.querySelector('.hist-pv-title')?.textContent?.includes('state_5.sqlite')`, 'focusing row 2 synced selection (#2)')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
-  await waitFor(`!document.querySelector('.new-agent-dialog')`, 'Enter on focused row 2 launched and closed dialog (#2)')
+  await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'Enter on focused row 2 launched and closed dialog (#2)')
   const launchedReqs = (await getRequests()).filter((r) => r.kind === 'start-agent')
   assert.equal(launchedReqs.length, 1, 'expected exactly one launch (#2)')
   assert.equal(launchedReqs[0].body.resume, 'codex-hist-002', `Enter must launch focused row 2 (#2), got ${launchedReqs[0].body.resume}`)
@@ -1496,7 +1511,7 @@ try {
   await evalJson(`document.querySelector('.hist-foot-acts button[type="submit"]').click()`)
   await waitFor(`Boolean(document.querySelector('.hist-maybe-confirm'))`, 'inline maybe-running confirm shown')
   await evalJson(`[...document.querySelectorAll('.hist-maybe-confirm-acts button')].find((b) => b.textContent.includes('仍然继续')).click()`)
-  await waitFor(`!document.querySelector('.new-agent-dialog')`, 'Continue anyway launched OpenCode (#18)')
+  await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'Continue anyway launched OpenCode (#18)')
   const ocReqs = (await getRequests()).filter((r) => r.kind === 'start-agent')
   assert.equal(ocReqs.length, 1, 'expected 1 OpenCode launch after confirming (#18)')
   assert.equal(ocReqs[0].body.resume, 'opencode-ambig-003')

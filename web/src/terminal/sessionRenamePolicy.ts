@@ -255,10 +255,10 @@ export function migratePinnedKeys(
 export type TmuxKeySessionLike = {
   id?: string
   host_id: number
-  persistence?: 'none' | 'tmux' | 'herdr'
+  persistence?: 'none' | 'tmux' | 'herdr' | 'acp'
   mux_session?: string
   tmux_socket?: string
-  meta?: { t?: string; socket_path?: string; server_pid?: string }
+  meta?: { t?: string; socket_path?: string; server_pid?: string; session_id?: string }
 }
 
 function canonicalTmuxKeyOf(s: TmuxKeySessionLike): string {
@@ -270,14 +270,46 @@ function canonicalTmuxKeyOf(s: TmuxKeySessionLike): string {
   })
 }
 
-// True when `key` is an earlier/less-specific key (e.g. legacy `host|tmux|name`
-// or pre-summary `host|tmux|sock|name`) for the same tmux session `s`.
-export function isEarlierTmuxKeyForSession(key: string, s: TmuxKeySessionLike): boolean {
+function canonicalTmuxPaneKeyOf(s: TmuxKeySessionLike, pane: string): string {
+  const meta = s.meta?.t === 'tmux' ? s.meta : undefined
+  const sid = meta?.session_id ?? ''
+  const spid = meta?.server_pid ?? ''
+  const sock = meta?.socket_path ?? ''
+  const srv = sock && spid ? `${sock}#${spid}` : spid || sock
+  if (sid) return `${s.host_id}|tmux|${srv}|${sid}|${pane}`
+  return `${s.host_id}|tmux|${srv}|name:${s.mux_session ?? ''}|${pane}`
+}
+
+// True when `key` is an earlier/less-specific key (e.g. legacy `host|tmux|name`,
+// pre-summary `host|tmux|sock|name`, or pre-summary paned `host|tmux||name:foo|%1`)
+// for the same tmux session `s` (and optional `pane`).
+export function isEarlierTmuxKeyForSession(key: string, s: TmuxKeySessionLike, pane?: string): boolean {
   if (s.persistence !== 'tmux') return false
   const name = s.mux_session ?? ''
+  const meta = s.meta?.t === 'tmux' ? s.meta : undefined
+  if (pane) {
+    const canon = canonicalTmuxPaneKeyOf(s, pane)
+    if (!key || key === canon) return false
+    const spid = meta?.server_pid ?? ''
+    const sock = meta?.socket_path ?? ''
+    const srv = sock && spid ? `${sock}#${spid}` : spid || sock
+    const sid = meta?.session_id ?? ''
+    const namePart = `name:${name}`
+    if (key === `${s.host_id}|tmux||${namePart}|${pane}`) return true
+    if (s.tmux_socket && key === `${s.host_id}|tmux|${s.tmux_socket}|${namePart}|${pane}`) return true
+    if (sock && key === `${s.host_id}|tmux|${sock}|${namePart}|${pane}`) return true
+    if (spid && key === `${s.host_id}|tmux|${spid}|${namePart}|${pane}`) return true
+    if (srv && key === `${s.host_id}|tmux|${srv}|${namePart}|${pane}`) return true
+    if (sid) {
+      if (key === `${s.host_id}|tmux||${sid}|${pane}`) return true
+      if (s.tmux_socket && key === `${s.host_id}|tmux|${s.tmux_socket}|${sid}|${pane}`) return true
+      if (sock && key === `${s.host_id}|tmux|${sock}|${sid}|${pane}`) return true
+      if (spid && key === `${s.host_id}|tmux|${spid}|${sid}|${pane}`) return true
+    }
+    return false
+  }
   const canon = canonicalTmuxKeyOf(s)
   if (!key || key === canon) return false
-  const meta = s.meta?.t === 'tmux' ? s.meta : undefined
   if (key === tmuxEntryKey(s.host_id, name)) return true
   if (s.tmux_socket && key === tmuxEntryKey(s.host_id, name, { tmuxSocket: s.tmux_socket })) return true
   if (meta?.socket_path && key === tmuxEntryKey(s.host_id, name, { tmuxSocketPath: meta.socket_path })) return true
@@ -330,7 +362,7 @@ export const SESSION_RENAMED_EVENT = 'corral:session-renamed'
 export type SessionRenamedPayload = {
   id: string
   host_id: number
-  persistence?: 'none' | 'tmux' | 'herdr'
+  persistence?: 'none' | 'tmux' | 'herdr' | 'acp'
   tmuxSocket?: string
   tmuxSocketPath?: string
   tmuxServerPid?: string
@@ -347,7 +379,7 @@ export function matchesRenamedTmuxSession(
   s: {
     id: string
     host_id: number
-    persistence?: 'none' | 'tmux' | 'herdr'
+    persistence?: 'none' | 'tmux' | 'herdr' | 'acp'
     mux_session?: string
     tmux_socket?: string
     tmux_session_id?: string

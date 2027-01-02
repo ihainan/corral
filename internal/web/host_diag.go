@@ -1159,12 +1159,13 @@ func (s *Server) buildHostDiagnostics(h *store.Host, cs store.CorraldHostSummary
 		rawState = cs.State
 		userPaused = cs.UserPaused
 	}
+	corraldMgr := s.CorraldManager()
 	return EvaluateHostDiagnostics(HostDiagInput{
 		Auth:                 h.Auth,
 		CredUnreadable:       h.CredentialUnreadable,
 		TmuxSocket:           h.TmuxSocket,
 		Caps:                 h.Capabilities,
-		CorraldGatewayAvail:  s.corrald != nil && s.corrald.Available(),
+		CorraldGatewayAvail:  corraldMgr != nil && corraldMgr.Available(),
 		CorraldAdminDisabled: s.corraldAdminDisabled(),
 		CorraldRawState:      rawState,
 		CorraldUserPaused:    userPaused,
@@ -1185,6 +1186,9 @@ func (s *Server) apiProbeHost(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	u := currentUser(r)
+	if s.observer != nil {
+		s.observer.WakeHost(u.ID, h.ID)
+	}
 
 	// Fast path: reuse an already-authenticated open terminal SSH connection
 	// for this host if its config still matches (also works for ask-password

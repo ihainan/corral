@@ -469,6 +469,7 @@ export const session = {
   remove: (k) => void sess.delete(k),
 }
 export const storageUser = () => 1
+export const userStorageKey = (k, u = 1) => (u == null ? k : 'corral.u.' + u + '.' + (k.startsWith('corral.') ? k.slice(7) : k))
 `)
 const leaveGuardStubUrl = transpileToDataUrl(`
 export const registerDraftCheck = () => () => {}
@@ -1174,6 +1175,8 @@ const React = globalThis.__STEP4_REACT__
 const { useCallback, useLayoutEffect, useRef, useState } = React
 const t = (k) => k
 const useWaitingCount = () => ({ n: 0, working: 0, stale: false })
+const useGlobalInboxBadge = () => ({ total: 0, asks: 0, pendingDeliveries: 0, hasUrgentAsks: false, stale: false })
+const Inbox = () => null
 const countedAgents = () => ({ waiting: [], working: [] })
 const rowTitle = () => ''
 const dedupeRowSubtitle = () => ''
@@ -1529,7 +1532,7 @@ export const watchPushHosts = () => () => {}
   assert.match(convoSrc, /export const ComposerHiddenCtx = createContext<boolean>\(false\)/, 'Conversation must export ComposerHiddenCtx')
   assert.match(
     convoSrc,
-    /<div\s+className=\{'convo-dock'[\s\S]*?hidden=\{termShown \|\| undefined\}[\s\S]*?inert=\{termShown \|\| undefined\}[\s\S]*?<ComposerHiddenCtx\.Provider value=\{termShown\}>[\s\S]*?<ComposerSlotOf\.Provider value=\{inWb && !termShown \? setModelSlot : null\}>\{composer\}<\/ComposerSlotOf\.Provider>/,
+    /<div\s+className=\{'convo-dock'[\s\S]*?hidden=\{termShown \|\| undefined\}[\s\S]*?inert=\{termShown \|\| undefined\}[\s\S]*?<ComposerHiddenCtx\.Provider value=\{termShown\}>[\s\S]*?<ComposerSlotOf\.Provider value=\{(?:inWb && )?!termShown \? setModelSlot : null\}>\{composer\}<\/ComposerSlotOf\.Provider>/,
     'Conversation must keep ComposerBox mounted inside hidden/inert .convo-dock when termShown is true',
   )
   assert.match(
