@@ -12194,6 +12194,10 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		in = "" // (Enter only: nothing pasted)
 	}
 	roundBeforePress := s.paneRound(sess.ID, b.Pane)
+	var sendStartedAtMs int64
+	if (what == "send" || what == "send_now") && s.store != nil {
+		sendStartedAtMs = s.store.Now().UnixMilli()
+	}
 	var refusalMeta *gatedRefusalMeta
 	var corraldLogCursor *proto.PaneSendLogCursor
 	var outBytes []byte
@@ -12671,7 +12675,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			if front != nil && strings.TrimSpace(front.sid) != "" {
 				agSess = strings.TrimSpace(front.sid)
 			}
-			s.autoCompleteDeliveriesOnUserContinue(r.Context(), sess, b.Pane, agSess, false)
+			s.autoCompleteDeliveriesOnUserContinue(r.Context(), sess, b.Pane, agSess, false, sendStartedAtMs)
 		}
 		if what == "reply" && !b.Fill && semInstanceID != "" {
 			if corraldLogCursor != nil {

@@ -15195,6 +15195,69 @@ html.kb-open .new-agent-mascot-wrap {
   background: var(--term-chrome);
   box-sizing: border-box;
 }
+.inbox-ws-toolbar.is-phone {
+  padding: 8px 10px 4px;
+  border-bottom: 0;
+}
+.inbox-mobile-chips {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px 8px;
+  border-bottom: 1px solid var(--term-line);
+  background: var(--term-chrome);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.inbox-mobile-chips::-webkit-scrollbar {
+  display: none;
+}
+.inbox-mobile-chip {
+  flex: none;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 12px;
+  border: 1px solid var(--term-line);
+  border-radius: 999px;
+  background: var(--term-bg);
+  color: var(--term-fg-2);
+  font-size: var(--fs-note);
+  line-height: var(--lh-note);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.1s ease;
+}
+.inbox-mobile-chip:active {
+  background: var(--term-hover);
+}
+.inbox-mobile-chip.is-on {
+  border-color: var(--term-accent-text);
+  background: color-mix(in srgb, var(--term-accent-text) 12%, var(--term-bg));
+  color: var(--term-fg);
+  font-weight: 600;
+}
+.inbox-mobile-chip:focus-visible {
+  outline: 2px solid var(--term-accent-text);
+  outline-offset: -1px;
+}
+.inbox-mobile-chip-count {
+  padding: 0 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--term-fg-3) 18%, transparent);
+  color: var(--term-fg-2);
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.inbox-mobile-chip-count.is-urgent {
+  background: color-mix(in srgb, var(--term-warn-text) 18%, transparent);
+  color: var(--term-warn-text);
+}
 .inbox-ws-search {
   position: relative;
   flex: 1 1 auto;
@@ -15673,6 +15736,15 @@ html.kb-open .new-agent-mascot-wrap {
   flex-direction: column;
   gap: 2px;
 }
+.inbox-ws.is-phone .inbox-card-main,
+.inbox-ws.is-phone .inbox-subturn-main {
+  transition: background 0.1s ease;
+}
+.inbox-ws.is-phone .inbox-card-main:active,
+.inbox-ws.is-phone .inbox-subturn-main:active {
+  background: var(--term-hover);
+}
+
 .inbox-card-turns-bar {
   display: flex;
   align-items: center;
@@ -16214,6 +16286,13 @@ html.kb-open .new-agent-mascot-wrap {
   border-radius: var(--r-xs);
   color: var(--term-fg-3);
 }
+.wb-inbox-return-bar.is-phone {
+  padding: 4px 8px;
+}
+.wb-inbox-return-bar.is-phone .wb-inbox-return-close {
+  width: 32px;
+  height: 32px;
+}
 .wb-inbox-return-close:hover {
   background: var(--term-hover);
   color: var(--term-fg);
@@ -16237,9 +16316,18 @@ html.kb-open .new-agent-mascot-wrap {
   align-items: center;
   gap: 4px;
 }
+.inbox-detail-mobile-pos {
+  min-width: 32px;
+  text-align: center;
+  font-size: var(--fs-micro);
+  line-height: var(--lh-micro);
+  color: var(--term-fg-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 .inbox-detail-mobile-nav-btn {
-  width: 34px;
-  height: 34px;
+  width: 36px;
+  height: 36px;
   padding: 0;
   display: inline-flex;
   align-items: center;
@@ -16260,8 +16348,29 @@ html.kb-open .new-agent-mascot-wrap {
   white-space: nowrap;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
-  height: 34px;
+  height: 36px;
+}
+.inbox-detail-mobile-primary {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+.inbox-detail-mobile-primary > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 420px) {
+  .inbox-detail-mobile-secondary {
+    width: 36px;
+    padding: 0;
+  }
+  .inbox-detail-mobile-secondary > span {
+    display: none;
+  }
 }
 
 /* Terminal-Required Read-Only Fallback */
@@ -16506,6 +16615,10 @@ html.kb-open .new-agent-mascot-wrap {
    (ordered after .convo-lineage-bar, .convo-other-waiting, and .composer-env-footer). */
 @media (max-width: 759.98px) {
   html.kb-open .agents-chat :is(.composer-env-footer, .convo-nudge, .convo-subbar, .convo-lineage-bar, .convo-other-waiting, .convo-agy-acct-banner) {
+    display: none;
+  }
+  html.kb-open .inbox-detail-mobile-bar,
+  html.kb-open .wb-inbox-return-bar {
     display: none;
   }
   html.kb-open .agents-chat .convo-subagent-waiting {

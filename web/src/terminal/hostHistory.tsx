@@ -10,10 +10,7 @@ import { Dialog } from '../components/ui'
 // every project's): read a page at a time from the latest, searched as it is
 // read; one picked goes into the composer, not sent. See the gateway's apiInputHistory.
 
-export function hostHistorySupported(agent?: string): boolean {
-  const kind = (agent ?? 'claude').trim().toLowerCase()
-  return kind === '' || kind === 'claude' || kind === 'agy'
-}
+export { hostHistorySupported } from './hostHistoryPolicy'
 
 type Item = { preview: string; text?: string; text_cut?: boolean; ts?: number; project?: string; pasted?: boolean }
 type Page = { items: Item[]; cursor?: number; fp?: string; skip?: string; skipped?: number; done: boolean }

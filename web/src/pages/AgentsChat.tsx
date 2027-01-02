@@ -77,7 +77,7 @@ import { local } from '../storage'
 import { CLOSE_MENUS, Confirm, copyText, Dialog, isModalBackdropOpen, Menu, MenuLayer, useFocusTrap, useToast, type MenuItem, type ToastAction } from '../components/ui'
 import { CorraldSideBannerContext, useCorraldHintController } from '../components/CorraldHintBanner'
 import { chromeVars, corralDark, corralLight } from '../terminal/themes'
-import { HostHistoryDialog, hostHistorySupported } from '../terminal/hostHistory'
+import { hostHistorySupported } from '../terminal/hostHistoryPolicy'
 import { CardNotice, invalidateClaudeCardScope, useClaudeCard, type ClaudeCard } from '../terminal/cardNotice'
 import { attachedIn, getDraft, keepDraft, keepPaste, keepSent, keptSent, showDraft, subscribeDraftKey, unsendable } from '../terminal/drafts'
 import { canUpgradePaneLessDraftKey, migrateDraftOnKeyChange, resolveComposerNonEmpty, selectPrefetchTargets, type ComposerController } from '../terminal/composerController'
@@ -143,6 +143,7 @@ const AgyCorraldSetupDialog = lazyRetry(() => import('../terminal/AgyCorraldSetu
 const SessionOpDialog = lazyRetry(() => import('../terminal/sessionOps').then((m) => ({ default: m.SessionOpDialog })))
 const NewAgentDialog = lazyRetry(() => import('../terminal/newAgent').then((m) => ({ default: m.NewAgentDialog })))
 const NewAgentDraftPane = lazyRetry(() => import('../terminal/newAgent').then((m) => ({ default: m.NewAgentDraftPane })))
+const HostHistoryDialog = lazyRetry(() => import('../terminal/hostHistory').then((m) => ({ default: m.HostHistoryDialog })))
 const LazyInboxWorkspaceView = lazyRetry(() =>
   import('../terminal/InboxWorkspaceView').then((m) => ({ default: m.InboxWorkspaceView })),
 )
@@ -4644,6 +4645,7 @@ export function AgentsChat({
   const [inboxQuery, setInboxQuery] = useState('')
   const [inboxSnoozedOpen, setInboxSnoozedOpen] = useState(false)
   const inboxScrollTopRef = useRef(0)
+  const [inboxAutoDrillSeq, setInboxAutoDrillSeq] = useState(0)
   const [inboxReturnOrigin, setInboxReturnOrigin] = useState<{
     targetKey: string
     deliveryIds: number[]
@@ -5062,13 +5064,17 @@ export function AgentsChat({
     [resolveInboxLiveBinding, entryByKey, displayEntries, stack, toast],
   )
 
+  const inboxReturnMatchesCurrent = Boolean(
+    inboxReturnOrigin && cur?.key === inboxReturnOrigin.targetKey,
+  )
+
   const inboxReturnPendingItems = useMemo(() => {
-    if (!inboxReturnOrigin || inboxReturnOrigin.deliveryIds.length === 0) return []
+    if (!inboxReturnOrigin || !inboxReturnMatchesCurrent || inboxReturnOrigin.deliveryIds.length === 0) return []
     const idSet = new Set(inboxReturnOrigin.deliveryIds)
     return inboxV2.pendingDeliveries
       .filter((d) => !d.pinnedCompleted && d.state === 'pending' && d.id > 0 && idSet.has(d.id))
       .map((d) => ({ id: d.id, expected_version: d.version }))
-  }, [inboxReturnOrigin, inboxV2.pendingDeliveries])
+  }, [inboxReturnOrigin, inboxReturnMatchesCurrent, inboxV2.pendingDeliveries])
 
   const handleReturnToInbox = useCallback(() => {
     setInboxReturnOrigin(null)
@@ -5081,11 +5087,19 @@ export function AgentsChat({
   }, [stack, setMobileView])
 
   const handleReturnDoneAndNext = useCallback(() => {
-    if (!inboxReturnOrigin || inboxReturnPendingItems.length === 0 || inboxReturnBusy) return
+    if (
+      !inboxReturnOrigin ||
+      cur?.key !== inboxReturnOrigin.targetKey ||
+      inboxReturnPendingItems.length === 0 ||
+      inboxReturnBusy
+    ) {
+      return
+    }
     const origin = inboxReturnOrigin
     setInboxReturnBusy(true)
     void updateInboxDeliveries({
       action: 'mark_done',
+      atomic: inboxReturnPendingItems.length > 1,
       items: inboxReturnPendingItems,
     })
       .then(
@@ -5094,7 +5108,9 @@ export function AgentsChat({
           if (res.skipped_conflict.length > 0 && res.updated.length === 0) {
             toast(t('inbox.updateConflict'), true)
             void refreshInboxState()
-          } else if (res.updated.length > 0) {
+            return
+          }
+          if (res.updated.length > 0) {
             toast(
               res.updated.length > 1
                 ? t('inbox.markedGroupDoneToast', { n: res.updated.length })
@@ -5102,6 +5118,9 @@ export function AgentsChat({
             )
           }
           setOpenedInboxItemKey(origin.nextItemKey)
+          if (stack && origin.nextItemKey) {
+            setInboxAutoDrillSeq((n) => n + 1)
+          }
           setInboxReturnOrigin(null)
           if (stack) {
             setMobileView('inbox')
@@ -5113,11 +5132,11 @@ export function AgentsChat({
         (err) => toast(errorText(err), true),
       )
       .finally(() => setInboxReturnBusy(false))
-  }, [inboxReturnOrigin, inboxReturnPendingItems, inboxReturnBusy, stack, setMobileView, toast])
+  }, [inboxReturnOrigin, cur?.key, inboxReturnPendingItems, inboxReturnBusy, stack, setMobileView, toast])
 
   const inboxReturnBar =
     inboxReturnOrigin && workbenchActive ? (
-      <div className="wb-inbox-return-bar" role="region" aria-label={t('inbox.returnToInbox')}>
+      <div className={'wb-inbox-return-bar' + (stack ? ' is-phone' : '')} role="region" aria-label={t('inbox.returnToInbox')}>
         <button
           type="button"
           className="wb-inbox-return-back"
@@ -5125,13 +5144,17 @@ export function AgentsChat({
         >
           <ArrowLeft size={14} aria-hidden="true" />
           <span>
-            {inboxV2.pendingTotal > 0
-              ? t('inbox.returnToInboxRemaining', { n: inboxV2.pendingTotal })
-              : t('inbox.returnToInbox')}
+            {stack
+              ? inboxV2.pendingTotal > 0
+                ? t('inbox.returnToInboxShortN', { n: inboxV2.pendingTotal })
+                : t('inbox.returnToInboxShort')
+              : inboxV2.pendingTotal > 0
+                ? t('inbox.returnToInboxRemaining', { n: inboxV2.pendingTotal })
+                : t('inbox.returnToInbox')}
           </span>
         </button>
         <div className="wb-inbox-return-acts">
-          {inboxReturnPendingItems.length > 0 && (
+          {inboxReturnMatchesCurrent && inboxReturnPendingItems.length > 0 && (
             <button
               type="button"
               className="btn btn-sm btn-primary wb-inbox-return-done"
@@ -5139,7 +5162,7 @@ export function AgentsChat({
               onClick={handleReturnDoneAndNext}
             >
               <Check size={13} aria-hidden="true" />
-              <span>{t('inbox.doneAndNext')}</span>
+              <span>{stack ? t('inbox.doneAndNextShort') : t('inbox.doneAndNext')}</span>
             </button>
           )}
           <button
@@ -5292,6 +5315,7 @@ export function AgentsChat({
             onSnoozedOpenChange={setInboxSnoozedOpen}
             initialScrollTop={inboxScrollTopRef.current}
             onScrollTopChange={handleInboxScrollTopChange}
+            autoDrillSeq={inboxAutoDrillSeq}
             openedItemKey={openedInboxItemKey}
             onChangeOpenedItemKey={setOpenedInboxItemKey}
             onPhoneDetailChange={setMobileInboxDetail}
@@ -5316,6 +5340,7 @@ export function AgentsChat({
     inboxQuery,
     inboxSnoozedOpen,
     handleInboxScrollTopChange,
+    inboxAutoDrillSeq,
     treeTotalHostCount,
     openedInboxItemKey,
     resolveInboxLiveBinding,
@@ -7299,6 +7324,7 @@ export function AgentsChat({
       {wbOn && <Rail active={surface === 'inbox' ? 'inbox' : 'agents'} shown={shellActive} />}
       {wbOn && (
         <StatusBar
+          hidePendingDeliveries={surface === 'inbox'}
           right={
             !stack && surface === 'workbench' && cur ? (
               <GlobalQuotaOverviewChip compact />
@@ -14684,16 +14710,24 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
       }
     >
       {hostHistoryOpen && canHostHistory && (
-        <HostHistoryDialog
-          sid={sid}
-          cwd={cwd}
-          agent={agy ? 'agy' : 'claude'}
-          onPick={(h) => {
+        <LazyDialogSlot
+          reset={HostHistoryDialog.reset}
+          onError={(err) => {
+            onToast(errorText(err), true)
             onHostHistoryOpenChange(false)
-            putBack(h)
           }}
-          onClose={() => onHostHistoryOpenChange(false)}
-        />
+        >
+          <HostHistoryDialog
+            sid={sid}
+            cwd={cwd}
+            agent={agy ? 'agy' : 'claude'}
+            onPick={(h) => {
+              onHostHistoryOpenChange(false)
+              putBack(h)
+            }}
+            onClose={() => onHostHistoryOpenChange(false)}
+          />
+        </LazyDialogSlot>
       )}
       {claudeCard.card && !hideClaudeCard && (
         <CardNotice

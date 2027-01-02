@@ -1,5 +1,10 @@
 import type { GitLandedInfo } from '../api'
-import { sanitizeAgentDisplayTitle, sanitizeDisplaySnippet } from './displaySanitizer'
+import {
+  cleanNonCommandTitle,
+  extractProjectDirName,
+  sanitizeAgentDisplayTitle,
+  sanitizeDisplaySnippet,
+} from './displaySanitizer'
 import type { MuxKind } from './sessionName'
 
 // Pure Inbox v2 policy module (zero runtime imports other than displaySanitizer;
@@ -1043,8 +1048,9 @@ export function buildInboxV2Projection(
     const gitLanded = liveMatch.isLive ? live?.gitLanded : undefined
     const effCwd = d.cwd || live?.cwd || ''
     const cleanTitle =
-      sanitizeAgentDisplayTitle(d.title, effCwd) ||
-      sanitizeAgentDisplayTitle(live?.title, effCwd) ||
+      cleanNonCommandTitle(d.title) ||
+      cleanNonCommandTitle(live?.title) ||
+      extractProjectDirName(effCwd) ||
       d.pane
     return {
       kind: 'delivery',
@@ -1471,13 +1477,16 @@ export function groupPendingDeliveriesBySession(
   const out: InboxDeliverySessionGroup[] = []
   for (const groupKey of order) {
     const list = buckets.get(groupKey)!
-    const lead = list[0]
-    const olderTurns = list.slice(1).sort((a, b) => {
+    // Pure chronological order inside each session group so groupTurns[0] / lead
+    // is ALWAYS the genuinely newest turn, never an older failed turn mislabeled as latest.
+    const sortedTurns = [...list].sort((a, b) => {
       if (a.createdAt !== b.createdAt) return b.createdAt - a.createdAt
       if (a.id !== b.id) return b.id - a.id
       return a.itemKey.localeCompare(b.itemKey)
     })
-    const allTurns = [lead, ...olderTurns]
+    const lead = sortedTurns[0]
+    const olderTurns = sortedTurns.slice(1)
+    const allTurns = sortedTurns
     const actionableTurns = allTurns.filter((t) => !t.pinnedCompleted && t.state === 'pending')
     const hasError = allTurns.some((t) => t.outcomeKind !== 'done')
     out.push({
@@ -1489,6 +1498,14 @@ export function groupPendingDeliveriesBySession(
       hasError,
     })
   }
+  out.sort((a, b) => {
+    const ra = a.hasError ? 0 : 1
+    const rb = b.hasError ? 0 : 1
+    if (ra !== rb) return ra - rb
+    if (a.lead.createdAt !== b.lead.createdAt) return b.lead.createdAt - a.lead.createdAt
+    if (a.lead.id !== b.lead.id) return b.lead.id - a.lead.id
+    return a.groupKey.localeCompare(b.groupKey)
+  })
   return out
 }
 

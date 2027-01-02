@@ -47,6 +47,8 @@ export interface InboxDeliveriesUpdatePayload {
   items: InboxDeliveryUpdateItem[]
   duration_ms?: number
   until_ms?: number
+  atomic?: boolean
+  only_outcome_done?: boolean
 }
 
 export interface InboxDeliveriesUpdateResponse {
@@ -277,6 +279,12 @@ export async function updateInboxDeliveries(
     }
     if (payload.until_ms !== undefined && payload.until_ms > 0) {
       body.until_ms = payload.until_ms
+    }
+    if (payload.atomic) {
+      body.atomic = true
+    }
+    if (payload.only_outcome_done) {
+      body.only_outcome_done = true
     }
     const seq = ++reqSeq
     const res = await api<InboxDeliveriesUpdateResponse>('POST', '/api/inbox/deliveries/update', body)

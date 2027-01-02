@@ -138,8 +138,45 @@ func TestInboxV2IdempotentDeliveryAndFilteringAndMerge(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Re-report same turnMark with richer title, summary, branch, rate_limit outcome,
-	// even if rawStatus is projected to idle (via RawStatusByPane preserving done).
+	// First re-report same turnMark with richer metadata ONLY (same outcome_kind=done):
+	// must NOT overwrite created_at/read_at/state/version.
+	h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+		OwnerID:         uid,
+		HostID:          hostID,
+		Server:          herdrSrv,
+		SourceLabel:     "herdr:default",
+		SourceKind:      "herdr",
+		AllowBaseline:   true,
+		NowMs:           t0 + 4000,
+		RawStatusByPane: map[string]string{"p-main": herdr.StatusDone},
+		RawMarkByPane:   map[string]string{"p-main": "term1#7"},
+		Workspaces: []herdrWorkspace{{
+			ID: "w1", Label: "repo", Number: 1,
+			Agents: []herdrAgent{
+				{
+					PaneID:      "p-main",
+					Agent:       "claude",
+					Status:      herdr.StatusIdle, // projected by withSeen
+					Session:     "s-main",
+					Title:       "Refactor multi-host connection pool",
+					LastSummary: "Pool tests finished.",
+					GitLanded:   &GitLandedInfo{Branch: "feat/pool"},
+					Since:       t0 + 4000,
+				},
+			},
+		}},
+	})
+	byIDMeta, err := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{mainDeliv.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotMeta := byIDMeta[mainDeliv.ID]
+	if gotMeta.Title != "Refactor multi-host connection pool" || gotMeta.Branch != "feat/pool" || gotMeta.Version != 2 {
+		t.Fatalf("metadata-only enrichment must preserve version=2, got %+v", gotMeta)
+	}
+
+	// Next re-report with rate_limit severity upgrade: MUST preserve created_at/read_at/state
+	// AND increment version (2 -> 3) so stale optimistic locks notice the upgrade.
 	h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
 		OwnerID:         uid,
 		HostID:          hostID,
@@ -176,8 +213,8 @@ func TestInboxV2IdempotentDeliveryAndFilteringAndMerge(t *testing.T) {
 	if got.Title != "Refactor multi-host connection pool" || got.Branch != "feat/pool" || got.OutcomeKind != store.InboxOutcomeRateLimit || !strings.Contains(got.Summary, "Rate limit") {
 		t.Fatalf("expected non-destructive enrichment, got %+v", got)
 	}
-	if got.CreatedAt != t0 || got.ReadAt != t0+1000 || got.State != store.InboxDeliveryStatePending || got.Version != 2 {
-		t.Fatalf("enrichment must NEVER overwrite created_at/read_at/state/version: got %+v", got)
+	if got.CreatedAt != t0 || got.ReadAt != t0+1000 || got.State != store.InboxDeliveryStatePending || got.Version != 3 {
+		t.Fatalf("severity upgrade must preserve created_at/read_at/state and bump version to 3: got %+v", got)
 	}
 
 	// 3. Watermark transition seq when mark is absent (tmux working -> done).
@@ -1135,7 +1172,7 @@ func TestInboxV2SameScopePrunedDeliveryNoResurrectionAndNoWatermarkRegress(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	wm, had, err := h.store.ObserveInboxScopeStatus(ctx, uid, hostID, sameScope, "done", curNow.UnixMilli())
+	wm, had, _, err := h.store.ObserveInboxScopeStatus(ctx, uid, hostID, sameScope, "done", curNow.UnixMilli())
 	if err != nil || !had || wm.LastEventKey != "herdr:s:p1:term1#205" {
 		t.Fatalf("watermark MUST remain at term1#205 without regression, got had=%v wm=%+v err=%v", had, wm, err)
 	}
@@ -1190,7 +1227,7 @@ func TestInboxV2AbnormalExitNoMergeIntoDoneOrNextRoundAndExitedUnread(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = h.store.ObserveInboxScopeStatus(ctx, uid, hostID, srv+"\x00p-b", herdr.StatusWorking, time.Now().UnixMilli())
+	_, _, _, err = h.store.ObserveInboxScopeStatus(ctx, uid, hostID, srv+"\x00p-b", herdr.StatusWorking, time.Now().UnixMilli())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1472,7 +1509,7 @@ func TestInboxV2AbnormalExitHeterogeneousServerKeyNextRoundNoMerge(t *testing.T)
 	}
 
 	// Round N+1 starts working under canonical server watermark.
-	if _, _, err := h.store.ObserveInboxScopeStatus(ctx, uid, hostID, canonSrv+"\x00%1", herdr.StatusWorking, nowMs+1000); err != nil {
+	if _, _, _, err := h.store.ObserveInboxScopeStatus(ctx, uid, hostID, canonSrv+"\x00%1", herdr.StatusWorking, nowMs+1000); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1749,7 +1786,7 @@ func TestInboxV2R3SeenDoesNotSkipReadLatestTurnToMarkOlderTurn(t *testing.T) {
 		t.Fatalf("create seq:2: %+v %v", r2, err)
 	}
 	// Advance watermark through working -> done for seq:3.
-	_, _, _ = h.store.ObserveInboxScopeStatus(ctx, uid, hostID, srv+"\x00%1", herdr.StatusWorking, baseMs+1000)
+	_, _, _, _ = h.store.ObserveInboxScopeStatus(ctx, uid, hostID, srv+"\x00%1", herdr.StatusWorking, baseMs+1000)
 	r3, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
 		HostID: hostID, ScopeKey: srv + "\x00%1", EventKey: "", EventKeyPrefix: "tmux:" + srv + ":%1", Status: "done", AllowBaselineCreate: true, NowMs: baseMs + 2000,
 		Delivery: store.InboxDelivery{Server: srv, Pane: "%1", AgentSession: "s1", OutcomeKind: store.InboxOutcomeDone, CreatedAt: baseMs + 2000},
@@ -2061,8 +2098,8 @@ func TestInboxV2ShellLaunchTitleCleaningAndDynamicUpgrade(t *testing.T) {
 	ctx := t.Context()
 
 	const herdrSrv = "herdr:/run/herdr/title.sock:default"
-	const projectCwd = "/home/ihainan/tmp/inboxv2_1798849481/Projects/Corral-Inbox-Core"
-	const launchCmd = "cd /home/ihainan/tmp/inboxv2_1798849481/Projects/Corral-Inbox-Core && exec ag"
+	const projectCwd = "/home/alice/tmp/inboxv2_1798849481/Projects/Corral-Inbox-Core"
+	const launchCmd = "cd /home/alice/tmp/inboxv2_1798849481/Projects/Corral-Inbox-Core && exec ag"
 
 	// 1. inboxTitleForAgent strips shell launch commands and falls back to cwd basename,
 	//    while excluding pure home directories like /home/alice.
@@ -2116,8 +2153,17 @@ func TestInboxV2ShellLaunchTitleCleaningAndDynamicUpgrade(t *testing.T) {
 		t.Fatalf("exited agent launch cmd title must fall back to Corral-Inbox-Core, got %q", foundExit.Title)
 	}
 
-	// 4. When agyTitler resolves a shorter semantic ThreadTitle later on a non-delivery
-	//    idle poll, UpgradePendingDeliveryTitle upgrades the delivery title regardless of length!
+	// 4. Empty/NO_SESSION must NEVER cross-match and upgrade a delivery owned by session "s-title"!
+	if n, err := h.store.UpgradePendingDeliveryTitle(ctx, uid, hostID, herdrSrv, "p-title", "", "误跨会话标题"); err != nil || n != 0 {
+		t.Fatalf("empty agentSession must not upgrade non-empty session row, got n=%d err=%v", n, err)
+	}
+	if n, err := h.store.UpgradePendingDeliveryTitle(ctx, uid, hostID, herdrSrv, "p-title", "NO_SESSION", "误跨会话标题"); err != nil || n != 0 {
+		t.Fatalf("NO_SESSION must not upgrade non-empty session row, got n=%d err=%v", n, err)
+	}
+
+	// 5. When agyTitler resolves a shorter semantic ThreadTitle later on a non-delivery
+	//    idle poll for the SAME session "s-title", UpgradePendingDeliveryTitle upgrades
+	//    the delivery title regardless of length!
 	ws, _, err := dialEventsWS(t, h, alice, h.ts.URL)
 	if err != nil {
 		t.Fatalf("dial ws: %v", err)
@@ -2192,7 +2238,7 @@ func TestInboxV2AutoCompletePendingDeliveriesOnContinue(t *testing.T) {
 	idCrash := mk("ev-cont-crash", "s1", store.InboxOutcomeAbnormalExit, true)
 	idOther := mk("ev-cont-other", "s2", store.InboxOutcomeDone, true)
 
-	// 1. External/CLI working turn on session s1 (requireRead=true):
+	// 1. External/CLI working turn transition on session s1 (requireRead=true):
 	//    auto-completes ONLY idRead; keeps idUnread, idCrash, and idOther pending!
 	h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
 		OwnerID: uid, HostID: hostID, Server: srvKey, SourceLabel: "herdr:default", SourceKind: "herdr",
@@ -2216,8 +2262,40 @@ func TestInboxV2AutoCompletePendingDeliveriesOnContinue(t *testing.T) {
 		t.Fatalf("other session delivery must not be affected, got %+v", got1[idOther])
 	}
 
-	// 2. Direct user send in Corral UI (requireRead=false):
-	//    immediately auto-completes unread idUnread of session s1 + broadcasts WS event,
+	// 1b. P1-2: While the SAME working turn is still running, user opens idUnread
+	//     (marking read_at > 0). Steady-state working heartbeats MUST NOT
+	//     auto-complete idUnread because watermark did NOT transition into working!
+	if _, err := h.store.UpdateUserInboxDeliveries(ctx, uid, "mark_read",
+		[]store.InboxDeliveryUpdateItem{{ID: idUnread, ExpectedVersion: got1[idUnread].Version}}, 0, nowMs+1200); err != nil {
+		t.Fatalf("mark_read idUnread during steady working: %v", err)
+	}
+	h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+		OwnerID: uid, HostID: hostID, Server: srvKey, SourceLabel: "herdr:default", SourceKind: "herdr",
+		AllowBaseline: true, NowMs: nowMs + 1500,
+		Workspaces: []herdrWorkspace{{
+			ID: "w1", Label: "repo",
+			Agents: []herdrAgent{{PaneID: "p1", Agent: "claude", Status: herdr.StatusWorking, Session: "s1"}},
+		}},
+	})
+	gotSteady, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{idUnread})
+	if gotSteady[idUnread].State != store.InboxDeliveryStatePending {
+		t.Fatalf("steady-state working heartbeat must NOT auto-complete delivery opened mid-turn, got %+v", gotSteady[idUnread])
+	}
+
+	// 1c. P1-1: Empty / NO_SESSION continue on the same pane MUST NOT sweep rows
+	//     owned by named session s1, and maxCreatedAt MUST protect newer rows.
+	if nEmpty := h.srv.autoCompleteDeliveriesOnUserContinue(ctx, sess, "p1", "", false, nowMs+2000); nEmpty != 0 {
+		t.Fatalf("empty agentSession must not auto-complete named session s1, got n=%d", nEmpty)
+	}
+	if nNoSess := h.srv.autoCompleteDeliveriesOnUserContinue(ctx, sess, "p1", "NO_SESSION", false, nowMs+2000); nNoSess != 0 {
+		t.Fatalf("NO_SESSION must not auto-complete named session s1, got n=%d", nNoSess)
+	}
+	if nBefore := h.srv.autoCompleteDeliveriesOnUserContinue(ctx, sess, "p1", "s1", false, nowMs-1); nBefore != 0 {
+		t.Fatalf("maxCreatedAt before row created_at must not sweep newer row, got n=%d", nBefore)
+	}
+
+	// 2. Direct user send in Corral UI (requireRead=false) for session s1:
+	//    immediately auto-completes idUnread of session s1 + broadcasts WS event,
 	//    while still preserving abnormal_exit idCrash and other session idOther!
 	ws, _, err := dialEventsWS(t, h, alice, h.ts.URL)
 	if err != nil {
@@ -2225,7 +2303,7 @@ func TestInboxV2AutoCompletePendingDeliveriesOnContinue(t *testing.T) {
 	}
 	defer ws.Close(websocket.StatusNormalClosure, "")
 
-	n := h.srv.autoCompleteDeliveriesOnUserContinue(ctx, sess, "p1", "s1", false)
+	n := h.srv.autoCompleteDeliveriesOnUserContinue(ctx, sess, "p1", "s1", false, nowMs+2000)
 	if n != 1 {
 		t.Fatalf("expected autoCompleteDeliveriesOnUserContinue to complete 1 row (idUnread), got %d", n)
 	}
@@ -2233,13 +2311,178 @@ func TestInboxV2AutoCompletePendingDeliveriesOnContinue(t *testing.T) {
 
 	got2, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{idUnread, idCrash, idOther})
 	if got2[idUnread].State != store.InboxDeliveryStateDone || got2[idUnread].ReadAt <= 0 || got2[idUnread].DoneAt <= 0 {
-		t.Fatalf("direct user continue must complete unread pending delivery and set read_at, got %+v", got2[idUnread])
+		t.Fatalf("direct user continue must complete pending delivery and preserve read_at, got %+v", got2[idUnread])
 	}
 	if got2[idCrash].State != store.InboxDeliveryStatePending {
 		t.Fatalf("direct user continue must keep abnormal_exit pending, got %+v", got2[idCrash])
 	}
 	if got2[idOther].State != store.InboxDeliveryStatePending {
 		t.Fatalf("direct user continue must not affect other session, got %+v", got2[idOther])
+	}
+}
+
+func TestInboxV2UpdateAtomicOnlyOutcomeDoneAndEnrichedBroadcast(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	hostID := createTestHostForInboxV2(t, alice, "atomic-box")
+	ctx := t.Context()
+
+	obs := seedObservedHerdrSession(h, uid, hostID, "atomic-box", "default", herdrSummary{
+		T: "herdr", Session: "default",
+		Workspaces: []herdrWorkspace{{
+			ID: "w1", Label: "repo",
+			Agents: []herdrAgent{
+				{PaneID: "p-ok", Agent: "claude", Status: herdr.StatusDone, Session: "s-ok"},
+				{PaneID: "p-blk", Agent: "claude", Status: herdr.StatusBlocked, Session: "s-blk"},
+			},
+		}},
+	})
+	srvKey := obs.Info().InboxServerKey
+	nowMs := h.store.Now().UnixMilli()
+
+	rDone1, _ := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srvKey + "\x00p-ok:1", EventKey: "ev-at-1", Status: "done", AllowBaselineCreate: true, NowMs: nowMs,
+		Delivery: store.InboxDelivery{Server: srvKey, Pane: "p-ok", TurnMark: "tm1:1", OutcomeKind: store.InboxOutcomeDone, Title: "Done 1"},
+	})
+	rDone2, _ := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srvKey + "\x00p-ok:2", EventKey: "ev-at-2", Status: "done", AllowBaselineCreate: true, NowMs: nowMs,
+		Delivery: store.InboxDelivery{Server: srvKey, Pane: "p-ok", TurnMark: "tm1:2", OutcomeKind: store.InboxOutcomeDone, Title: "Done 2"},
+	})
+	rFail, _ := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srvKey + "\x00p-ok:3", EventKey: "ev-at-3", Status: "failed", AllowBaselineCreate: true, NowMs: nowMs,
+		Delivery: store.InboxDelivery{Server: srvKey, Pane: "p-ok", TurnMark: "tm1:3", OutcomeKind: store.InboxOutcomeFailed, Title: "Fail 1"},
+	})
+	rBlk, _ := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srvKey + "\x00p-blk:1", EventKey: "ev-at-4", Status: "done", AllowBaselineCreate: true, NowMs: nowMs,
+		Delivery: store.InboxDelivery{Server: srvKey, Pane: "p-blk", TurnMark: "tm1:4", OutcomeKind: store.InboxOutcomeDone, Title: "Blocked 1"},
+	})
+
+	// 1. only_outcome_done + atomic: rFail has outcome_kind='failed', so the entire batch
+	//    rolls back (rDone1 MUST remain pending at version 1, updated=[] and skipped_conflict=[rFail.ID]).
+	resp1 := alice.do("POST", "/api/inbox/deliveries/update", map[string]any{
+		"action":            "mark_done",
+		"only_outcome_done": true,
+		"atomic":            true,
+		"items": []map[string]any{
+			{"id": rDone1.ID, "expected_version": 1},
+			{"id": rFail.ID, "expected_version": 1},
+		},
+	})
+	mustStatus(t, resp1, http.StatusOK, "atomic mark_done with only_outcome_done conflict")
+	var body1 inboxDeliveryUpdateResp
+	_ = json.Unmarshal([]byte(resp1.Body), &body1)
+	if len(body1.Updated) != 0 || len(body1.SkippedConflict) != 1 || body1.SkippedConflict[0] != rFail.ID {
+		t.Fatalf("expected atomic rollback with skipped_conflict=[%d], got %+v", rFail.ID, body1)
+	}
+	check1, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rDone1.ID, rFail.ID})
+	if check1[rDone1.ID].State != store.InboxDeliveryStatePending || check1[rDone1.ID].Version != 1 {
+		t.Fatalf("atomic rollback MUST leave rDone1 untouched, got %+v", check1[rDone1.ID])
+	}
+
+	// 2. atomic + skipped_blocked on snooze: rBlk is live blocked -> whole batch rolls back,
+	//    rDone1 MUST stay pending!
+	resp2 := alice.do("POST", "/api/inbox/deliveries/update", map[string]any{
+		"action":      "snooze",
+		"atomic":      true,
+		"duration_ms": int64(3600_000),
+		"items": []map[string]any{
+			{"id": rDone1.ID, "expected_version": 1},
+			{"id": rBlk.ID, "expected_version": 1},
+		},
+	})
+	mustStatus(t, resp2, http.StatusOK, "atomic snooze with blocked item")
+	var body2 inboxDeliveryUpdateResp
+	_ = json.Unmarshal([]byte(resp2.Body), &body2)
+	if len(body2.Updated) != 0 || len(body2.SkippedBlocked) != 1 || body2.SkippedBlocked[0] != rBlk.ID {
+		t.Fatalf("expected atomic rollback on skipped_blocked=[%d], got %+v", rBlk.ID, body2)
+	}
+	check2, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rDone1.ID})
+	if check2[rDone1.ID].State != store.InboxDeliveryStatePending || check2[rDone1.ID].Version != 1 {
+		t.Fatalf("atomic snooze rollback MUST leave rDone1 pending, got %+v", check2[rDone1.ID])
+	}
+
+	// 3. atomic + skipped_not_found: invalid/unknown ID rolls back rDone1 as well!
+	resp3 := alice.do("POST", "/api/inbox/deliveries/update", map[string]any{
+		"action": "mark_done",
+		"atomic": true,
+		"items": []map[string]any{
+			{"id": rDone1.ID, "expected_version": 1},
+			{"id": int64(999999), "expected_version": 1},
+		},
+	})
+	mustStatus(t, resp3, http.StatusOK, "atomic mark_done with not_found")
+	var body3 inboxDeliveryUpdateResp
+	_ = json.Unmarshal([]byte(resp3.Body), &body3)
+	if len(body3.Updated) != 0 || len(body3.SkippedNotFound) != 1 || body3.SkippedNotFound[0] != 999999 {
+		t.Fatalf("expected atomic rollback on skipped_not_found=[999999], got %+v", body3)
+	}
+	check3, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rDone1.ID})
+	if check3[rDone1.ID].State != store.InboxDeliveryStatePending || check3[rDone1.ID].Version != 1 {
+		t.Fatalf("atomic not_found rollback MUST leave rDone1 pending, got %+v", check3[rDone1.ID])
+	}
+
+	// 4. atomic happy path: both rDone1 and rDone2 are outcome_kind='done' -> both commit together!
+	resp4 := alice.do("POST", "/api/inbox/deliveries/update", map[string]any{
+		"action":            "mark_done",
+		"only_outcome_done": true,
+		"atomic":            true,
+		"items": []map[string]any{
+			{"id": rDone1.ID, "expected_version": 1},
+			{"id": rDone2.ID, "expected_version": 1},
+		},
+	})
+	mustStatus(t, resp4, http.StatusOK, "atomic mark_done happy path")
+	var body4 inboxDeliveryUpdateResp
+	_ = json.Unmarshal([]byte(resp4.Body), &body4)
+	if len(body4.Updated) != 2 || len(body4.SkippedConflict) != 0 || len(body4.SkippedNotFound) != 0 {
+		t.Fatalf("expected 2 atomically updated rows, got %+v", body4)
+	}
+
+	// 5. Enriched broadcast + severity upgrade version bump on recordInboxDeliveriesFromWorkspaces.
+	ws, _, err := dialEventsWS(t, h, alice, h.ts.URL)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer ws.Close(websocket.StatusNormalClosure, "")
+
+	h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+		OwnerID: uid, HostID: hostID, Server: srvKey, SourceLabel: "herdr:default", SourceKind: "herdr",
+		AllowBaseline: true,
+		Workspaces: []herdrWorkspace{{
+			ID: "w1", Label: "repo",
+			Agents: []herdrAgent{{
+				PaneID: "p-enr", Agent: "claude", Status: herdr.StatusDone,
+				Session: "s-enr", Mark: "termE#1", Title: "Initial",
+			}},
+		}},
+	})
+	readWSInboxEvent(t, ws, "delivery_recorded")
+
+	// Re-report same turn with rate_limit upgrade -> res.Enriched==true MUST broadcast WS event
+	// AND bump version (1 -> 2)!
+	h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+		OwnerID: uid, HostID: hostID, Server: srvKey, SourceLabel: "herdr:default", SourceKind: "herdr",
+		AllowBaseline: true,
+		Workspaces: []herdrWorkspace{{
+			ID: "w1", Label: "repo",
+			Agents: []herdrAgent{{
+				PaneID: "p-enr", Agent: "claude", Status: herdr.StatusDone, Failed: "rate_limit",
+				Session: "s-enr", Mark: "termE#1", Title: "Initial",
+			}},
+		}},
+	})
+	readWSInboxEvent(t, ws, "delivery_recorded")
+
+	listEnr, _, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 100)
+	var enr store.InboxDelivery
+	for _, d := range listEnr {
+		if d.Pane == "p-enr" {
+			enr = d
+		}
+	}
+	if enr.OutcomeKind != store.InboxOutcomeRateLimit || enr.Version != 2 {
+		t.Fatalf("expected enriched severity upgrade outcome=rate_limit version=2, got %+v", enr)
 	}
 }
 

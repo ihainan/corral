@@ -430,10 +430,12 @@ func (s *Server) apiGetInboxState(w http.ResponseWriter, r *http.Request) {
 }
 
 type inboxDeliveriesUpdateBody struct {
-	Action     string                          `json:"action"`
-	Items      []store.InboxDeliveryUpdateItem `json:"items"`
-	DurationMs *int64                          `json:"duration_ms"`
-	UntilMs    *int64                          `json:"until_ms"`
+	Action          string                          `json:"action"`
+	Items           []store.InboxDeliveryUpdateItem `json:"items"`
+	DurationMs      *int64                          `json:"duration_ms"`
+	UntilMs         *int64                          `json:"until_ms"`
+	OnlyOutcomeDone bool                            `json:"only_outcome_done,omitempty"`
+	Atomic          bool                            `json:"atomic,omitempty"`
 }
 
 // POST /api/inbox/deliveries/update
@@ -567,7 +569,15 @@ func (s *Server) apiInboxDeliveriesUpdate(w http.ResponseWriter, r *http.Request
 		submitItems = filtered
 	}
 
-	res, err := s.store.UpdateUserInboxDeliveries(r.Context(), u.ID, b.Action, submitItems, snoozedUntilMs, nowMs)
+	res, err := s.store.UpdateUserInboxDeliveriesWithInput(r.Context(), u.ID, store.InboxDeliveryUpdateInput{
+		Action:            b.Action,
+		Items:             submitItems,
+		SnoozedUntilMs:    snoozedUntilMs,
+		NowMs:             nowMs,
+		OnlyOutcomeDone:   b.OnlyOutcomeDone,
+		Atomic:            b.Atomic,
+		HasSkippedBlocked: len(skippedBlocked) > 0,
+	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "store_error", "failed to update inbox deliveries")
 		return

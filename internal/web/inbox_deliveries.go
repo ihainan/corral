@@ -517,16 +517,16 @@ func (s *Server) recordInboxDeliveriesFromWorkspaces(in inboxDeliveryWorkspaceIn
 			}
 
 			if !isDelivery {
-				wm, hadWM, _ := s.store.ObserveInboxScopeStatus(ctx, in.OwnerID, in.HostID, scopeKey, wmStatus, nowMs)
+				wm, hadWM, enteredWorking, _ := s.store.ObserveInboxScopeStatus(ctx, in.OwnerID, in.HostID, scopeKey, wmStatus, nowMs)
 				if !ag.Exited && ag.PaneID != "" {
 					if turnMark != "" {
 						resolvedMarks[ag.PaneID] = turnMark
 					} else if hadWM && wm.Seq > 0 && !isActiveInboxStatus(wmStatus) {
 						resolvedMarks[ag.PaneID] = "seq:" + strconv.FormatInt(wm.Seq, 10)
 					}
-					if wmStatus == herdr.StatusWorking {
+					if enteredWorking {
 						if n, aerr := s.store.AutoCompletePendingDeliveriesOnContinue(
-							ctx, in.OwnerID, in.HostID, server, ag.PaneID, strings.TrimSpace(ag.Session), true, nowMs,
+							ctx, in.OwnerID, in.HostID, server, ag.PaneID, strings.TrimSpace(ag.Session), true, nowMs, nowMs,
 						); aerr == nil && n > 0 {
 							anyBroadcast = true
 							broadcastPane = ag.PaneID
@@ -608,7 +608,7 @@ func (s *Server) recordInboxDeliveriesFromWorkspaces(in inboxDeliveryWorkspaceIn
 			if !ag.Exited && ag.PaneID != "" && resolvedMark != "" {
 				resolvedMarks[ag.PaneID] = resolvedMark
 			}
-			if err == nil && (res.Created || res.WokeSnoozed) {
+			if err == nil && (res.Created || res.WokeSnoozed || res.Enriched) {
 				anyBroadcast = true
 				broadcastPane = ag.PaneID
 			}
@@ -810,6 +810,7 @@ func (s *Server) scheduleInboxDeliverySummaryBackfill(sess *term.Session, ag her
 		}
 		turnAdvanced := livePaneTurnAdvanced(sess, ag, resolvedTurnMark)
 		var said string
+		usedRoundIndexed := false
 		if !turnAdvanced {
 			said, _ = s.latestCachedConvoSummaryAndBranch(sess, ag.PaneID)
 		}
@@ -829,31 +830,29 @@ func (s *Server) scheduleInboxDeliverySummaryBackfill(sess *term.Session, ag her
 				if p := s.herdrSocks.bgOf(sess.ID); p != nil {
 					if t := p.said(ag.PaneID, ag.Round); strings.TrimSpace(t) != "" {
 						said = t
+						if ag.Round > 0 {
+							usedRoundIndexed = true
+						}
 					}
 				}
 			}
-			if said == "" && sess.Client() != nil {
+			if said == "" && !turnAdvanced && sess.Client() != nil {
 				switch {
 				case isAgyAgent(ag.Agent):
-					if !turnAdvanced {
-						said = s.agyTurnOutcomeForPane(sess, hp).said
-					}
+					said = s.agyTurnOutcomeForPane(sess, hp).said
 				case isCodexAgent(ag.Agent):
-					if !turnAdvanced || ag.Round > 0 {
-						said = s.codexTurnOutcomeForPane(sess, hp, ag.Round).said
-					}
+					said = s.codexTurnOutcomeForPane(sess, hp, ag.Round).said
 				case isDevinAgent(ag.Agent):
-					if !turnAdvanced || ag.Round > 0 {
-						said = s.devinTurnOutcomeForPane(sess, hp, ag.Round).said
-					}
+					said = s.devinTurnOutcomeForPane(sess, hp, ag.Round).said
 				case isClaudeAgent(ag.Agent) && sess.CurrentPersistence() == store.PersistTmux:
-					if !turnAdvanced || ag.Round > 0 {
-						said = s.claudeTmuxTurnOutcomeForPane(sess, hp, ag.Round, false).said
-					}
+					said = s.claudeTmuxTurnOutcomeForPane(sess, hp, ag.Round, false).said
 				}
 			}
 		}
 		if strings.TrimSpace(said) != "" {
+			if !usedRoundIndexed && livePaneTurnAdvanced(sess, ag, resolvedTurnMark) {
+				return
+			}
 			s.enrichInboxDeliverySummaryFromTurn(sess, ag.PaneID, resolvedTurnMark, ag.Session, said)
 		}
 	}()
@@ -932,7 +931,7 @@ func (s *Server) recordExitedAgentInboxDelivery(rec store.ExitedAgent) {
 			CreatedAt:    createdAt,
 		},
 	})
-	if err == nil && (res.Created || res.WokeSnoozed) && s.events != nil {
+	if err == nil && (res.Created || res.WokeSnoozed || res.Enriched) && s.events != nil {
 		s.events.BroadcastInboxStateChanged(rec.OwnerID, "delivery_recorded", rec.HostID, rec.PaneID)
 	}
 }
@@ -996,9 +995,10 @@ func (s *Server) syncInboxDeliveryUnreadFromExited(ctx context.Context, ownerID 
 // autoCompleteDeliveriesOnUserContinue marks pending non-crash deliveries on
 // (sess, pane, agentSession) as done when the user continues the conversation.
 // When requireRead is false (direct Corral send), all pending non-crash
-// deliveries for the session are auto-completed; when requireRead is true,
-// only previously read deliveries (read_at > 0) are auto-completed.
-func (s *Server) autoCompleteDeliveriesOnUserContinue(ctx context.Context, sess *term.Session, pane, agentSession string, requireRead bool) int64 {
+// deliveries for the exact session created at or before maxCreatedAtMs are
+// auto-completed; when requireRead is true, only previously read deliveries
+// (read_at > 0) are auto-completed.
+func (s *Server) autoCompleteDeliveriesOnUserContinue(ctx context.Context, sess *term.Session, pane, agentSession string, requireRead bool, maxCreatedAtMs int64) int64 {
 	if s == nil || s.store == nil || sess == nil || sess.OwnerID <= 0 || sess.HostID <= 0 {
 		return 0
 	}
@@ -1024,7 +1024,10 @@ func (s *Server) autoCompleteDeliveriesOnUserContinue(ctx context.Context, sess 
 	tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
 	nowMs := s.store.Now().UnixMilli()
-	n, err := s.store.AutoCompletePendingDeliveriesOnContinue(tctx, sess.OwnerID, sess.HostID, server, pane, sid, requireRead, nowMs)
+	if maxCreatedAtMs <= 0 {
+		maxCreatedAtMs = nowMs
+	}
+	n, err := s.store.AutoCompletePendingDeliveriesOnContinue(tctx, sess.OwnerID, sess.HostID, server, pane, sid, requireRead, maxCreatedAtMs, nowMs)
 	if err == nil && n > 0 && s.events != nil {
 		s.events.BroadcastInboxStateChanged(sess.OwnerID, "auto_done_on_continue", sess.HostID, pane)
 	}

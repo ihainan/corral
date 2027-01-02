@@ -298,14 +298,20 @@ export function Rail({ active, shown = true }: { active?: RailKey; shown?: boole
 // The status bar: on its left what the page in front is at (its connection,
 // branch, permission mode — the page gives it), on its right how many agents
 // wait for the person and work, across every session.
-export function StatusBar({ children, right }: { children?: ReactNode; right?: ReactNode }) {
-  const path = usePath()
-  const onInboxPage = path === '/inbox'
+export function StatusBar({
+  children,
+  right,
+  hidePendingDeliveries = false,
+}: {
+  children?: ReactNode
+  right?: ReactNode
+  hidePendingDeliveries?: boolean
+}) {
   const counts = useWaitingCount(false)
   const inboxBadge = useGlobalInboxBadge(true, false)
   const parts: string[] = []
   if (counts.n) parts.push(t('wb.waitingN', { n: counts.n }))
-  if (!onInboxPage && inboxBadge.pendingDeliveries > 0) parts.push(t('wb.pendingDeliveriesN', { n: inboxBadge.pendingDeliveries }))
+  if (!hidePendingDeliveries && inboxBadge.pendingDeliveries > 0) parts.push(t('wb.pendingDeliveriesN', { n: inboxBadge.pendingDeliveries }))
   if (counts.working) parts.push(t('wb.workingN', { n: counts.working }))
   // (Pressed: which they are — those waiting, then at work —, each to go to. As
   // they were as it opened: redrawn by each read, it moved the focus back to its

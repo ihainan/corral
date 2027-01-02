@@ -4286,6 +4286,7 @@ export function ConversationView({
   const runningChildren = useMemo(() => selectRunningConfirmedChildren(lineageChildren), [lineageChildren])
 
   const agySwitchCtx = useMemo(() => {
+    if (readOnly) return undefined
     const isAgy = convo.bind?.agent === 'agy'
     const hostId = agent?.hostId
     if (!isAgy || !hostId || hostId <= 0) return undefined
@@ -4294,7 +4295,7 @@ export function ConversationView({
       hostName: acpMode?.hostName || undefined,
       agySid: convo.bind?.session || undefined,
     }
-  }, [convo.bind?.agent, convo.bind?.session, agent?.hostId, acpMode?.hostName])
+  }, [readOnly, convo.bind?.agent, convo.bind?.session, agent?.hostId, acpMode?.hostName])
 
   const agyQuotaOf = quotaOf && !('codex' in quotaOf) && quotaOf.agent === 'agy' ? quotaOf : undefined
   const agyQuotaKey = agyQuotaOf ? agyQuotaOf.sid + ' ' + agyQuotaOf.session + ' agy' : ''
@@ -4345,9 +4346,9 @@ export function ConversationView({
     agyQuotaSeen && agyQuotaSeen.q !== 'failed'
       ? agyQuotaSeen.q
       : agyQuotaSeen?.last
-  const agyMismatch = Boolean(agyQuotaOf && agyRawQuota?.account_mismatch)
-  const agyPreLogin = Boolean(agyQuotaOf && agyRawQuota?.account_state === 'unknown' && agyRawQuota?.pre_login === true)
-  const agyShowBanner = agyMismatch || agyPreLogin
+  const agyMismatch = Boolean(!readOnly && agyQuotaOf && agyRawQuota?.account_mismatch)
+  const agyPreLogin = Boolean(!readOnly && agyQuotaOf && agyRawQuota?.account_state === 'unknown' && agyRawQuota?.pre_login === true)
+  const agyShowBanner = !readOnly && (agyMismatch || agyPreLogin)
   const agyHostSignedOut = Boolean(agyRawQuota?.host_signed_out)
   const agyHostAccount = (agyRawQuota?.host_account ?? '').trim()
   const agySessionAccount = (agyRawQuota?.account ?? '').trim()
@@ -4464,6 +4465,7 @@ export function ConversationView({
       autoTriggered?: boolean
       targetAccountOverride?: string
     }) => {
+      if (readOnly) return 'skipped' as const
       if (!agyQuotaOf || !convo.of || agyRestartingRef.current) return 'skipped' as const
       const sid = agyQuotaOf.sid
       const pane = convo.of.split(' ')[1] || convo.bind?.pane || ''
@@ -4530,6 +4532,7 @@ export function ConversationView({
       convo.bind?.pane,
       convo.refresh,
       refreshAgyQuotaAfterAction,
+      readOnly,
       toast,
     ],
   )
@@ -4544,7 +4547,7 @@ export function ConversationView({
   triggerAgyRestartRef.current = triggerAgyAccountRestart
 
   useEffect(() => {
-    if (!pendingAutoRestart) return
+    if (readOnly || !pendingAutoRestart) return
     if (
       !agyQuotaKey ||
       pendingAutoRestart.key !== agyQuotaKey ||
@@ -4599,11 +4602,11 @@ export function ConversationView({
   }, [pendingAutoRestart, agyQuotaKey, agyHostAccount, agyShowBanner, agyHostSignedOut, agyLocallyIdle, agyRestarting])
 
   const onRestartAgySession = useMemo(() => {
-    if (!agyQuotaOf || agyHostSignedOut) return undefined
+    if (readOnly || !agyQuotaOf || agyHostSignedOut) return undefined
     return () => {
       void triggerAgyRestartRef.current({ requireIdle: true })
     }
-  }, [agyQuotaOf, agyHostSignedOut])
+  }, [readOnly, agyQuotaOf, agyHostSignedOut])
   const parentChildSummary = summarizeParentChildStatus(effectiveStatus, lineageChildren)
   const childReceipts = useMemo(() => buildChildReceipts(lineageChildren), [lineageChildren])
   const [receiptsCollapsed, setReceiptsCollapsed] = useState(false)
@@ -5431,7 +5434,7 @@ export function ConversationView({
           </div>
         )
       })()}
-      {agyBusyModal && (() => {
+      {!readOnly && agyBusyModal && (() => {
         const { extra, targetAccount, restartSharedServer } = agyBusyModal
         const hasActiveLocalWork = Boolean(
           extra.turn_active || (extra.active_subagents ?? 0) > 0 || (extra.bg_cmds ?? 0) > 0,

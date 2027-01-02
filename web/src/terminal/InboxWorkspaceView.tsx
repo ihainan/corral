@@ -83,6 +83,7 @@ export interface InboxWorkspaceViewProps {
   onSnoozedOpenChange?: (open: boolean) => void
   initialScrollTop?: number
   onScrollTopChange?: (scrollTop: number) => void
+  autoDrillSeq?: number
   openedItemKey: string | null
   onChangeOpenedItemKey: (key: string | null) => void
   onPhoneDetailChange?: (inDetail: boolean) => void
@@ -250,6 +251,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
   onSnoozedOpenChange,
   initialScrollTop = 0,
   onScrollTopChange,
+  autoDrillSeq = 0,
   openedItemKey,
   onChangeOpenedItemKey,
   onPhoneDetailChange,
@@ -302,6 +304,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
 
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set())
   const [drillOpen, setDrillOpen] = useState(false)
+  const lastAutoDrillSeqRef = useRef(0)
   const [selectedAskTargetKey, setSelectedAskTargetKey] = useState<string | null>(null)
   const [busyKeys, setBusyKeys] = useState<Set<string>>(() => new Set())
   const [markingAll, setMarkingAll] = useState(false)
@@ -495,6 +498,17 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
     [filteredPendingDeliveries],
   )
 
+  // Phone return-bar "Done & next" auto-drill directly into the next item's detail view.
+  useEffect(() => {
+    if (!active || isSplitLayout) return
+    if (autoDrillSeq > 0 && autoDrillSeq !== lastAutoDrillSeqRef.current) {
+      lastAutoDrillSeqRef.current = autoDrillSeq
+      if (openedItemKey && navigableKeys.includes(openedItemKey)) {
+        setDrillOpen(true)
+      }
+    }
+  }, [active, isSplitLayout, autoDrillSeq, openedItemKey, navigableKeys])
+
   // Strict consistency: selected item MUST belong to the currently visible navigable queue.
   useEffect(() => {
     if (!active) return
@@ -676,6 +690,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
     try {
       const res = await updateInboxDeliveries({
         action: 'restore',
+        atomic: batch.entries.length > 1,
         items: batch.entries.map((e) => ({
           id: e.id,
           expected_version: e.version,
@@ -817,15 +832,23 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
       const prevOpened = selectedKeyRef.current
       const snapVisible = navigableItems
       const group = groupByItemKey.get(item.itemKey)
+      const isMultiTurnGroupLead = Boolean(
+        !singleOnly && group && group.lead.itemKey === item.itemKey && group.actionableTurns.length > 1,
+      )
+      // Multi-turn group batch complete operates atomically on persisted server items only.
+      const persistedGroupTargets = isMultiTurnGroupLead && group
+        ? group.actionableTurns.filter((d) => !d.isLocalTransient && d.id > 0)
+        : []
       const targets =
-        !singleOnly && group && group.lead.itemKey === item.itemKey && group.actionableTurns.length > 1
-          ? group.actionableTurns
+        isMultiTurnGroupLead && persistedGroupTargets.length > 1
+          ? persistedGroupTargets
           : [item]
+      const isAtomicGroupBatch = targets.length > 1
       const targetKeys = targets.map((d) => d.itemKey)
       setItemsBusy(targetKeys, true)
 
       const serverItems = targets.filter((d) => !d.isLocalTransient && d.id > 0)
-      const localItems = targets.filter((d) => d.isLocalTransient || d.id <= 0)
+      const localItems = isAtomicGroupBatch ? [] : targets.filter((d) => d.isLocalTransient || d.id <= 0)
 
       if (serverItems.length === 0 && localItems.length === 1 && localItems[0] === item) {
         void markInboxOutcomesRead([
@@ -857,6 +880,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
         tasks.push(
           updateInboxDeliveries({
             action: 'mark_done',
+            atomic: isAtomicGroupBatch,
             items: serverItems.map((d) => ({ id: d.id, expected_version: d.version })),
           }).then((res) => ({
             updated: res.updated,
@@ -887,7 +911,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
             const allUpdated = results.flatMap((r) => r.updated)
             const totalConflict = results.reduce((sum, r) => sum + r.conflict, 0)
             const totalDone = allUpdated.length + localItems.length
-            if (totalDone === 0 && totalConflict > 0) {
+            if (totalConflict > 0 && totalDone === 0) {
               toast(t('inbox.updateConflict'), true)
               void refreshInboxState()
               return
@@ -933,6 +957,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
       tasks.push(
         updateInboxDeliveries({
           action: 'mark_done',
+          only_outcome_done: true,
           items: serverItems.map((d) => ({ id: d.id, expected_version: d.version })),
         }).then((res) => ({ updated: res.updated, conflict: res.skipped_conflict.length })),
       )
@@ -1360,6 +1385,26 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
     [subs, lang, hasLiveSessionFor, handleToggleRead, handleSnooze, handleUnsnooze, handleReopen, openInWorkbenchWithMeta],
   )
 
+  const syncSelectionOnKeyboardFocus = useCallback(
+    (item: InboxQueueItem, el: HTMLElement) => {
+      if (openedItemKey === item.itemKey) return
+      let focusVisible = false
+      try {
+        focusVisible = el.matches(':focus-visible')
+      } catch {
+        focusVisible = false
+      }
+      if (!focusVisible) return
+      if (item.kind === 'delivery' && item.id > 0) {
+        suppressAutoReadIdsRef.current.delete(item.id)
+      }
+      setSelectSeq((n) => n + 1)
+      onChangeOpenedItemKey(item.itemKey)
+      setSelectedAskTargetKey(item.kind === 'ask' ? item.askTargets[0]?.key ?? item.key : null)
+    },
+    [openedItemKey, onChangeOpenedItemKey],
+  )
+
   const renderCard = (item: InboxQueueItem, group?: InboxDeliverySessionGroup) => {
     const isSelected = openedItemKey === item.itemKey
     const isBusy = busyKeys.has(item.itemKey)
@@ -1419,6 +1464,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
           <button
             type="button"
             className="inbox-card-main"
+            onFocus={(e) => syncSelectionOnKeyboardFocus(item, e.currentTarget)}
             onClick={() => {
               if (shouldBlockShiftedClick(shiftGuardRef.current, item.itemKey, Date.now())) return
               selectItem(item)
@@ -1558,6 +1604,9 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
               }}
             >
               {isGroupExpanded ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
+              {group.hasError && group.lead.outcomeKind === 'done' && (
+                <span className="inbox-detail-turn-dot is-danger" aria-hidden="true" />
+              )}
               <span>{t('inbox.groupTurnsPill', { n: group.allTurns.length })}</span>
             </button>
           </div>
@@ -1589,6 +1638,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
         <button
           type="button"
           className="inbox-subturn-main"
+          onFocus={(e) => syncSelectionOnKeyboardFocus(turn, e.currentTarget)}
           onClick={() => {
             if (shouldBlockShiftedClick(shiftGuardRef.current, turn.itemKey, Date.now())) return
             selectItem(turn)
@@ -1679,38 +1729,40 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
       style={isSplitLayout ? { width: `${clampedListW}px` } : undefined}
       data-testid="inbox-v2-list"
     >
-      {/* Tier 1 (38px): [ Pending (N) | Recent ] + Desktop safe batch complete */}
-      <div className="inbox-ws-head">
-        <div className="inbox-ws-seg" role="tablist" aria-label={t('inbox.tabsAria')}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'pending'}
-            className={'inbox-ws-seg-btn' + (tab === 'pending' ? ' is-on' : '')}
-            onClick={() => setTab('pending')}
-          >
-            <span>{t('inbox.tab.pending')}</span>
-            {projection.pendingTotal > 0 && (
-              <span className={'inbox-ws-seg-count' + (projection.hasUrgentAsks ? ' is-urgent' : '')}>
-                {projection.pendingTotal > 99 ? '99+' : projection.pendingTotal}
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'recent'}
-            className={'inbox-ws-seg-btn' + (tab === 'recent' ? ' is-on' : '')}
-            onClick={() => setTab('recent')}
-          >
-            <span>{t('inbox.tab.recent')}</span>
-          </button>
+      {/* Desktop Tier 1 (38px): [ Pending (N) | Recent ] + safe batch complete */}
+      {!isPhone && (
+        <div className="inbox-ws-head">
+          <div className="inbox-ws-seg" role="tablist" aria-label={t('inbox.tabsAria')}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'pending'}
+              className={'inbox-ws-seg-btn' + (tab === 'pending' ? ' is-on' : '')}
+              onClick={() => setTab('pending')}
+            >
+              <span>{t('inbox.tab.pending')}</span>
+              {projection.pendingTotal > 0 && (
+                <span className={'inbox-ws-seg-count' + (projection.hasUrgentAsks ? ' is-urgent' : '')}>
+                  {projection.pendingTotal > 99 ? '99+' : projection.pendingTotal}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'recent'}
+              className={'inbox-ws-seg-btn' + (tab === 'recent' ? ' is-on' : '')}
+              onClick={() => setTab('recent')}
+            >
+              <span>{t('inbox.tab.recent')}</span>
+            </button>
+          </div>
+          {batchCompleteBtn}
         </div>
-        {!isPhone && batchCompleteBtn}
-      </div>
+      )}
 
-      {/* Tier 2 (34px): Search ('/') + Status filter select */}
-      <div className="inbox-ws-toolbar">
+      {/* Search (+ desktop status filter select) */}
+      <div className={'inbox-ws-toolbar' + (isPhone ? ' is-phone' : '')}>
         <div className="inbox-ws-search">
           <Search size={13} aria-hidden="true" className="inbox-ws-search-ico" />
           <input
@@ -1736,7 +1788,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
             </button>
           )}
         </div>
-        {tab === 'pending' && (
+        {!isPhone && tab === 'pending' && (
           <div className="inbox-ws-filter-wrap">
             <select
               className="inbox-ws-filter"
@@ -1751,6 +1803,67 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
           </div>
         )}
       </div>
+
+      {/* Phone single-row one-tap filter chips (replaces second segmented bar + select dropdown) */}
+      {isPhone && (
+        <div className="inbox-mobile-chips" role="tablist" aria-label={t('inbox.filterAria')}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'pending' && filter === 'all'}
+            className={'inbox-mobile-chip' + (tab === 'pending' && filter === 'all' ? ' is-on' : '')}
+            onClick={() => {
+              setTab('pending')
+              setFilter('all')
+            }}
+          >
+            <span>{t('inbox.filter.all')}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'pending' && filter === 'asks'}
+            className={'inbox-mobile-chip' + (tab === 'pending' && filter === 'asks' ? ' is-on' : '')}
+            onClick={() => {
+              setTab('pending')
+              setFilter('asks')
+            }}
+          >
+            <span>{t('inbox.filter.asks')}</span>
+            {projection.askCount > 0 && (
+              <span className="inbox-mobile-chip-count is-urgent">
+                {projection.askCount > 99 ? '99+' : projection.askCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'pending' && filter === 'deliveries'}
+            className={'inbox-mobile-chip' + (tab === 'pending' && filter === 'deliveries' ? ' is-on' : '')}
+            onClick={() => {
+              setTab('pending')
+              setFilter('deliveries')
+            }}
+          >
+            <span>{t('inbox.mobile.chipDeliveries')}</span>
+            {projection.pendingDeliveryCount > 0 && (
+              <span className="inbox-mobile-chip-count">
+                {projection.pendingDeliveryCount > 99 ? '99+' : projection.pendingDeliveryCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'recent'}
+            className={'inbox-mobile-chip' + (tab === 'recent' ? ' is-on' : '')}
+            onClick={() => setTab('recent')}
+          >
+            <span>{t('inbox.tab.recent')}</span>
+          </button>
+        </div>
+      )}
 
       {/* Queue Scroll Region */}
       <div
@@ -1892,6 +2005,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
                       <button
                         type="button"
                         className="inbox-snoozed-main"
+                        onFocus={(e) => syncSelectionOnKeyboardFocus(item, e.currentTarget)}
                         onClick={() => selectItem(item)}
                       >
                         <AgentIcon program={item.program} size={13} bare />
@@ -1937,6 +2051,8 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
         canNext={canNextDetail}
         onPrev={handlePrevDetail}
         onNext={handleNextDetail}
+        navIndex={selectedNavIdx}
+        navTotal={navigableItems.length}
         nowMs={nowMs}
         resolveLiveBinding={resolveLiveBinding}
         busy={selectedItem ? busyKeys.has(selectedItem.itemKey) : false}

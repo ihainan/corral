@@ -35,11 +35,12 @@ const LAUNCH_CMD_RE =
 const SHELL_CD_WRAPPER_RE = /^\s*cd\s+(?:['"][^'"]+['"]|\S+)\s*(?:&&|;)/
 const SHELL_CHAIN_EXEC_RE = /&&\s*(?:env\s+|(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)*exec\s+\S+/
 const SHELL_EXEC_AGENT_RE =
-  /^\s*exec\s+(?:(?:\/\S+\/)?(?:agy|antigravity|claude|codex|opencode|devin|pi)|ag|clau\w*|cod\w*|openc\w*|dev\w*)(?:\s|$)/i
+  /^\s*(?:env\s+(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*|(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)+)*exec\s+(?:\/\S+\/)?(?:antigravity|antigravit|antigravi|antigrav|antigra|antigr|antig|agy|ag|claude|claud|clau|codex|opencode|opencod|openco|openc|devin|devi|pi)(?:\s|$)/i
 const SHELL_DASH_C_RE = /^\s*(?:\/\S+\/)?(?:sh|bash|zsh|dash|fish|ksh)\s+-[A-Za-z]*c(?:\s|$)/i
+const SHELL_BARE_RE = /^\s*(?:\/\S+\/(?:sh|bash|zsh|dash|fish|ksh)|-(?:sh|bash|zsh|dash|fish|ksh))$/i
 const HOME_ROOT_DIR_RE = /^\/(?:home|Users)\/[^/]+$/i
 
-function extractProjectDirName(cwd: string | undefined | null): string {
+export function extractProjectDirName(cwd: string | undefined | null): string {
   const trimmed = (cwd ?? '').trim().replace(/\/+$/, '')
   if (!trimmed || trimmed === '/' || trimmed === '~' || HOME_ROOT_DIR_RE.test(trimmed)) {
     return ''
@@ -57,19 +58,22 @@ export function isShellLaunchCommandTitle(raw: string | undefined | null): boole
     SHELL_CD_WRAPPER_RE.test(s) ||
     SHELL_CHAIN_EXEC_RE.test(s) ||
     SHELL_EXEC_AGENT_RE.test(s) ||
-    SHELL_DASH_C_RE.test(s)
+    SHELL_DASH_C_RE.test(s) ||
+    SHELL_BARE_RE.test(s)
   )
+}
+
+export function cleanNonCommandTitle(rawTitle: string | undefined | null): string {
+  const trimmed = (rawTitle ?? '').replace(/\s+/g, ' ').trim()
+  if (!trimmed || isShellLaunchCommandTitle(trimmed)) return ''
+  return trimmed
 }
 
 export function sanitizeAgentDisplayTitle(
   rawTitle: string | undefined | null,
   cwd?: string | null,
 ): string {
-  const trimmed = (rawTitle ?? '').replace(/\s+/g, ' ').trim()
-  if (!trimmed || isShellLaunchCommandTitle(trimmed)) {
-    return extractProjectDirName(cwd)
-  }
-  return trimmed
+  return cleanNonCommandTitle(rawTitle) || extractProjectDirName(cwd)
 }
 
 const FALLBACK_DIR_AGENT_RE =

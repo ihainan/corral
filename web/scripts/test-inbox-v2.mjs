@@ -536,10 +536,11 @@ function makeDelivery(overrides = {}) {
   assert.equal(chunkRes.updated.length, 450)
   assert.equal(chunkRes.updated[0].version, 2)
 
-  // (b2) P1-09: action: 'restore' forwards exact restore_state / restore_snoozed_until / restore_read_at
+  // (b2) P1-09: action: 'restore' forwards exact restore_state / restore_snoozed_until / restore_read_at + atomic
   apiCalls.length = 0
   await store.updateInboxDeliveries({
     action: 'restore',
+    atomic: true,
     items: [
       {
         id: 77,
@@ -552,6 +553,7 @@ function makeDelivery(overrides = {}) {
   })
   const restoreCall = apiCalls.find((c) => c.method === 'POST' && c.path === '/api/inbox/deliveries/update')
   assert.equal(restoreCall?.body?.action, 'restore')
+  assert.equal(restoreCall?.body?.atomic, true)
   assert.deepEqual(restoreCall?.body?.items?.[0], {
     id: 77,
     expected_version: 3,
@@ -559,6 +561,16 @@ function makeDelivery(overrides = {}) {
     restore_snoozed_until: NOW + 1_800_000,
     restore_read_at: 0,
   })
+
+  // (b3) only_outcome_done forwards cleanly
+  apiCalls.length = 0
+  await store.updateInboxDeliveries({
+    action: 'mark_done',
+    only_outcome_done: true,
+    items: [{ id: 88, expected_version: 1 }],
+  })
+  const batchDoneCall = apiCalls.find((c) => c.method === 'POST' && c.path === '/api/inbox/deliveries/update')
+  assert.equal(batchDoneCall?.body?.only_outcome_done, true)
 
   // (c) Account switch clears store cleanly
   curGen++
@@ -746,7 +758,11 @@ function makeDelivery(overrides = {}) {
     'inbox.statusShortcutHint',
     'inbox.returnToInbox',
     'inbox.returnToInboxRemaining',
+    'inbox.returnToInboxShort',
+    'inbox.returnToInboxShortN',
     'inbox.doneAndNext',
+    'inbox.doneAndNextShort',
+    'inbox.mobile.chipDeliveries',
     'inbox.syncingTitle',
     'inbox.syncErrorTitle',
   ]) {
@@ -761,8 +777,8 @@ function makeDelivery(overrides = {}) {
 {
   assert.equal(
     sanitizer.sanitizeAgentDisplayTitle(
-      'cd /home/ihainan/shared/Projects/AI/Corral-wb && exec ag',
-      '/home/ihainan/shared/Projects/AI/Corral-wb',
+      'cd /home/alice/shared/Projects/AI/Corral-wb && exec ag',
+      '/home/alice/shared/Projects/AI/Corral-wb',
     ),
     'Corral-wb',
     'cd ... && exec ag must fall back to project directory basename',
@@ -776,9 +792,24 @@ function makeDelivery(overrides = {}) {
     'cd ... ; env ... exec claude must fall back to project basename',
   )
   assert.equal(
+    sanitizer.sanitizeAgentDisplayTitle('env FOO=1 exec claude --resume', '/work/demo-repo'),
+    'demo-repo',
+    'env FOO=1 exec claude must fall back to project basename',
+  )
+  assert.equal(
     sanitizer.sanitizeAgentDisplayTitle('exec agy --model fast', '/work/demo-repo'),
     'demo-repo',
     'exec agy must fall back to project basename',
+  )
+  assert.equal(
+    sanitizer.sanitizeAgentDisplayTitle('/bin/zsh', '/work/demo-repo'),
+    'demo-repo',
+    'bare /bin/zsh must fall back to project basename',
+  )
+  assert.equal(
+    sanitizer.sanitizeAgentDisplayTitle('-bash', '/work/demo-repo'),
+    'demo-repo',
+    'bare -bash must fall back to project basename',
   )
   assert.equal(
     sanitizer.sanitizeAgentDisplayTitle('/bin/bash -lc "codex run"', '/Users/alice/service-api'),
@@ -786,7 +817,7 @@ function makeDelivery(overrides = {}) {
     'bash -lc must fall back to project basename',
   )
   assert.equal(
-    sanitizer.sanitizeAgentDisplayTitle('sh -c "claude"', '/home/ihainan'),
+    sanitizer.sanitizeAgentDisplayTitle('sh -c "claude"', '/home/alice'),
     '',
     '/home/<user> is excluded so launch command never leaks',
   )
@@ -810,8 +841,19 @@ function makeDelivery(overrides = {}) {
     'Run cd test suite',
     'normal title containing "cd" must not be misclassified',
   )
+  assert.equal(
+    sanitizer.sanitizeAgentDisplayTitle('exec code review', '/work/Corral-wb'),
+    'exec code review',
+    'P2-2: "exec code review" must NOT be misclassified as a launch command',
+  )
+  assert.equal(
+    sanitizer.sanitizeAgentDisplayTitle('exec device diagnostics', '/work/Corral-wb'),
+    'exec device diagnostics',
+    'P2-2: "exec device diagnostics" must NOT be misclassified as a launch command',
+  )
 
-  // Verify buildInboxV2Projection cleans dirty DB delivery & live ask titles
+  // Verify buildInboxV2Projection cleans dirty DB delivery & live ask titles,
+  // and prefers live semantic title over cwd basename when delivery title is empty/dirty.
   const projDirty = inbox.buildInboxV2Projection(
     [
       makeLive({
@@ -819,22 +861,40 @@ function makeDelivery(overrides = {}) {
         pane: 'p-dirty-ask',
         status: 'blocked',
         waitKind: 'approve',
-        title: 'cd /home/ihainan/shared/Projects/AI/Corral-wb && exec ag',
-        cwd: '/home/ihainan/shared/Projects/AI/Corral-wb',
+        title: 'cd /home/alice/shared/Projects/AI/Corral-wb && exec ag',
+        cwd: '/home/alice/shared/Projects/AI/Corral-wb',
+      }),
+      makeLive({
+        key: 's1:p-live-title',
+        pane: 'p-live-title',
+        status: 'idle',
+        title: 'Refactor auth middleware',
+        cwd: '/home/alice/shared/Projects/AI/Corral-wb',
       }),
     ],
     [
       makeDelivery({
         id: 501,
         pane: 'p-dirty-deliv',
-        title: 'cd /home/ihainan/shared/Projects/AI/Corral-wb && exec ag',
-        cwd: '/home/ihainan/shared/Projects/AI/Corral-wb',
+        title: 'cd /home/alice/shared/Projects/AI/Corral-wb && exec ag',
+        cwd: '/home/alice/shared/Projects/AI/Corral-wb',
+      }),
+      makeDelivery({
+        id: 502,
+        pane: 'p-live-title',
+        title: '',
+        cwd: '/home/alice/shared/Projects/AI/Corral-wb',
       }),
     ],
     NOW,
   )
   assert.equal(projDirty.asks[0].title, 'Corral-wb')
-  assert.equal(projDirty.pendingDeliveries[0].title, 'Corral-wb')
+  assert.equal(projDirty.pendingDeliveries.find((d) => d.id === 501)?.title, 'Corral-wb')
+  assert.equal(
+    projDirty.pendingDeliveries.find((d) => d.id === 502)?.title,
+    'Refactor auth middleware',
+    'P2-3: live semantic title must take precedence over cwd basename when delivery title is blank',
+  )
 }
 
 // ============================================================================
@@ -857,14 +917,14 @@ function makeDelivery(overrides = {}) {
 }
 
 // ============================================================================
-// 12. groupPendingDeliveriesBySession: multi-turn collapse & cross-session isolation
+// 12. groupPendingDeliveriesBySession: pure chronological turns & error group promotion
 // ============================================================================
 {
   const deliveries = [
     makeDelivery({ id: 701, pane: 'p1', agent_session: 'ag-1', created_at: NOW - 1_000, outcome_kind: 'done' }),
     makeDelivery({ id: 702, pane: 'p1', agent_session: 'ag-1', created_at: NOW - 10_000, outcome_kind: 'failed' }),
     makeDelivery({ id: 703, pane: 'p1', agent_session: 'ag-1', created_at: NOW - 20_000, outcome_kind: 'done' }),
-    makeDelivery({ id: 704, pane: 'p2', agent_session: 'ag-2', created_at: NOW - 2_000, outcome_kind: 'done' }),
+    makeDelivery({ id: 704, pane: 'p2', agent_session: 'ag-2', created_at: NOW - 500, outcome_kind: 'done' }),
     makeDelivery({ id: 705, pane: '', agent_session: '', instance_id: '', created_at: NOW - 3_000, outcome_kind: 'done' }),
     makeDelivery({ id: 706, pane: '', agent_session: '', instance_id: '', created_at: NOW - 4_000, outcome_kind: 'done' }),
   ]
@@ -874,18 +934,17 @@ function makeDelivery(overrides = {}) {
   // p1/ag-1 collapses into 1 group of 3 turns; p2/ag-2 is separate; empty-identity items stay separate
   assert.equal(groups.length, 4, 'same session collapses while different sessions and empty identities stay separate')
   const g1 = groups[0]
-  assert.equal(g1.lead.id, 702, 'abnormal turn leads the p1/ag-1 group')
+  assert.equal(g1.lead.id, 701, 'P2-1: lead MUST be the genuinely newest turn (701), never an older failed turn')
   assert.deepEqual(
     g1.olderTurns.map((t) => t.id),
-    [701, 703],
-    'olderTurns are sorted newest first',
+    [702, 703],
+    'P2-1: olderTurns are strictly reverse-chronological',
   )
   assert.equal(g1.actionableTurns.length, 3, 'actionableTurns collects all pending turns for batch complete')
-  assert.equal(g1.hasError, true)
-  const g2 = groups.find((g) => g.lead.id === 704)
-  assert.ok(g2)
-  assert.equal(g2.allTurns.length, 1)
-  assert.equal(g2.hasError, false)
+  assert.equal(g1.hasError, true, 'error in older turn still sets hasError and promotes the session group ahead of newer clean groups')
+  assert.equal(groups[1].lead.id, 704, 'newer clean group follows error-bearing group')
+  assert.equal(groups[1].allTurns.length, 1)
+  assert.equal(groups[1].hasError, false)
 }
 
 // ============================================================================

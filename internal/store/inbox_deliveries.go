@@ -99,6 +99,18 @@ type InboxDeliveryUpdated struct {
 	Version          int64  `json:"version"`
 }
 
+// InboxDeliveryUpdateInput carries parameters for updating a batch of
+// deliveries with optional atomic all-or-nothing rollback and outcome guards.
+type InboxDeliveryUpdateInput struct {
+	Action            string                    `json:"action"`
+	Items             []InboxDeliveryUpdateItem `json:"items"`
+	SnoozedUntilMs    int64                     `json:"snoozed_until_ms,omitempty"`
+	NowMs             int64                     `json:"now_ms,omitempty"`
+	OnlyOutcomeDone   bool                      `json:"only_outcome_done,omitempty"`
+	Atomic            bool                      `json:"atomic,omitempty"`
+	HasSkippedBlocked bool                      `json:"-"`
+}
+
 // InboxDeliveryUpdateResult aggregates the outcomes of UpdateUserInboxDeliveries.
 type InboxDeliveryUpdateResult struct {
 	Updated         []InboxDeliveryUpdated
@@ -395,26 +407,30 @@ func (s *Store) GetInboxScopeWatermark(ctx context.Context, ownerID, hostID int6
 
 // ObserveInboxScopeStatus records a non-delivery baseline or live status update
 // into inbox_delivery_watermarks without creating a delivery row.
-func (s *Store) ObserveInboxScopeStatus(ctx context.Context, ownerID, hostID int64, scopeKey, status string, nowMs int64) (InboxDeliveryWatermark, bool, error) {
+// enteredWorking is true only on the transition into "working" from a missing
+// or non-active prior watermark (so steady-state "working" heartbeats and
+// "blocked" -> "working" resumptions return enteredWorking == false).
+func (s *Store) ObserveInboxScopeStatus(ctx context.Context, ownerID, hostID int64, scopeKey, status string, nowMs int64) (InboxDeliveryWatermark, bool, bool, error) {
 	if ownerID <= 0 || hostID <= 0 || scopeKey == "" {
-		return InboxDeliveryWatermark{}, false, nil
+		return InboxDeliveryWatermark{}, false, false, nil
 	}
 	if nowMs <= 0 {
 		nowMs = s.now().UnixMilli()
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return InboxDeliveryWatermark{}, false, err
+		return InboxDeliveryWatermark{}, false, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	wm, had, err := getWatermarkTx(ctx, tx, ownerID, hostID, scopeKey)
 	if err != nil {
-		return InboxDeliveryWatermark{}, false, err
+		return InboxDeliveryWatermark{}, false, false, err
 	}
 	if had && wm.LastStatus == status {
-		return wm, true, nil
+		return wm, true, false, nil
 	}
+	enteredWorking := status == "working" && (!had || !isActiveWatermarkStatus(wm.LastStatus))
 	seq := int64(0)
 	lastKey := ""
 	if had {
@@ -428,16 +444,16 @@ func (s *Store) ObserveInboxScopeStatus(ctx context.Context, ownerID, hostID int
 		}
 	}
 	if err := upsertWatermarkTx(ctx, tx, ownerID, hostID, scopeKey, lastKey, status, seq, nowMs); err != nil {
-		return InboxDeliveryWatermark{}, false, err
+		return InboxDeliveryWatermark{}, false, false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return InboxDeliveryWatermark{}, false, err
+		return InboxDeliveryWatermark{}, false, false, err
 	}
 	wm.LastStatus = status
 	wm.Seq = seq
 	wm.LastEventKey = lastKey
 	wm.UpdatedAt = nowMs
-	return wm, had, nil
+	return wm, had, enteredWorking, nil
 }
 
 // RecordInboxDelivery idempotently records or non-destructively enriches a
@@ -533,16 +549,21 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 	if err == nil {
 		merged, changed := mergeNonDestructiveDelivery(existing, d)
 		if changed {
+			versionBump := int64(0)
+			if outcomeKindSeverity(normalizeOutcomeKind(merged.OutcomeKind)) > outcomeKindSeverity(normalizeOutcomeKind(existing.OutcomeKind)) {
+				versionBump = 1
+			}
 			_, err = tx.ExecContext(ctx,
 				`UPDATE inbox_deliveries
 				 SET turn_mark = ?, agent_session = ?, instance_id = ?, agent_kind = ?,
 				     source_label = ?, title = ?, cwd = ?, branch = ?, summary = ?,
-				     outcome_kind = ?, files_changed = ?, lines_added = ?, lines_removed = ?
+				     outcome_kind = ?, files_changed = ?, lines_added = ?, lines_removed = ?,
+				     version = version + ?
 				 WHERE id = ? AND owner_id = ?`,
 				merged.TurnMark, merged.AgentSession, merged.InstanceID, merged.AgentKind,
 				merged.SourceLabel, merged.Title, merged.Cwd, merged.Branch, merged.Summary,
 				merged.OutcomeKind, nullIntPtr(merged.FilesChanged), nullIntPtr(merged.LinesAdded), nullIntPtr(merged.LinesRemoved),
-				existing.ID, ownerID,
+				versionBump, existing.ID, ownerID,
 			)
 			if err != nil {
 				return res, err
@@ -697,16 +718,21 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 				changed = true
 			}
 			if changed {
+				versionBump := int64(0)
+				if outcomeKindSeverity(normalizeOutcomeKind(merged.OutcomeKind)) > outcomeKindSeverity(normalizeOutcomeKind(target.OutcomeKind)) {
+					versionBump = 1
+				}
 				_, err = tx.ExecContext(ctx,
 					`UPDATE inbox_deliveries
 					 SET turn_mark = ?, agent_session = ?, instance_id = ?, agent_kind = ?,
 					     source_label = ?, title = ?, cwd = ?, branch = ?, summary = ?,
-					     outcome_kind = ?, files_changed = ?, lines_added = ?, lines_removed = ?
+					     outcome_kind = ?, files_changed = ?, lines_added = ?, lines_removed = ?,
+					     version = version + ?
 					 WHERE id = ? AND owner_id = ?`,
 					merged.TurnMark, merged.AgentSession, merged.InstanceID, merged.AgentKind,
 					merged.SourceLabel, merged.Title, merged.Cwd, merged.Branch, merged.Summary,
 					merged.OutcomeKind, nullIntPtr(merged.FilesChanged), nullIntPtr(merged.LinesAdded), nullIntPtr(merged.LinesRemoved),
-					target.ID, ownerID,
+					versionBump, target.ID, ownerID,
 				)
 				if err != nil {
 					return res, err
@@ -761,8 +787,18 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 	return res, nil
 }
 
+func normalizeDeliveryAgentSessionFilter(agentSession string) string {
+	s := strings.TrimSpace(agentSession)
+	if s == "" || s == "NO_SESSION" || s == "00000000-0000-0000-0000-000000000000" {
+		return ""
+	}
+	return s
+}
+
 // UpgradePendingDeliveryTitle upgrades pending or snoozed delivery titles on
-// (ownerID, hostID, server, pane) matching agentSession when the current title
+// (ownerID, hostID, server, pane) matching agentSession strictly (an empty or
+// NO_SESSION filter only matches rows with agent_session = ” so a new session
+// never overwrites an older session's delivery title) when the current title
 // is empty, a shell launch command, a generic filler, or a bare cwd directory
 // fallback. Returns the number of rows upgraded.
 func (s *Store) UpgradePendingDeliveryTitle(
@@ -772,7 +808,7 @@ func (s *Store) UpgradePendingDeliveryTitle(
 ) (int64, error) {
 	server = strings.TrimSpace(server)
 	pane = strings.TrimSpace(pane)
-	agentSession = strings.TrimSpace(agentSession)
+	agentSession = normalizeDeliveryAgentSessionFilter(agentSession)
 	cleanTitle = strings.TrimSpace(cleanTitle)
 	if ownerID <= 0 || hostID <= 0 || server == "" || pane == "" || cleanTitle == "" {
 		return 0, nil
@@ -789,8 +825,8 @@ func (s *Store) UpgradePendingDeliveryTitle(
 		 FROM inbox_deliveries
 		 WHERE owner_id = ? AND host_id = ? AND server = ? AND pane = ?
 		   AND state IN ('pending', 'snoozed')
-		   AND (? = '' OR agent_session = '' OR agent_session = ?)`,
-		ownerID, hostID, server, pane, agentSession, agentSession,
+		   AND agent_session = ?`,
+		ownerID, hostID, server, pane, agentSession,
 	)
 	if err != nil {
 		return 0, err
@@ -843,21 +879,24 @@ func (s *Store) UpgradePendingDeliveryTitle(
 }
 
 // AutoCompletePendingDeliveriesOnContinue automatically marks pending non-crash
-// deliveries for (ownerID, hostID, server, pane) as done when the user
+// deliveries for (ownerID, hostID, server, pane) matching agentSession strictly
+// (empty/NO_SESSION matches only agent_session = ”) as done when the user
 // continues the conversation (either directly via Corral send with
-// requireRead=false, or after reading a delivery and starting a new working
-// turn externally with requireRead=true). Abnormal-exit rows are never
+// requireRead=false, or after reading a delivery and entering a new working
+// turn externally with requireRead=true). When maxCreatedAt > 0, only rows
+// with created_at <= maxCreatedAt are affected. Abnormal-exit rows are never
 // auto-completed.
 func (s *Store) AutoCompletePendingDeliveriesOnContinue(
 	ctx context.Context,
 	ownerID, hostID int64,
 	server, pane, agentSession string,
 	requireRead bool,
+	maxCreatedAt int64,
 	nowMs int64,
 ) (int64, error) {
 	server = strings.TrimSpace(server)
 	pane = strings.TrimSpace(pane)
-	agentSession = strings.TrimSpace(agentSession)
+	agentSession = normalizeDeliveryAgentSessionFilter(agentSession)
 	if ownerID <= 0 || hostID <= 0 || server == "" || pane == "" {
 		return 0, nil
 	}
@@ -877,11 +916,12 @@ func (s *Store) AutoCompletePendingDeliveriesOnContinue(
 		     version = version + 1
 		 WHERE owner_id = ? AND host_id = ? AND server = ? AND pane = ?
 		   AND state = 'pending'
-		   AND outcome_kind != 'abnormal_exit'`
-	args := []any{nowMs, nowMs, ownerID, hostID, server, pane}
-	if agentSession != "" {
-		query += ` AND (agent_session = '' OR agent_session = ?)`
-		args = append(args, agentSession)
+		   AND outcome_kind != 'abnormal_exit'
+		   AND agent_session = ?`
+	args := []any{nowMs, nowMs, ownerID, hostID, server, pane, agentSession}
+	if maxCreatedAt > 0 {
+		query += ` AND created_at <= ?`
+		args = append(args, maxCreatedAt)
 	}
 	if requireRead {
 		query += ` AND read_at > 0`
@@ -1114,6 +1154,26 @@ func (s *Store) UpdateUserInboxDeliveries(
 	snoozedUntilMs int64,
 	nowMs int64,
 ) (InboxDeliveryUpdateResult, error) {
+	return s.UpdateUserInboxDeliveriesWithInput(ctx, ownerID, InboxDeliveryUpdateInput{
+		Action:         action,
+		Items:          items,
+		SnoozedUntilMs: snoozedUntilMs,
+		NowMs:          nowMs,
+	})
+}
+
+// UpdateUserInboxDeliveriesWithInput applies a batch delivery state transition
+// with optional OnlyOutcomeDone guard and Atomic all-or-nothing rollback.
+func (s *Store) UpdateUserInboxDeliveriesWithInput(
+	ctx context.Context,
+	ownerID int64,
+	in InboxDeliveryUpdateInput,
+) (InboxDeliveryUpdateResult, error) {
+	action := in.Action
+	items := in.Items
+	snoozedUntilMs := in.SnoozedUntilMs
+	nowMs := in.NowMs
+
 	res := InboxDeliveryUpdateResult{
 		Updated:         make([]InboxDeliveryUpdated, 0, len(items)),
 		UpdatedRecords:  make([]InboxDelivery, 0, len(items)),
@@ -1171,6 +1231,10 @@ func (s *Store) UpdateUserInboxDeliveries(
 			return res, err
 		}
 		if cur.Version != it.ExpectedVersion {
+			res.SkippedConflict = append(res.SkippedConflict, it.ID)
+			continue
+		}
+		if action == "mark_done" && in.OnlyOutcomeDone && normalizeOutcomeKind(cur.OutcomeKind) != InboxOutcomeDone {
 			res.SkippedConflict = append(res.SkippedConflict, it.ID)
 			continue
 		}
@@ -1280,6 +1344,12 @@ func (s *Store) UpdateUserInboxDeliveries(
 		cur.DoneAt = nextDoneAt
 		cur.Version = nextVer
 		res.UpdatedRecords = append(res.UpdatedRecords, cur)
+	}
+
+	if in.Atomic && (in.HasSkippedBlocked || len(res.SkippedConflict) > 0 || len(res.SkippedNotFound) > 0) {
+		res.Updated = make([]InboxDeliveryUpdated, 0)
+		res.UpdatedRecords = make([]InboxDelivery, 0)
+		return res, nil
 	}
 
 	if action == "mark_done" && len(res.Updated) > 0 {

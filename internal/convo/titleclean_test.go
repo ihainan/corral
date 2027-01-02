@@ -216,12 +216,14 @@ func TestCleanTerminalAgentTitle(t *testing.T) {
 		{"codex", "Codex · Fix Migration", "Fix Migration", false},
 		{"agy", "zsh", "", true},
 		{"agy", "/bin/bash", "", true},
-		{"agy", "cd /home/ihainan/tmp/inboxv2_1798849481/Projects/Corral-Inbox-Core && exec ag", "", true},
+		{"agy", "cd /home/alice/tmp/inboxv2_1798849481/Projects/Corral-Inbox-Core && exec ag", "", true},
 		{"claude", "cd '/work/app' && PATH=/usr/local/bin exec claude", "", true},
 		{"codex", "bash -lc 'exec codex'", "", true},
 		{"claude", "Fix exec timeout in runner", "Fix exec timeout in runner", false},
 		{"claude", "排查 cd 目录跳转问题", "排查 cd 目录跳转问题", false},
 		{"claude", "Update bash -c quoting in test", "Update bash -c quoting in test", false},
+		{"claude", "exec code review", "exec code review", false},
+		{"claude", "exec device diagnostics", "exec device diagnostics", false},
 		{"claude", "Corral Dev", "Corral Dev", false},
 	}
 	for _, tc := range cases {
@@ -234,7 +236,7 @@ func TestCleanTerminalAgentTitle(t *testing.T) {
 
 func TestIsShellLaunchTitle(t *testing.T) {
 	positives := []string{
-		"cd /home/ihainan/tmp/inboxv2_1798849481/Projects/Corral-Inbox-Core && exec ag",
+		"cd /home/alice/tmp/inboxv2_1798849481/Projects/Corral-Inbox-Core && exec ag",
 		"cd '/work/my app' && PATH=/usr/local/bin exec claude",
 		`cd "/work/app"; exec codex --model o3`,
 		"foo && env FOO=1 exec ag",
@@ -245,6 +247,7 @@ func TestIsShellLaunchTitle(t *testing.T) {
 		"exec codex",
 		"exec openc",
 		"exec devin",
+		"exec devi",
 		"sh -c 'exec agy'",
 		"/bin/bash -lc 'claude'",
 		"zsh -lc 'codex'",
@@ -272,6 +275,8 @@ func TestIsShellLaunchTitle(t *testing.T) {
 		"Refactor multi-host connection pool",
 		"Corral Dev",
 		"exec plan review for migration",
+		"exec code review",
+		"exec device diagnostics",
 	}
 	for _, s := range negatives {
 		if IsShellLaunchTitle(s) {
@@ -285,8 +290,8 @@ func TestFallbackTitleFromCwd(t *testing.T) {
 		cwd  string
 		want string
 	}{
-		{"/home/ihainan/tmp/inboxv2_1798849481/Projects/Corral-Inbox-Core", "Corral-Inbox-Core"},
-		{"/home/ihainan/Projects/corral/", "corral"},
+		{"/home/alice/tmp/inboxv2_1798849481/Projects/Corral-Inbox-Core", "Corral-Inbox-Core"},
+		{"/home/alice/Projects/corral/", "corral"},
 		{"/Users/alice/code/my-app", "my-app"},
 		{"/var/workspace/demo", "demo"},
 		{"/", ""},

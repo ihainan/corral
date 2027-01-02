@@ -79,6 +79,8 @@ export interface InboxDetailPaneProps {
   canNext?: boolean
   onPrev?: () => void
   onNext?: () => void
+  navIndex?: number
+  navTotal?: number
   nowMs?: number
   resolveLiveBinding: (opts: {
     key?: string
@@ -563,6 +565,8 @@ export const InboxDetailPane = memo(function InboxDetailPane({
   canNext = false,
   onPrev,
   onNext,
+  navIndex = -1,
+  navTotal = 0,
   nowMs,
   resolveLiveBinding,
   busy = false,
@@ -580,6 +584,7 @@ export const InboxDetailPane = memo(function InboxDetailPane({
   onAskResolved,
 }: InboxDetailPaneProps) {
   const snoozeBtnRef = useRef<HTMLButtonElement>(null)
+  const edgeSwipeRef = useRef<{ x: number; y: number } | null>(null)
   // P1-11: track auto-read strictly per (selectSeq, item.id) — never keyed on
   // `version`, and record the open cycle even when the item starts already-read,
   // so a cross-window manual "mark unread" (read_at -> 0, version++) never gets
@@ -738,8 +743,54 @@ export const InboxDetailPane = memo(function InboxDetailPane({
 
   const moreList = moreItems().filter(Boolean)
 
+  const handleTouchStart = (e: React.TouchEvent<HTMLElement>) => {
+    if (!isPhone || !showBack || !onBack || e.touches.length !== 1) {
+      edgeSwipeRef.current = null
+      return
+    }
+    const target = e.target
+    if (
+      target instanceof HTMLElement &&
+      (target.isContentEditable ||
+        target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT')
+    ) {
+      edgeSwipeRef.current = null
+      return
+    }
+    const touch = e.touches[0]
+    if (touch.clientX <= 28) {
+      edgeSwipeRef.current = { x: touch.clientX, y: touch.clientY }
+    } else {
+      edgeSwipeRef.current = null
+    }
+  }
+
+  const handleTouchEnd = (e: React.TouchEvent<HTMLElement>) => {
+    const start = edgeSwipeRef.current
+    edgeSwipeRef.current = null
+    if (!start || !isPhone || !showBack || !onBack || e.changedTouches.length !== 1) return
+    const touch = e.changedTouches[0]
+    const dx = touch.clientX - start.x
+    const dy = touch.clientY - start.y
+    if (dx >= 64 && Math.abs(dx) > 2 * Math.abs(dy)) {
+      onBack()
+    }
+  }
+
+  const handleTouchCancel = () => {
+    edgeSwipeRef.current = null
+  }
+
   return (
-    <section className={'inbox-detail' + (isPhone ? ' is-phone' : '')} aria-label={t('inbox.detail.aria')}>
+    <section
+      className={'inbox-detail' + (isPhone ? ' is-phone' : '')}
+      aria-label={t('inbox.detail.aria')}
+      onTouchStart={isPhone && showBack && onBack ? handleTouchStart : undefined}
+      onTouchEnd={isPhone && showBack && onBack ? handleTouchEnd : undefined}
+      onTouchCancel={isPhone && showBack && onBack ? handleTouchCancel : undefined}
+    >
       <header className="inbox-detail-head">
         <div className="inbox-detail-head-main">
           {showBack && onBack && (
@@ -988,6 +1039,11 @@ export const InboxDetailPane = memo(function InboxDetailPane({
             >
               <ChevronLeft size={16} aria-hidden="true" />
             </button>
+            {navTotal > 0 && navIndex >= 0 && (
+              <span className="inbox-detail-mobile-pos" aria-live="polite">
+                {navIndex + 1} / {navTotal}
+              </span>
+            )}
             <button
               type="button"
               className="btn btn-sm btn-ghost inbox-detail-mobile-nav-btn"
@@ -1003,7 +1059,7 @@ export const InboxDetailPane = memo(function InboxDetailPane({
             {delivery && delivery.state === 'pending' && !delivery.pinnedCompleted && (
               <button
                 type="button"
-                className="btn btn-sm btn-primary inbox-detail-mobile-done"
+                className="btn btn-sm btn-primary inbox-detail-mobile-done inbox-detail-mobile-primary"
                 disabled={busy}
                 onClick={() => onMarkDone(delivery)}
               >
@@ -1014,7 +1070,7 @@ export const InboxDetailPane = memo(function InboxDetailPane({
             {delivery && delivery.state === 'snoozed' && (
               <button
                 type="button"
-                className="btn btn-sm inbox-detail-mobile-btn"
+                className="btn btn-sm inbox-detail-mobile-btn inbox-detail-mobile-primary"
                 disabled={busy}
                 onClick={() => onUnsnooze(delivery)}
               >
@@ -1025,7 +1081,7 @@ export const InboxDetailPane = memo(function InboxDetailPane({
             {delivery && (delivery.state === 'done' || delivery.pinnedCompleted) && (
               <button
                 type="button"
-                className="btn btn-sm inbox-detail-mobile-btn"
+                className="btn btn-sm inbox-detail-mobile-btn inbox-detail-mobile-primary"
                 disabled={busy}
                 onClick={() => onReopen(delivery)}
               >
@@ -1042,13 +1098,15 @@ export const InboxDetailPane = memo(function InboxDetailPane({
                   <button
                     ref={snoozeBtnRef}
                     type="button"
-                    className="btn btn-sm inbox-detail-mobile-btn"
+                    className="btn btn-sm inbox-detail-mobile-btn inbox-detail-mobile-secondary"
                     disabled={busy}
+                    aria-label={t('inbox.snooze.menuLabel')}
+                    title={t('inbox.snooze.menuLabel')}
                     aria-expanded={open}
                     aria-haspopup="menu"
                     onClick={toggle}
                   >
-                    <Clock size={13} aria-hidden="true" />
+                    <Clock size={14} aria-hidden="true" />
                     <span>{t('inbox.mobile.snoozeShort')}</span>
                   </button>
                 )}
@@ -1057,10 +1115,12 @@ export const InboxDetailPane = memo(function InboxDetailPane({
             {(liveBinding || isAsk) && (
               <button
                 type="button"
-                className="btn btn-sm inbox-detail-mobile-btn"
+                className="btn btn-sm inbox-detail-mobile-btn inbox-detail-mobile-secondary"
+                aria-label={canRenderLive ? t('inbox.openInWorkbench') : t('inbox.viewCurrentSession')}
+                title={canRenderLive ? t('inbox.openInWorkbench') : t('inbox.viewCurrentSession')}
                 onClick={() => onOpenInWorkbench(item, effectiveAskTarget?.key)}
               >
-                <ExternalLink size={13} aria-hidden="true" />
+                <ExternalLink size={14} aria-hidden="true" />
                 <span>{t('inbox.mobile.workbenchShort')}</span>
               </button>
             )}

@@ -1874,6 +1874,10 @@ func (s *Server) convoPressAgyACP(w http.ResponseWriter, r *http.Request, what s
 		}
 		defer unlockSend()
 
+		var sendStartedAtMs int64
+		if s.store != nil {
+			sendStartedAtMs = s.store.Now().UnixMilli()
+		}
 		blocks := s.buildACPPromptBlocks(text)
 		res, err := s.corrald.AgyACPPrompt(ctx, sess.OwnerID, sess.HostID, proto.AgyACPPromptParams{
 			SID:          acpSID,
@@ -1893,7 +1897,7 @@ func (s *Server) convoPressAgyACP(w http.ResponseWriter, r *http.Request, what s
 			writeError(w, http.StatusBadGateway, "host_error", "could not send message to Antigravity ACP")
 			return
 		}
-		s.autoCompleteDeliveriesOnUserContinue(ctx, sess, persistACP, acpSID, false)
+		s.autoCompleteDeliveriesOnUserContinue(ctx, sess, persistACP, acpSID, false, sendStartedAtMs)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":      res.OK,
 			"turn_id": res.TurnID,

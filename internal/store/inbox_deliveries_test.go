@@ -3,8 +3,8 @@ package store
 import "testing"
 
 func TestMergeNonDestructiveDeliveryTitleQualityPriority(t *testing.T) {
-	const cwd = "/home/ihainan/tmp/inboxv2_1798849481/Projects/Corral-Inbox-Core"
-	const launchCmd = "cd /home/ihainan/tmp/inboxv2_1798849481/Projects/Corral-Inbox-Core && exec ag"
+	const cwd = "/home/alice/tmp/inboxv2_1798849481/Projects/Corral-Inbox-Core"
+	const launchCmd = "cd /home/alice/tmp/inboxv2_1798849481/Projects/Corral-Inbox-Core && exec ag"
 
 	// 1. Short semantic title upgrades long shell launch command regardless of length.
 	cur := InboxDelivery{Title: launchCmd, Cwd: cwd}

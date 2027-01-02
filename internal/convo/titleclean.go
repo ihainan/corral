@@ -37,10 +37,10 @@ var (
 	reTitleShellPath   = regexp.MustCompile(`^(?:-)?(?:/[^\s]+/)?(?:sh|bash|zsh|fish|dash|ash|csh|tcsh|ksh|nu|nushell|pwsh|tmux|herdr|login|sudo|su|ssh)$`)
 	reTitleCDChain     = regexp.MustCompile(`^\s*cd\s+(?:'[^']+'|"[^"]+"|\S+)\s*(?:&&|;)\s*.*`)
 	reTitleExecChain   = regexp.MustCompile(`&&\s*(?:env\s+|(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)*)*exec\s+\S+`)
-	reTitleLeadingExec = regexp.MustCompile(`^\s*exec\s+(?:(?:/\S+/)?(?:agy|antigravity|claude|codex|opencode|devin|pi|sh|bash|zsh|dash|fish|ksh|aswap)|ag|clau\w*|cod\w*|openc\w*|dev\w*)(?:\s|$)`)
+	reTitleLeadingExec = regexp.MustCompile(`^\s*exec\s+(?:(?:/\S+/)?(?:agy|antigravity|antigravit|antigravi|antigrav|antigra|antigr|antig|ag|claude|claud|clau|codex|opencode|opencod|openco|openc|devin|devi|pi|sh|bash|zsh|dash|fish|ksh|aswap))(?:\s|$)`)
 	reTitleShellDashC  = regexp.MustCompile(`^\s*(?:/\S+/)?(?:sh|bash|zsh|dash|fish|ksh)\s+-[A-Za-z]*c(?:\s|$)`)
-	reTitleEnvLaunch   = regexp.MustCompile(`^\s*(?:env\s+(?:-(?:i|u\s+\S+)\s+)*)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)+(?:exec\s+)?(?:/\S+/)?(?:agy|antigravity|claude|codex|opencode|devin|pi|sh|bash|zsh|ag|clau\w*|cod\w*|openc\w*|dev\w*)(?:\s|$)`)
-	reTitleBareEnvExec = regexp.MustCompile(`^\s*env\s+(?:-(?:i|u\s+\S+)\s+)*(?:exec\s+)?(?:/\S+/)?(?:agy|antigravity|claude|codex|opencode|devin|pi|sh|bash|zsh|ag|clau\w*|cod\w*|openc\w*|dev\w*)(?:\s|$)`)
+	reTitleEnvLaunch   = regexp.MustCompile(`^\s*(?:env\s+(?:-(?:i|u\s+\S+)\s+)*)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)+(?:exec\s+)?(?:/\S+/)?(?:agy|antigravity|antigravit|antigravi|antigrav|antigra|antigr|antig|ag|claude|claud|clau|codex|opencode|opencod|openco|openc|devin|devi|pi|sh|bash|zsh)(?:\s|$)`)
+	reTitleBareEnvExec = regexp.MustCompile(`^\s*env\s+(?:-(?:i|u\s+\S+)\s+)*(?:exec\s+)?(?:/\S+/)?(?:agy|antigravity|antigravit|antigravi|antigrav|antigra|antigr|antig|ag|claude|claud|clau|codex|opencode|opencod|openco|openc|devin|devi|pi|sh|bash|zsh)(?:\s|$)`)
 )
 
 // CleanPromptTitle turns a raw user prompt into a clean single-line session
