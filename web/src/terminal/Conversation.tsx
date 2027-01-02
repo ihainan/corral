@@ -10,8 +10,7 @@ import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/settingsModal'
 import { effectiveWindowTone, formatForecastSummary, isSubscriptionStale, providerIconProgram, quotaWindowCapturedAt, subscriptionWindowForecast, type ForecastWindowKind, type SubQuotaCredits, type SubQuotaScopedLimit, type SubscriptionItem, type SubscriptionsListResponse, type SubQuotaWindow } from './subscriptions'
 import { dropPickInTab, OPEN_PICKER, type OpenPickerDetail } from '../pages/agentTabs'
-import { openPalette, PALETTE_CMD_KEY, PALETTE_KEY } from '../palette'
-import { NEW_AGENT_KEY } from './newAgentPolicy'
+import { openPalette } from '../palette'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { ReconnectBanner } from './ReconnectBanner'
 import { asHeld, buildAgentGroups, buildHostFilterChips, dayStart, formatIdleFoldLabel, hostFilterAriaKey, IDLE_CHILDREN_KEEP, idleFoldKey, isGroupCollapsed, isGroupCollapsedByDefault, isLiveBlocked, listOrder, mergeAndSortChildren, migrateLegacyGroupIds, otherWaitingAgents, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, todoReasonOf, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask, visibleChildTasks, waitingBannerTarget } from './agentOrder'
@@ -20,14 +19,13 @@ import { resolvePaneHeader } from './agentTabPolicy'
 import { sanitizeDisplaySnippet } from './displaySanitizer'
 import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isHostTitleCut, parentChildCounts, parentToggleLabels, reconcileBgSummaryWithRunning, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, resolveHeaderBgBadge, shouldKeepBgSheetOpen, shouldShowHeaderBgNote, shouldShowRunningStrip, shouldSuppressHeaderBgStatus, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime, formatRunningWorkSummary, formatTasksSummary, formatWorkPanelKindLabel } from './bgTaskFormat'
-import { Confirm, copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
+import { Confirm, copyText, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { placePopoverLeft, shouldCloseOnScroll, type PopoverSide } from '../components/popoverScroll'
 import { AppLink, openInNewTab } from '../components/AppLink'
 import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
 import { useCorraldSideBanner } from '../components/CorraldHintBanner'
-import { saveFile } from '../saveFile'
 import { StatusItem, usePhoneScreen, useWorkbench } from '../workbench'
-import { CHANGES_PANEL_KEY, changesPanelKey, composing, FILES_PANEL_KEY, filesPanelKey, FIND_IN_CONVO_KEY, findInConvoKey, foldAllKey, helpKey, jumpKey, MODEL_PICK_KEY, modelPickKey, onMac, pickKey, RAIL_KEYS, sideKey, SPLIT_TOGGLE_KEY, SUBS_OPEN_KEY, switchKey, TAB_NEXT_KEY, TAB_PREV_KEY, takenFromTerminal, TERM_VIEW_KEY, terminalHasKeys, termViewKey } from './pageKeys'
+import { CHANGES_PANEL_KEY, changesPanelKey, composing, FILES_PANEL_KEY, filesPanelKey, FIND_IN_CONVO_KEY, findInConvoKey, foldAllKey, helpKey, jumpKey, MODEL_PICK_KEY, modelPickKey, onMac, pickKey, sideKey, switchKey, takenFromTerminal, TERM_VIEW_KEY, terminalHasKeys, termViewKey } from './pageKeys'
 import { PanelWindow, preloadPaneTerminal } from './PanelWindow'
 import { onPaneTerminalClaim, resolveTermViewKeep } from './termViewKeep'
 import { alignRenderFloorForClosedFold, BOTTOM_COLLAPSE_DIST_PX, BOTTOM_COLLAPSE_IDLE_MS, computeQuietTiming, computeRenderFloor, INITIAL_VISIBLE_ITEMS, shouldCollapseWindowAtBottom, sliceOversizedOutput, UNREAD_TAIL_INCLUDE_MAX, VISIBLE_ITEMS_STEP, visibleTailCountForIndex } from './convoPerf'
@@ -52,6 +50,8 @@ const ConvoSearchPanel = lazyRetry(() => import('./convoSearchPanel').then((m) =
 const ConvoTurnsPanel = lazyRetry(() => import('./convoTurnsPanel').then((m) => ({ default: m.ConvoTurnsPanel })))
 const LazySessionCard = lazyRetry(() => import('./sessionCard').then((m) => ({ default: m.SessionCard })))
 const LazyMobileWorkspaceSheet = lazyRetry(() => import('./MobileWorkspaceSheet').then((m) => ({ default: m.MobileWorkspaceSheet })))
+const LazyPageKeysHelp = lazyRetry(() => import('./PageKeysHelpDialog').then((m) => ({ default: m.PageKeysHelpDialog })))
+const LazyAgyBusyRestartDialog = lazyRetry(() => import('./AgyBusyRestartDialog').then((m) => ({ default: m.AgyBusyRestartDialog })))
 const LazyBgTasksSheetDialog = lazyRetry(() => import('./sessionCard').then((m) => ({ default: m.BgTasksSheetDialog })))
 const LazyQuotaChipPopover = lazyRetry(() => import('./quotaPopover').then((m) => ({ default: m.QuotaChipPopover })))
 const LazyGlobalQuotaOverviewPopover = lazyRetry(() => import('./quotaPopover').then((m) => ({ default: m.GlobalQuotaOverviewPopover })))
@@ -130,7 +130,7 @@ import {
 import { canMarkModelAsCurrent, modelChipView, shouldShowRuns } from './modelChipPolicy'
 import { initialPickerHighlight, nextPickerHighlight, rankSearchMatches } from './pickerNav'
 import { disambiguateCostModels, formatDevinCostParts } from './costFormat'
-import { formatPeerPlain, peerClickHow, resolvePeerSender, type ConvoPeerInfo, type PeerPickHow } from './peerSender'
+import { peerClickHow, resolvePeerSender, type ConvoPeerInfo, type PeerPickHow } from './peerSender'
 import { buildFailureFixDraft, isClaudeAgent, parsePendingBangCommand, type BangCardData } from './shellCard'
 import { parseReviewCommentsMessage } from './reviewComments'
 import { ShellCommandCard } from './ShellCommandCard'
@@ -1012,6 +1012,7 @@ export function ConversationView({
   // status bar (its slot, in this page's root) — not under the composer.
   const wbWide = useWorkbench()
   const isPhone = usePhoneScreen()
+  const isMobileWb = !wbWide
   const [wbSlot, setWbSlot] = useState<Element | null>(null)
   const [wbSideSlot, setWbSideSlot] = useState<Element | null>(null)
   const slotDisconnected = Boolean(wbSlot && !wbSlot.isConnected)
@@ -3421,7 +3422,7 @@ export function ConversationView({
   const [wbSheetOpen, setWbSheetOpen] = useState(false)
   const [wbGitCount, setWbGitCount] = useState<{ of: string; count: number } | null>(null)
   if (card && !active) setCard('') // (behind a terminal tab: shut)
-  if (wbSheetOpen && (!active || !isPhone || dockable)) setWbSheetOpen(false)
+  if (wbSheetOpen && (!active || !isMobileWb || dockable)) setWbSheetOpen(false)
   useEffect(() => {
     if (active && selfKey) recordRecentConvoVisit(selfKey)
   }, [active, selfKey])
@@ -3889,76 +3890,19 @@ export function ConversationView({
   // What is read in, as a Markdown file to keep (see convoExport).
   const toast = useToast()
   const exporting = useRef<() => void>(() => {})
-  const paren = (x: string) => (getLang() === 'zh-CN' ? '（' + x + '）' : '(' + x + ')')
   const doExport = () => {
     exporting.current()
     const title = name[0] || t('convo.title')
-    const when = (ts?: string | number) => (ts ? new Date(ts).toLocaleString(getLang()) : '')
     let cancelled = false
     let cancelInner = () => {}
     exporting.current = () => {
       cancelled = true
       cancelInner()
     }
-    void import('./convoExport').then(
-      ({ exportMarkdown }) => {
+    void import('./convoExportAction').then(
+      ({ exportConversationFile }) => {
         if (cancelled) return
-        cancelInner = exportMarkdown(
-          list,
-          {
-            title,
-            exported: when(Date.now()),
-            from: convo.older ? when(convo.entries[0]?.ts) || '?' : undefined,
-            you: t('convoExport.you'),
-            agent: t('convoExport.agent'),
-            summary: t('convoExport.summary'),
-            note: t('convoExport.note'),
-            thinking: t('convoExport.thinking'),
-            cut: t('convoExport.cut'),
-            image: t('convoExport.image'),
-            gone: t('convoExport.gone'),
-            tool: (n, what, state) => t('convoExport.tool', { name: n, what: what ? (getLang() === 'zh-CN' ? '：' : ': ') + what : '', state: t(state === 'running' ? 'convoExport.running' : state === 'failed' ? 'convoExport.failed' : 'convoExport.ok') }),
-            event: (p) => {
-              const ev = p.event
-              if (!ev) return ''
-              if (ev.kind === 'peer') {
-                const resolved = resolvePeerSender({
-                  from: ev.from,
-                  peerPid: ev.peer_pid,
-                  peerStart: ev.peer_start,
-                  peers: convo.peers,
-                  peerTitles,
-                  failing: convo.failing,
-                })
-                const head = formatPeerPlain(resolved, {
-                  from: (name) => t('convo.peerFrom', { name }),
-                  fromSession: (name) => t('convo.queuedFromName', { name }),
-                  notInCorral: t('convo.peerNotInCorral'),
-                })
-                return paren(head) + (ev.text ? ' ' + ev.text : '')
-              }
-              // (Background work ended: as its line says it, its state and exit code.)
-              if (ev.kind === 'task')
-                return paren(t(`convo.task.${ev.task ?? 'cmd'}.${ev.status ?? 'done'}` as Parameters<typeof t>[0]) + (ev.code ? t('convo.task.code', { n: ev.code }) : '')) + (ev.text ? ' ' + ev.text : '')
-              const said = [ev.text, ev.goal, ev.why].filter(Boolean).join(' · ')
-              return paren(t(('convoExport.ev.' + ev.kind) as Parameters<typeof t>[0])) + (said ? ' ' + said : '')
-            },
-            trouble: (p) => {
-              const tr = p.trouble
-              if (!tr) return ''
-              return paren(t(('convoExport.tr.' + tr.kind) as Parameters<typeof t>[0])) + [tr.name, tr.text].filter(Boolean).map((x) => ' ' + x).join('')
-            },
-            head: (tt, ex, from) => `# ${tt}\n\n${t('convoExport.head', { at: ex })}${from ? t('convoExport.from', { from }) : t('convoExport.whole')}`,
-          },
-          (md) => {
-            const name = (title.replace(/[\\/:*?"<>|\s]+/g, '-').slice(0, 60) || 'conversation') + '-' + new Date().toISOString().slice(0, 10) + '.md'
-            void saveFile(name, md).then((saved) => {
-              if (saved.how === 'saved') toast(t('file.saved', { name: saved.as }))
-              else if (saved.how === 'started') toast(t('file.started', { name }))
-              else if (saved.how === 'failed') toast(t('file.saveFailed'), true)
-            })
-          },
-        )
+        cancelInner = exportConversationFile({ title, list, convo, peerTitles, toast })
       },
       () => {
         if (!cancelled) toast(t('file.saveFailed'), true)
@@ -4153,12 +4097,12 @@ export function ConversationView({
       : []
   const waitingChildren = selectWaitingConfirmedChildren(lineageChildren)
   const excludeWaitingKeys = (() => {
-    const dedupePhoneChildren = isPhone && !termShown && waitingChildren.length > 0
-    if (!lineageBar?.splitKey && !waitingSubagentKeys?.size && !dedupePhoneChildren) return undefined
+    const dedupeMobileChildren = isMobileWb && !termShown && waitingChildren.length > 0
+    if (!lineageBar?.splitKey && !waitingSubagentKeys?.size && !dedupeMobileChildren) return undefined
     const set = new Set<string>()
     if (lineageBar?.splitKey) set.add(lineageBar.splitKey)
     if (waitingSubagentKeys) for (const k of waitingSubagentKeys) set.add(k)
-    if (dedupePhoneChildren) for (const c of waitingChildren) set.add(c.key)
+    if (dedupeMobileChildren) for (const c of waitingChildren) set.add(c.key)
     return set
   })()
   const waitingOthers = otherWaitingAgents(rows, selfKey ?? null, excludeWaitingKeys)
@@ -4278,7 +4222,7 @@ export function ConversationView({
   const dockInfoVisible =
     active && dockable && dockOpen && !(changes && shownEdits) && !subs?.length && !bgCmd && dockTab === 'info'
   const passiveMobileGitCount = (() => {
-    if (!isPhone || dockable || !convo.of || convo.status !== 'ready') return 0
+    if (!isMobileWb || dockable || !convo.of || convo.status !== 'ready') return 0
     if (wbGitCount && wbGitCount.of === convo.of) return wbGitCount.count
     const [sid, ofPane] = convo.of.split(' ')
     const pane = ofPane || convo.bind?.pane || ''
@@ -5061,7 +5005,7 @@ export function ConversationView({
           )}
           {agent?.hostId && agent.hostId > 0 && <HostPortForwardChip hostId={agent.hostId} active={active} />}
           {canTermView && (!splitShown || termShown) && (
-            isPhone ? (
+            isMobileWb ? (
               <button
                 type="button"
                 className="icon-btn convo-bar-viewtoggle"
@@ -5147,7 +5091,7 @@ export function ConversationView({
             </button>
           )}
           {convo.of && convo.status === 'ready' && !dockable && (
-            isPhone ? (
+            isMobileWb ? (
               <button
                 ref={wbSheetBtn}
                 type="button"
@@ -5211,8 +5155,8 @@ export function ConversationView({
                   { label: t('convoExport.item'), icon: <Download size={16} />, disabled: !list.length, onSelect: () => doExport() },
                   ...(!isPhone ? [{ label: t('pageKeys.item'), icon: <Keyboard size={16} />, keys: ['?'], onSelect: () => setKeysShown('menu') }] : []),
                 ].filter(Boolean) as MenuItem[]
-                const hasMobileWbSheet = isPhone && !dockable && !!convo.of && convo.status === 'ready'
-                const hidePhoneTermToggleInMore = isPhone && canTermView && (!splitShown || termShown)
+                const hasMobileWbSheet = isMobileWb && !dockable && !!convo.of && convo.status === 'ready'
+                const hidePhoneTermToggleInMore = isMobileWb && canTermView && (!splitShown || termShown)
                 return [
                   // (In three groups, each headed: finding and reading here; the agent; the conversation itself.)
                   { label: t('convoSearch.item'), icon: <Search size={16} />, group: t('menu.group.find'), onSelect: () => (setTurnsShown(false), setSearching(true)) },
@@ -5396,45 +5340,51 @@ export function ConversationView({
           </button>
         )
       })()}
-      {!(isPhone && !termShown && waitingChildren.length > 0) && (
-        <>
-          {(() => {
-            const waitingSubs = convo.waitingSubagents
-            if (!waitingSubs || waitingSubs.length === 0) return null
-            const first = waitingSubs[0]
-            const headline =
-              waitingSubs.length === 1
-                ? t('convo.subagentWaitingOne')
-                : t('convo.subagentWaiting', { n: waitingSubs.length })
-            const subTitle = (first.title || first.agent_name || first.id.slice(0, 8)).trim()
-            const hasPane = Boolean(first.session_id && first.pane)
-            const actionLabel = hasPane ? t('convo.subagentWaiting.openSubagent') : t('convo.subagentWaiting.openTerminal')
-            const handleAction = () => {
-              if (hasPane && onOpenSubagentPane) {
-                onOpenSubagentPane(first.session_id!, first.pane!)
-              } else {
-                switchToTerminal()
+      {(() => {
+        const effectiveConvo =
+          isMobileWb && !termShown && waitingChildren.length > 0 && convo.waitingSubagents?.length
+            ? { ...convo, waitingSubagents: filterUncoveredWaitingSubagents(convo.waitingSubagents, waitingChildren) }
+            : convo
+        return ((convo) => (
+          <>
+            {(() => {
+              const waitingSubs = convo.waitingSubagents
+              if (!waitingSubs || waitingSubs.length === 0) return null
+              const first = waitingSubs[0]
+              const headline =
+                waitingSubs.length === 1
+                  ? t('convo.subagentWaitingOne')
+                  : t('convo.subagentWaiting', { n: waitingSubs.length })
+              const subTitle = (first.title || first.agent_name || first.id.slice(0, 8)).trim()
+              const hasPane = Boolean(first.session_id && first.pane)
+              const actionLabel = hasPane ? t('convo.subagentWaiting.openSubagent') : t('convo.subagentWaiting.openTerminal')
+              const handleAction = () => {
+                if (hasPane && onOpenSubagentPane) {
+                  onOpenSubagentPane(first.session_id!, first.pane!)
+                } else {
+                  switchToTerminal()
+                }
               }
-            }
-            return (
-              <div className="convo-subagent-waiting" role="status" data-subagent-waiting-mode={hasPane ? 'pane' : 'terminal'}>
-                <span className="convo-other-waiting-ic" aria-hidden="true">
-                  <Bell size={14} strokeWidth={1.9} />
-                </span>
-                <span className="convo-other-waiting-label">{headline}</span>
-                {subTitle && (
-                  <span className="convo-other-waiting-title" title={subTitle}>
-                    {subTitle}
+              return (
+                <div className="convo-subagent-waiting" role="status" data-subagent-waiting-mode={hasPane ? 'pane' : 'terminal'}>
+                  <span className="convo-other-waiting-ic" aria-hidden="true">
+                    <Bell size={14} strokeWidth={1.9} />
                   </span>
-                )}
-                <button type="button" className="convo-subagent-waiting-act" onClick={handleAction}>
-                  {actionLabel}
-                </button>
-              </div>
-            )
-          })()}
-        </>
-      )}
+                  <span className="convo-other-waiting-label">{headline}</span>
+                  {subTitle && (
+                    <span className="convo-other-waiting-title" title={subTitle}>
+                      {subTitle}
+                    </span>
+                  )}
+                  <button type="button" className="convo-subagent-waiting-act" onClick={handleAction}>
+                    {actionLabel}
+                  </button>
+                </div>
+              )
+            })()}
+          </>
+        ))(effectiveConvo)
+      })()}
       {(() => {
         if (!agyQuotaOf) return null
         if (pendingAutoRestart && pendingAutoRestart.key === agyQuotaKey) {
@@ -5523,100 +5473,44 @@ export function ConversationView({
           </div>
         )
       })()}
-      {!readOnly && agyBusyModal && (() => {
-        const { extra, targetAccount, restartSharedServer } = agyBusyModal
-        const hasActiveLocalWork = Boolean(
-          extra.turn_active || (extra.active_subagents ?? 0) > 0 || (extra.bg_cmds ?? 0) > 0,
-        )
-        const sharedTurns = extra.shared_server_active_turns ?? 0
-        return (
-          <Dialog
-            title={t('convo.agyAcct.busyTitle')}
-            icon={<TriangleAlert size={16} />}
-            tone="warn"
-            compact
-            busy={agyRestarting}
-            className="agy-busy-guard-dialog"
+      {!readOnly && agyBusyModal && (
+        <LazyDialogSlot
+          reset={LazyAgyBusyRestartDialog.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setAgyBusyModal(null)
+          }}
+        >
+          <LazyAgyBusyRestartDialog
+            extra={agyBusyModal.extra}
+            targetAccount={agyBusyModal.targetAccount}
+            restartSharedServer={agyBusyModal.restartSharedServer}
+            restarting={agyRestarting}
+            onToggleRestartShared={(checked) =>
+              setAgyBusyModal((cur) => (cur ? { ...cur, restartSharedServer: checked } : null))
+            }
+            onWaitIdle={() => {
+              if (agyQuotaKey) {
+                setPendingAutoRestart({
+                  key: agyQuotaKey,
+                  targetAccount: agyBusyModal.targetAccount,
+                  expectedHostAccount: (agyHostAccount || agyBusyModal.targetAccount).trim(),
+                  restartSharedServer: Boolean(agyBusyModal.extra.shared_server && agyBusyModal.restartSharedServer),
+                })
+              }
+              setAgyBusyModal(null)
+            }}
+            onForceRestart={() =>
+              void triggerAgyAccountRestart({
+                requireIdle: false,
+                restartSharedServer: agyBusyModal.extra.shared_server ? agyBusyModal.restartSharedServer : undefined,
+                targetAccountOverride: agyBusyModal.targetAccount,
+              })
+            }
             onClose={() => setAgyBusyModal(null)}
-          >
-            <p className="hint">{t('convo.agyAcct.busyIntro')}</p>
-            <ul className="agy-busy-guard-list">
-              {extra.turn_active && <li>{t('convo.agyAcct.busyTurn')}</li>}
-              {(extra.active_subagents ?? 0) > 0 && (
-                <li>{t('convo.agyAcct.busySubagents', { n: extra.active_subagents! })}</li>
-              )}
-              {(extra.bg_cmds ?? 0) > 0 && <li>{t('convo.agyAcct.busyBgCmds', { n: extra.bg_cmds! })}</li>}
-              {extra.shared_server && <li>{t('convo.agyAcct.busySharedServer')}</li>}
-              {extra.shared_server && sharedTurns > 0 && (
-                <li>{t('convo.agyAcct.busySharedServerTurns', { n: sharedTurns })}</li>
-              )}
-            </ul>
-            {extra.shared_server && (
-              <div className="agy-busy-guard-shared">
-                <label className="agy-busy-guard-check">
-                  <input
-                    type="checkbox"
-                    checked={restartSharedServer}
-                    disabled={agyRestarting}
-                    onChange={(e) =>
-                      setAgyBusyModal((cur) => (cur ? { ...cur, restartSharedServer: e.target.checked } : null))
-                    }
-                  />
-                  <span>{t('convo.agyAcct.restartSharedCheck')}</span>
-                </label>
-                {sharedTurns > 0 && (
-                  <p className="agy-busy-guard-warn">{t('convo.agyAcct.restartSharedWarn', { n: sharedTurns })}</p>
-                )}
-              </div>
-            )}
-            <div className="dialog-actions">
-              <button
-                type="button"
-                className="btn"
-                disabled={agyRestarting}
-                onClick={() => setAgyBusyModal(null)}
-              >
-                {t('common.cancel')}
-              </button>
-              {hasActiveLocalWork && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={agyRestarting}
-                  onClick={() => {
-                    if (agyQuotaKey) {
-                      setPendingAutoRestart({
-                        key: agyQuotaKey,
-                        targetAccount,
-                        expectedHostAccount: (agyHostAccount || targetAccount).trim(),
-                        restartSharedServer: Boolean(extra.shared_server && restartSharedServer),
-                      })
-                    }
-                    setAgyBusyModal(null)
-                  }}
-                >
-                  {t('convo.agyAcct.waitIdleBtn')}
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn btn-danger"
-                disabled={agyRestarting}
-                aria-busy={agyRestarting || undefined}
-                onClick={() =>
-                  void triggerAgyAccountRestart({
-                    requireIdle: false,
-                    restartSharedServer: extra.shared_server ? restartSharedServer : undefined,
-                    targetAccountOverride: targetAccount,
-                  })
-                }
-              >
-                {agyRestarting ? t('convo.agyAcct.restarting') : t('convo.agyAcct.forceRestartBtn')}
-              </button>
-            </div>
-          </Dialog>
-        )
-      })()}
+          />
+        </LazyDialogSlot>
+      )}
       {card && sessionCardData && (
         <LazyDialogSlot
           reset={LazySessionCard.reset}
@@ -5635,7 +5529,7 @@ export function ConversationView({
           />
         </LazyDialogSlot>
       )}
-      {wbSheetOpen && isPhone && !dockable && sessionCardData && convo.of && (
+      {wbSheetOpen && isMobileWb && !dockable && sessionCardData && convo.of && (
         <LazyDialogSlot
           reset={LazyMobileWorkspaceSheet.reset}
           onError={(err) => {
@@ -5703,14 +5597,22 @@ export function ConversationView({
         />
       )}
       {keysShown && (
-        <PageKeysHelp
-          side={!!side}
-          onClose={() => {
-            const from = keysShown
+        <LazyDialogSlot
+          reset={LazyPageKeysHelp.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
             setKeysShown('')
-            if (from === 'menu') requestAnimationFrame(() => root.current?.querySelector<HTMLElement>('.convo-bar-more')?.focus())
           }}
-        />
+        >
+          <LazyPageKeysHelp
+            side={!!side}
+            onClose={() => {
+              const from = keysShown
+              setKeysShown('')
+              if (from === 'menu') requestAnimationFrame(() => root.current?.querySelector<HTMLElement>('.convo-bar-more')?.focus())
+            }}
+          />
+        </LazyDialogSlot>
       )}
       {!(side && rows.length > 0) && !sideShown && waitingOthers.length > 0 && (
         // (Another agent waits: one tap to it, where the list is not in view.)
@@ -7982,24 +7884,18 @@ function Runs({ head, statusAt, modelAt, envAt, quiet, meta, goal, active, mode,
   // (Where it compacts of itself, a mark on the gauge — as on the bar in its details.)
   const tick = used > 0 ? Math.min(1, compactThreshold(windows[0], agentKind, compactPre, meta.auto_compact).at / windows[0]) : 0
   // (Asking nothing before it acts: said in red where it is, not as any other mode — workbench 11-23.)
-  const bypass = !collabNow && !mode?.agy && (mode?.now || meta.mode) === 'bypassPermissions'
-  const effectiveModeKey = mode?.codex
-    ? (collabNow || 'default')
-    : mode?.agy
-      ? (agyModeNow || 'default')
-      : mode?.opencode
-        ? (mode.now || meta.mode || 'build')
-        : (mode?.now || meta.mode || 'default')
-  const isDefaultMode =
-    !bypass &&
-    (!effectiveModeKey ||
-      effectiveModeKey === 'default' ||
-      effectiveModeKey === 'on-request' ||
-      (mode?.opencode && effectiveModeKey === 'build') ||
-      (mode?.codex && collabNow === 'default' && !codexAutoReview))
-  const isPlanMode = !bypass && effectiveModeKey === 'plan'
-  const isElevatedMode = !bypass && !isDefaultMode && !isPlanMode
-  const modeToneClass = bypass ? ' is-bypass' : isDefaultMode ? ' is-default-mode' : isPlanMode ? ' is-plan' : isElevatedMode ? ' is-elevated' : ''
+  const policyNow = isCodexRuns
+    ? meta.mode || (mode?.now && mode.now !== 'default' && mode.now !== 'plan' ? mode.now : undefined)
+    : mode?.now || meta.mode
+  const { bypass, modeToneClass } = resolveComposerModeTone({
+    isCodex: isCodexRuns,
+    isAgy: !!mode?.agy,
+    isOpenCode: !!mode?.opencode,
+    collabNow,
+    agyModeNow,
+    policyNow,
+    codexAutoReview,
+  })
   const modeEl = (mode?.now || meta.mode || codexAutoReview || (mode?.codex && meta.collab) || (mode?.agy && mode.onPick)) &&
         (mode?.onPick || mode?.busy ? (
           <button
@@ -10753,6 +10649,91 @@ export const RowAge = memo(function RowAge({
 
 type SidebarPickHow = Parameters<ConvoListRow['onPick']>[0]
 
+export function filterUncoveredWaitingSubagents<T extends { session_id?: string; pane?: string }>(
+  waitingSubs: readonly T[] | undefined,
+  waitingChildren: readonly { key: string; alertTargets?: string[] }[],
+): T[] {
+  if (!waitingSubs || waitingSubs.length === 0) return []
+  if (waitingChildren.length === 0) return [...waitingSubs]
+  const coveredTargets = new Set(collectWaitingAlertTargets(waitingChildren))
+  const childKeys = new Set(waitingChildren.map((c) => c.key))
+  return waitingSubs.filter((ws) => {
+    if (!ws.session_id || !ws.pane) return true
+    const target = `${ws.session_id}\0${ws.pane}`
+    if (coveredTargets.has(target)) return false
+    if (childKeys.has(`${ws.session_id} ${ws.pane}`) || childKeys.has(`${ws.session_id}:${ws.pane}`)) return false
+    return true
+  })
+}
+
+export function areAllWaitingSubagentsCovered(
+  waitingSubs: readonly { session_id?: string; pane?: string }[] | undefined,
+  waitingChildren: readonly { key: string; alertTargets?: string[] }[],
+): boolean {
+  if (!waitingSubs || waitingSubs.length === 0) return false
+  return filterUncoveredWaitingSubagents(waitingSubs, waitingChildren).length === 0
+}
+
+export function resolveComposerModeTone(opts: {
+  isCodex?: boolean
+  isAgy?: boolean
+  isOpenCode?: boolean
+  collabNow?: string
+  agyModeNow?: string
+  policyNow?: string
+  codexAutoReview?: boolean
+}): {
+  bypass: boolean
+  isDefaultMode: boolean
+  isPlanMode: boolean
+  isElevatedMode: boolean
+  modeToneClass: string
+} {
+  const policy = opts.policyNow || ''
+  if (opts.isCodex) {
+    const collab = opts.collabNow || 'default'
+    const bypass = policy === 'never'
+    const isPlanMode = !bypass && collab === 'plan'
+    const isDefaultPolicy = !policy || policy === 'on-request' || policy === 'default'
+    const isDefaultMode = !bypass && !isPlanMode && collab === 'default' && !opts.codexAutoReview && isDefaultPolicy
+    const isElevatedMode = !bypass && !isDefaultMode && !isPlanMode
+    const modeToneClass = bypass
+      ? ' is-bypass'
+      : isDefaultMode
+        ? ' is-default-mode'
+        : isPlanMode
+          ? ' is-plan'
+          : isElevatedMode
+            ? ' is-elevated'
+            : ''
+    return { bypass, isDefaultMode, isPlanMode, isElevatedMode, modeToneClass }
+  }
+  const bypass = !opts.collabNow && !opts.isAgy && policy === 'bypassPermissions'
+  const effectiveModeKey = opts.isAgy
+    ? (opts.agyModeNow || 'default')
+    : opts.isOpenCode
+      ? (policy || 'build')
+      : (policy || 'default')
+  const isDefaultMode =
+    !bypass &&
+    (!effectiveModeKey ||
+      effectiveModeKey === 'default' ||
+      effectiveModeKey === 'on-request' ||
+      (!!opts.isOpenCode && effectiveModeKey === 'build'))
+  const isPlanMode = !bypass && effectiveModeKey === 'plan'
+  const isElevatedMode = !bypass && !isDefaultMode && !isPlanMode
+  const modeToneClass = bypass
+    ? ' is-bypass'
+    : isDefaultMode
+      ? ' is-default-mode'
+      : isPlanMode
+        ? ' is-plan'
+        : isElevatedMode
+          ? ' is-elevated'
+          : ''
+  return { bypass, isDefaultMode, isPlanMode, isElevatedMode, modeToneClass }
+}
+
 // Module-level MRU visit timestamps for the mobile fast conversation switcher's
 // "Recent" horizontal quick-switch strip.
 const recentConvoVisitedAt = new Map<string, number>()
@@ -10860,12 +10841,6 @@ function sameSidebarSub(a?: SidebarRowSub, b?: SidebarRowSub): boolean {
   return a.count === b.count && a.collapsed === b.collapsed && a.dot === b.dot && sameParentChildCounts(a.counts, b.counts)
 }
 
-function sameSidebarBgCmdFold(a?: SidebarRowBgCmdFold, b?: SidebarRowBgCmdFold): boolean {
-  if (a === b) return true
-  if (!a || !b) return false
-  return a.count === b.count && a.expanded === b.expanded && a.live === b.live
-}
-
 function sameRowTasksVisual(a?: readonly RowTask[], b?: readonly RowTask[]): boolean {
   if (a === b) return true
   if (!a || !b) return (a?.length ?? 0) === (b?.length ?? 0)
@@ -10950,7 +10925,12 @@ export function areSidebarRowPropsEqual(prev: SidebarRowProps, next: SidebarRowP
     prev.onToggleParent === next.onToggleParent &&
     prev.onToggleBgCmds === next.onToggleBgCmds &&
     sameSidebarSub(prev.sub, next.sub) &&
-    sameSidebarBgCmdFold(prev.bgCmdFold, next.bgCmdFold) &&
+    (prev.bgCmdFold === next.bgCmdFold ||
+      (!!prev.bgCmdFold &&
+        !!next.bgCmdFold &&
+        prev.bgCmdFold.count === next.bgCmdFold.count &&
+        prev.bgCmdFold.expanded === next.bgCmdFold.expanded &&
+        prev.bgCmdFold.live === next.bgCmdFold.live)) &&
     sameSidebarRowData(prev.row, next.row)
   )
 }
@@ -12537,6 +12517,7 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
             const allExpandedVisibleTasks = visibleChildTasks(r, query, false, matchQuery)
             const foldedCmdCandidates = foldBgCmds && !query.trim() ? allExpandedVisibleTasks.filter((x) => x.kind === 'cmd') : []
             const bgCmdsFolded = foldedCmdCandidates.length > 0 && !pickerBgExpanded.includes(r.key)
+            const bgCmdsExplicitlyExpanded = foldedCmdCandidates.length > 0 && !bgCmdsFolded
             const expandedVisibleTasks = bgCmdsFolded
               ? allExpandedVisibleTasks.filter((x) => x.kind !== 'cmd')
               : allExpandedVisibleTasks
@@ -12561,7 +12542,11 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
                   ? { tasks: (r.tasks ?? []).filter((x) => x.kind !== 'cmd') }
                   : undefined,
             )
-            const rawVisibleTasks = isParentCollapsed ? [] : expandedVisibleTasks
+            const rawVisibleTasks = isParentCollapsed
+              ? bgCmdsExplicitlyExpanded
+                ? foldedCmdCandidates
+                : []
+              : expandedVisibleTasks
             const rawVisibleKids = isParentCollapsed
               ? kidsInList.filter(showWhenParentCollapsed)
               : kidsInList
@@ -12569,12 +12554,18 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
               ? (childMap.get(r.key) ?? kidsInList).filter((k) => !showWhenParentCollapsed(k))
               : []
             const mergedChildren = mergeAndSortChildren(rawVisibleKids, rawVisibleTasks)
-            const idleSplit = !isParentCollapsed && !query.trim() ? splitIdleChildEntries(mergedChildren, isIdleOpen, { openTaskIds }) : null
+            const idleSplit =
+              !isParentCollapsed && !query.trim()
+                ? splitIdleChildEntries(mergedChildren, isIdleOpen || bgCmdsExplicitlyExpanded, { openTaskIds })
+                : null
             const visibleChildren = idleSplit ? idleSplit.visible : mergedChildren
             const foldedIdleCount = idleSplit ? idleSplit.foldedCount : 0
-            const canCollapseIdle = !!idleSplit && isIdleOpen && idleSplit.foldableCount > IDLE_CHILDREN_KEEP
+            const canCollapseIdle = !!idleSplit && isIdleOpen && !bgCmdsExplicitlyExpanded && idleSplit.foldableCount > IDLE_CHILDREN_KEEP
+            const collapsedPillTasks = foldedCmdCandidates.length > 0
+              ? expandedVisibleTasks.filter((x) => x.kind !== 'cmd')
+              : expandedVisibleTasks
             const collapsedPill = isParentCollapsed
-              ? collapsedParentCounts(r, hiddenKids, expandedVisibleTasks)
+              ? collapsedParentCounts(r, hiddenKids, collapsedPillTasks)
               : null
             const pillCounts = collapsedPill ? collapsedPill.counts : subCounts
             const subDot = collapsedPill ? collapsedPill.dot : ''
@@ -12762,101 +12753,6 @@ function cardData(
     effort: eff ? effortName(eff) : undefined,
     mode: cardMode,
   }
-}
-
-// The keys of this page, as this computer has them (plans/4a-shortcuts.md);
-// side: the list of agents beside it, with its own.
-function PageKeysHelp({ onClose, side }: { onClose: () => void; side: boolean }) {
-  const wb = useWorkbench()
-  // (Each key in a box of its own; two that do the same, or go each way, apart: not a chord.)
-  // In groups by where they act, each a heading over its rows.
-  type Row = [string[], I18nKey]
-  const groups: [I18nKey, Row[]][] = [
-    ...(side
-      ? ([
-          [
-            'pageKeys.gAgents',
-            [
-              [mac ? ['⌥↑', '⌥↓'] : ['Alt+↑', 'Alt+↓'], 'pageKeys.switch'],
-              [[keySearch(wb)], 'pageKeys.search'],
-              [[KEY_SIDE], 'pageKeys.side'],
-              [[NEW_AGENT_KEY], 'pageKeys.newAgent'],
-              [[TAB_PREV_KEY, TAB_NEXT_KEY], 'pageKeys.tabStep'],
-              [[SPLIT_TOGGLE_KEY], 'pageKeys.splitToggle'],
-              ...(wb
-                ? ([
-                    [[RAIL_KEYS], 'pageKeys.rail'],
-                    [[TERM_VIEW_KEY], 'pageKeys.termView'],
-                    [[PALETTE_KEY], 'settings.general.scPalette'],
-                    [[PALETTE_CMD_KEY], 'pageKeys.paletteCmd'],
-                    [[SUBS_OPEN_KEY], 'pageKeys.subs'],
-                  ] as Row[])
-                : []),
-            ],
-          ],
-        ] as [I18nKey, Row[]][])
-      : []),
-    [
-      'pageKeys.gConvo',
-      [
-        [[FIND_IN_CONVO_KEY], 'pageKeys.findConvo'],
-        [[FILES_PANEL_KEY], 'pageKeys.filesPanel'],
-        [[CHANGES_PANEL_KEY], 'pageKeys.changesPanel'],
-        [[MODEL_PICK_KEY], 'pageKeys.modelPick'],
-        [['[', ']'], 'pageKeys.jump'],
-        ...(mac ? ([[['Ctrl+O'], 'pageKeys.fold']] as Row[]) : []),
-        [['?'], 'pageKeys.help'],
-      ],
-    ],
-    [
-      'pageKeys.gInput',
-      [
-        [mac ? ['Return', '⌘Return'] : ['Enter', 'Ctrl+Enter'], 'pageKeys.send'],
-        [['Shift+' + (mac ? 'Return' : 'Enter')], 'pageKeys.newline'],
-        [mac ? ['⌘Return', 'Shift+⌘Return'] : ['Ctrl+Enter', 'Ctrl+Shift+Enter'], 'pageKeys.sendNow'],
-        [['↑', '↓'], 'pageKeys.history'],
-        [['Tab'], 'pageKeys.suggestion'],
-        [['Esc'], 'pageKeys.stop'],
-      ],
-    ],
-    ['pageKeys.gCard', [[['1–9', 'Esc'], 'pageKeys.card']]],
-    [
-      'pageKeys.gTerminal',
-      [
-        [[mac ? '⌘C' : 'Ctrl+Shift+C'], 'pageKeys.termCopy'],
-        [[mac ? '⌘V' : 'Ctrl+Shift+V'], 'pageKeys.termPaste'],
-        [[mac ? '⇧⌘Return' : 'Ctrl+Shift+Enter'], 'pageKeys.termComposer'],
-      ],
-    ],
-  ]
-  return (
-    <Dialog title={t('pageKeys.title')} onClose={onClose} hideTitle className="dlg page-keys-dialog">
-      <DialogHead icon={<Keyboard size={16} />} title={t('pageKeys.title')} onClose={onClose} />
-      <div className="dlg-body">
-        {groups.map(([g, rows]) => (
-          <section key={g} className="page-keys-group">
-            <h3 className="page-keys-head">{t(g)}</h3>
-            <dl className="page-keys">
-              {rows.map(([k, what]) => (
-                <div key={what} className="page-keys-row">
-                  <dt>{t(what)}</dt>
-                  <dd>
-                    {k.map((x, i) => (
-                      <Fragment key={x}>
-                        {i > 0 && <span className="page-keys-or">/</span>}
-                        <kbd>{x}</kbd>
-                      </Fragment>
-                    ))}
-                  </dd>
-                </div>
-              ))}
-            </dl>
-          </section>
-        ))}
-        <p className="page-keys-note">{t(mac ? 'pageKeys.noteMac' : 'pageKeys.note')}</p>
-      </div>
-    </Dialog>
-  )
 }
 
 export function ListSearch({ value, onChange, focus, onLeft, hint, onNav }: { value: string; onChange: (v: string) => void; focus?: number; onLeft?: () => void; hint?: string; onNav?: (e: React.KeyboardEvent<HTMLInputElement>) => void }) {
@@ -13067,12 +12963,12 @@ function Picker({
   showHintBanner?: boolean
   openTaskIds?: ReadonlySet<string>
 }) {
-  const isPhone = usePhoneScreen()
+  const isMobileWb = !useWorkbench()
   const [first] = useState(() => new Map(rows.map((r) => [r.key, asHeld(r)])))
   const [pickerQuery, setPickerQuery] = useState('')
   const recentRows = useMemo(
-    () => (isPhone ? selectRecentPickerRows(rows, recentConvoVisitedAt, 4) : []),
-    [isPhone, rows],
+    () => (isMobileWb ? selectRecentPickerRows(rows, recentConvoVisitedAt, 4) : []),
+    [isMobileWb, rows],
   )
   const box = useRef<HTMLDivElement>(null)
   const [placement, setPlacement] = useState<PickerPlacement | null>(null)
@@ -13201,14 +13097,14 @@ function Picker({
           box): its search the head, "new" and the order beside it, the rows as the side list's, the keys at its foot.
           A touch screen keeps its heading, its close and its big "new". */}
       <div
-        className={'convo-picker' + (isTouchOnly ? '' : ' is-keyed') + (isPhone ? ' is-phone-switcher' : '')}
+        className={'convo-picker' + (isTouchOnly ? '' : ' is-keyed') + (isMobileWb ? ' is-phone-switcher' : '')}
         role="dialog"
         aria-modal="true"
         aria-label={t('convo.pick')}
         ref={box}
         style={placement ? { left: placement.left, top: placement.top, maxHeight: placement.maxHeight } : undefined}
       >
-        {(isTouchOnly || isPhone) && (
+        {(isTouchOnly || isMobileWb) && (
           <div className="convo-picker-title">
             <span>{t('convo.pick')}</span>
             <button type="button" className="icon-btn convo-picker-close" onClick={onClose} aria-label={t('common.close')} title={t('common.close')}>
@@ -13223,15 +13119,15 @@ function Picker({
           query={pickerQuery}
           onQuery={setPickerQuery}
           onPicked={onClose}
-          showSearch={searchFirst || !isTouchOnly || isPhone}
+          showSearch={searchFirst || !isTouchOnly || isMobileWb}
           compact
           showNew
           showHintBanner={showHintBanner}
           highlightCurrent
           openTaskIds={openTaskIds}
-          foldBgCmds={isPhone}
+          foldBgCmds={isMobileWb}
           beforeGroups={
-            isPhone && recentRows.length > 0 && !pickerQuery.trim() ? (
+            isMobileWb && recentRows.length > 0 && !pickerQuery.trim() ? (
               <div className="convo-picker-recent" role="region" aria-label={t('mobileWb.recentActive')}>
                 <div className="convo-picker-recent-label">{t('mobileWb.recentActive')}</div>
                 <div className="convo-picker-recent-strip">
@@ -13263,7 +13159,7 @@ function Picker({
             ) : undefined
           }
         />
-        {!isTouchOnly && !isPhone && (
+        {!isTouchOnly && !isMobileWb && (
           <div className="convo-picker-foot" aria-hidden="true">
             <span>
               <kbd>↑</kbd> <kbd>↓</kbd> {t('palette.move')}

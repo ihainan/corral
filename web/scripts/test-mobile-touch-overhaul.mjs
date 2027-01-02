@@ -200,8 +200,13 @@ const paneTermSrc = readSrc('src/terminal/PaneTerminal.tsx')
   assert.match(termCss, /\.convo-bar-bg-word\s*\{\s*display:\s*none;\s*\}/, 'terminal.css must compact .convo-bar-bg-word on phone')
   assert.match(
     convoSrc,
-    /\.\.\.\(!dockable\s*&&\s*convo\.of\s*&&\s*convo\.status\s*===\s*'ready'\s*\?\s*\[\{\s*label:\s*t\('dock\.changes'\)/,
-    'Conversation.tsx phone ⋮ menu must expose dock.changes when !dockable',
+    /\.\.\.\(!dockable\s*&&\s*!hasMobileWbSheet\s*&&\s*convo\.of\s*&&\s*convo\.status\s*===\s*'ready'\s*\?\s*\[\{\s*label:\s*t\('dock\.changes'\)/,
+    'Conversation.tsx narrow non-mobile ⋮ menu must expose dock.changes when !dockable && !hasMobileWbSheet',
+  )
+  assert.match(
+    convoSrc,
+    /LazyMobileWorkspaceSheet[\s\S]*?onOpenChanges=\{\(\) => setGitChanges\(\{ against: 'work' \}\)\}/,
+    'Conversation.tsx mobile (<760px) must expose Git changes via MobileWorkspaceSheet',
   )
   assert.match(agentsChatSrc, /label:\s*t\('convo\.openStandaloneTerminal'\)/, 'AgentsChat.tsx ⋮ menu must expose convo.openStandaloneTerminal')
 

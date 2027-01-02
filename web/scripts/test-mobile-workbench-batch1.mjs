@@ -54,6 +54,86 @@ const toDataUrl = (code) => `data:text/javascript;base64,${Buffer.from(code).toS
     'selectRecentPickerRows must exclude current/exited, honor MRU visitedAt, prioritize blocked > working > done, and cap at 4',
   )
 
+  // P1-1 regression: resolveComposerModeTone for Codex approval policies & other agents
+  const modeToneStart = convoSrc.indexOf('export function resolveComposerModeTone(')
+  const modeToneEnd = convoSrc.indexOf('\n// Module-level MRU', modeToneStart)
+  assert.ok(modeToneStart > 0 && modeToneEnd > modeToneStart, 'Conversation.tsx must export resolveComposerModeTone')
+  const { resolveComposerModeTone } = await import(toDataUrl(transpile(convoSrc.slice(modeToneStart, modeToneEnd))))
+
+  assert.deepEqual(
+    resolveComposerModeTone({ isCodex: true, collabNow: 'default', policyNow: 'never' }),
+    { bypass: true, isDefaultMode: false, isPlanMode: false, isElevatedMode: false, modeToneClass: ' is-bypass' },
+    'Codex default+never must surface is-bypass and never collapse to bare shield',
+  )
+  assert.deepEqual(
+    resolveComposerModeTone({ isCodex: true, collabNow: 'plan', policyNow: 'never' }),
+    { bypass: true, isDefaultMode: false, isPlanMode: false, isElevatedMode: false, modeToneClass: ' is-bypass' },
+    'Codex plan+never must surface is-bypass',
+  )
+  assert.equal(
+    resolveComposerModeTone({ isCodex: true, collabNow: 'default', policyNow: 'untrusted' }).isDefaultMode,
+    false,
+    'Codex default+untrusted must not collapse to is-default-mode',
+  )
+  assert.equal(
+    resolveComposerModeTone({ isCodex: true, collabNow: 'default', policyNow: 'on-failure' }).isDefaultMode,
+    false,
+    'Codex default+on-failure must not collapse to is-default-mode',
+  )
+  assert.equal(
+    resolveComposerModeTone({ isCodex: true, collabNow: 'default', policyNow: 'on-request', codexAutoReview: true }).isDefaultMode,
+    false,
+    'Codex auto-review must not collapse to is-default-mode',
+  )
+  assert.equal(
+    resolveComposerModeTone({ isCodex: true, collabNow: 'default', policyNow: 'on-request', codexAutoReview: false }).modeToneClass,
+    ' is-default-mode',
+    'Codex default+on-request without auto-review collapses to compact shield pill',
+  )
+  assert.equal(
+    resolveComposerModeTone({ isCodex: true, collabNow: 'plan', policyNow: 'on-request' }).modeToneClass,
+    ' is-plan',
+    'Codex plan+on-request gets is-plan pill',
+  )
+  assert.equal(
+    resolveComposerModeTone({ policyNow: 'bypassPermissions' }).modeToneClass,
+    ' is-bypass',
+    'Claude bypassPermissions gets is-bypass',
+  )
+
+  // P1-2 regression: filterUncoveredWaitingSubagents & areAllWaitingSubagentsCovered preserve unmatched/in-process waitingSubagents per item
+  const waitingSubSrc = readSrc('../src/terminal/waitingSubagents.ts')
+  const collectMatch = waitingSubSrc.match(/export function collectWaitingAlertTargets\([\s\S]*?\n\}/)
+  const filterMatch = convoSrc.match(/export function filterUncoveredWaitingSubagents[\s\S]*?\n\}/)
+  const coveredMatch = convoSrc.match(/export function areAllWaitingSubagentsCovered\([\s\S]*?\n\}/)
+  assert.ok(collectMatch && filterMatch && coveredMatch, 'Conversation.tsx must export filterUncoveredWaitingSubagents & areAllWaitingSubagentsCovered')
+  const { filterUncoveredWaitingSubagents, areAllWaitingSubagentsCovered } = await import(
+    toDataUrl(transpile(`${collectMatch[0]}\n${filterMatch[0]}\n${coveredMatch[0]}`)),
+  )
+
+  const coveredChild = [{ key: 'h:1:sess-1:pane-sub-1', alertTargets: ['sess-1\0pane-sub-1'] }]
+  const paneSubA = { id: 'sub-a', session_id: 'sess-1', pane: 'pane-sub-1', title: 'Pane A' }
+  const inProcSubB = { id: 'sub-b', title: 'In-process B' }
+  const unmatchedSubC = { id: 'sub-c', session_id: 'sess-1', pane: 'pane-sub-2', title: 'Pane C' }
+  assert.deepEqual(
+    filterUncoveredWaitingSubagents([paneSubA], coveredChild),
+    [],
+    'covered pane waitingSubagent is filtered out on mobile when WaitingSubagentsBar shows it',
+  )
+  assert.deepEqual(
+    filterUncoveredWaitingSubagents([paneSubA, inProcSubB], coveredChild),
+    [inProcSubB],
+    'per-item filter removes covered paneSubA while keeping in-process inProcSubB visible',
+  )
+  assert.deepEqual(
+    filterUncoveredWaitingSubagents([paneSubA, unmatchedSubC], coveredChild),
+    [unmatchedSubC],
+    'per-item filter removes covered paneSubA while keeping unmatched pane-sub-2 visible',
+  )
+  assert.equal(areAllWaitingSubagentsCovered([paneSubA], coveredChild), true)
+  assert.equal(areAllWaitingSubagentsCovered([paneSubA, inProcSubB], coveredChild), false)
+  assert.equal(areAllWaitingSubagentsCovered([], coveredChild), false)
+
   // i18n key parity for all Mobile Workbench Batch 1 keys
   const requiredKeys = [
     'mobileWb.title',
@@ -73,7 +153,11 @@ const toDataUrl = (code) => `data:text/javascript;base64,${Buffer.from(code).toS
   }
 
   // CSS contracts
-  assert.match(appCss, /html\.kb-open \.tabbar\s*\{\s*display:\s*none !important;\s*\}/, 'app.css must hide .tabbar under html.kb-open on phones')
+  assert.match(
+    appCss,
+    /html\.kb-open:has\(input:focus,\s*textarea:focus,\s*\[contenteditable="true"\]:focus\)\s*\.tabbar\s*\{\s*display:\s*none !important;\s*\}/,
+    'app.css must hide .tabbar under html.kb-open when an input/textarea is focused on phones',
+  )
   assert.match(termCss, /@container convo-dock \(max-width:\s*380px\)[\s\S]*?\.composer-env-branch\s*\{[^}]*max-width:\s*112px;/s, 'terminal.css must truncate .composer-env-branch at 380px instead of hiding')
   assert.match(termCss, /@container convo-dock \(max-width:\s*290px\)[\s\S]*?\.composer-env-branch[\s\S]*?display:\s*none;/, 'terminal.css must defer hiding .composer-env-branch down to 290px')
   assert.match(sheetSrc, /mobile-wb-quota-top/, 'MobileWorkspaceSheet must place quota summary at the top above the fold')
@@ -667,6 +751,42 @@ async function runBrowserChecks() {
       await new Promise(r => setTimeout(r, 100));
       return after;
     })()`)
+    // P1-3 regression: persisted parentFolded must NOT block expanding .convo-list-bgcmd-badge
+    const foldedExpandCheck = await evalJson(`(async () => {
+      document.querySelector('.convo-bar-pick')?.click();
+      const deadline = performance.now() + 5000;
+      while (performance.now() < deadline) {
+        if (document.querySelector('.convo-picker .convo-list-bgcmd-badge')) break;
+        await new Promise(r => setTimeout(r, 30));
+      }
+      const parentBtn = document.querySelector('.convo-picker .convo-list-bgcmd-badge')?.closest('.convo-list-row');
+      const parentKey = parentBtn?.getAttribute('data-row') || '';
+      document.querySelector('.convo-picker .convo-picker-close')?.click();
+      await new Promise(r => setTimeout(r, 80));
+      if (!parentKey) return { parentKey: '', expandedCount: 0 };
+      localStorage.setItem('corral.convo.parentFold', JSON.stringify([parentKey]));
+      document.querySelector('.convo-bar-pick')?.click();
+      const d2 = performance.now() + 5000;
+      while (performance.now() < d2) {
+        if (document.querySelector('.convo-picker .convo-list-bgcmd-badge')) break;
+        await new Promise(r => setTimeout(r, 30));
+      }
+      const before = document.querySelectorAll('.convo-picker .convo-list-row.is-bg-cmd').length;
+      document.querySelector('.convo-picker .convo-list-bgcmd-badge')?.click();
+      await new Promise(r => setTimeout(r, 120));
+      const expandedCount = document.querySelectorAll('.convo-picker .convo-list-row.is-bg-cmd').length;
+      document.querySelector('.convo-picker .convo-picker-close')?.click();
+      localStorage.removeItem('corral.convo.parentFold');
+      await new Promise(r => setTimeout(r, 80));
+      return { parentKey, before, expandedCount };
+    })()`)
+    assert.ok(foldedExpandCheck.parentKey, 'must locate parent row key for persisted parentFold test')
+    assert.equal(foldedExpandCheck.before, 0, 'bg cmds start folded even when parent is in parentFolded')
+    assert.equal(
+      foldedExpandCheck.expandedCount,
+      6,
+      `tapping .convo-list-bgcmd-badge must expand all 6 cmds even when parent is in persisted parentFolded, got ${JSON.stringify(foldedExpandCheck)}`,
+    )
     assert.ok(pickerCheck.recentChips.length >= 3 && pickerCheck.recentChips.length <= 4, `Recent strip must show up to 4 peer chips, got ${JSON.stringify(pickerCheck.recentChips)}`)
     assert.equal(pickerCheck.recentChips.some((s) => s.includes('Mobile Workbench Refactor')), false, 'Recent strip must exclude current conversation')
     assert.equal(pickerCheck.bgCmdRowsBefore, 0, `bg shell commands must be folded by default in mobile picker, got ${pickerCheck.bgCmdRowsBefore}`)
@@ -700,11 +820,30 @@ async function runBrowserChecks() {
     assert.ok(m360.modelRight <= m360.sendLeft + 1 && m360.sendRight <= 360, `360px composer pills and send button must not overlap or clip: ${JSON.stringify(m360)}`)
 
     // ------------------------------------------------------------------------
-    // Scenario 5: 390x460 html.kb-open (soft keyboard open)
+    // Scenario 4b: 680x844 (<760px) intermediate phone/small-tablet alignment
+    // ------------------------------------------------------------------------
+    console.log('[mwb-b1] stage 5b: 680x844 (<760px) JSX & CSS alignment')
+    await setViewport(680, 844, false)
+    await new Promise((r) => setTimeout(r, 200))
+    const m680 = await evalJson(`(() => ({
+      overflowX: document.documentElement.scrollWidth - window.innerWidth,
+      hasViewToggle: Boolean(document.querySelector('.convo-bar-viewtoggle')),
+      hasViewSeg: Boolean(document.querySelector('.convo-viewseg')),
+      hasWbBtn: Boolean(document.querySelector('.convo-bar-wbsheet-btn')),
+      hasCardBtn: Boolean(document.querySelector('.convo-card-btn')),
+    }))()`)
+    assert.ok(m680.overflowX <= 1, `680px must have 0 horizontal overflow, got ${m680.overflowX}`)
+    assert.equal(m680.hasViewToggle, true, `680px (<760px) must render single .convo-bar-viewtoggle, got ${JSON.stringify(m680)}`)
+    assert.equal(m680.hasViewSeg, false, `680px (<760px) must not render desktop .convo-viewseg, got ${JSON.stringify(m680)}`)
+    assert.equal(m680.hasWbBtn, true, `680px (<760px) must render .convo-bar-wbsheet-btn, got ${JSON.stringify(m680)}`)
+    assert.equal(m680.hasCardBtn, false, `680px (<760px) must not render desktop .convo-card-btn, got ${JSON.stringify(m680)}`)
+
+    // ------------------------------------------------------------------------
+    // Scenario 5: 390x460 html.kb-open (soft keyboard open + composer focused)
     // ------------------------------------------------------------------------
     console.log('[mwb-b1] stage 6: 390x460 kb-open viewport budget')
     await setViewport(390, 460)
-    await evalJson(`document.documentElement.classList.add('kb-open')`)
+    await evalJson(`document.documentElement.classList.add('kb-open'); document.querySelector('.composer-input')?.focus()`)
     await new Promise((r) => setTimeout(r, 200))
     const mKb = await evalJson(`(() => {
       const disp = (sel) => {

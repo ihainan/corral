@@ -31,7 +31,6 @@ import {
 import { t } from '../i18n'
 import { usePrefs } from '../prefs'
 import { navigate } from '../router'
-import { CorraldConsentAlert } from './CorraldDialogs'
 import { useToast } from './ui'
 
 export const CorraldSideBannerContext = createContext<ReactNode>(null)
@@ -494,10 +493,24 @@ export function useCorraldHintController(active: boolean): {
       />
     ) : null
 
+  const [ConsentAlert, setConsentAlert] = useState<
+    null | typeof import('./CorraldDialogs')['CorraldConsentAlert']
+  >(null)
+  useEffect(() => {
+    if (!target || !status || ConsentAlert) return
+    let alive = true
+    void import('./CorraldDialogs').then((m) => {
+      if (alive) setConsentAlert(() => m.CorraldConsentAlert)
+    })
+    return () => {
+      alive = false
+    }
+  }, [target, status, ConsentAlert])
+
   const model = status ? corraldSectionModel(status) : null
   const dialog =
-    target && status ? (
-      <CorraldConsentAlert
+    target && status && ConsentAlert ? (
+      <ConsentAlert
         hostName={target.hostName}
         status={status}
         progress={model?.mode === 'installing' ? model.progress : null}
