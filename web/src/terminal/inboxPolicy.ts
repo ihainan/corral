@@ -2,6 +2,7 @@ import type { GitLandedInfo } from '../api'
 import {
   cleanNonCommandTitle,
   extractProjectDirName,
+  isAutoWorkspaceSlugTitle,
   sanitizeAgentDisplayTitle,
   sanitizeDisplaySnippet,
 } from './displaySanitizer'
@@ -576,6 +577,62 @@ export function resolveAskDisplaySummary(
   return resolveWaitFallbackSummary(item.waitKind, translate)
 }
 
+export function formatInboxCardSourceLabel(sourceLabel: string | undefined): string {
+  const clean = (sourceLabel ?? '').trim()
+  if (!clean || clean === 'herdr:default') return ''
+  if (clean.startsWith('herdr:')) return clean.slice('herdr:'.length)
+  return clean
+}
+
+export function inboxDeliveryConversationKey(
+  d: Pick<
+    InboxDeliveryItem,
+    'itemKey' | 'hostId' | 'server' | 'pane' | 'agentSession' | 'instanceId' | 'outcomeKind' | 'eventKey' | 'pinnedCompleted'
+  >,
+): string {
+  if (d.pinnedCompleted) return `pinned:${d.itemKey}`
+  if (d.outcomeKind === 'abnormal_exit' || (d.eventKey ?? '').startsWith('exit:')) {
+    return `exit:${d.itemKey}`
+  }
+  const pane = (d.pane ?? '').trim()
+  const agentSession = (d.agentSession ?? '').trim()
+  const instanceId = (d.instanceId ?? '').trim()
+  if (!pane && !agentSession && !instanceId) {
+    return `single:${d.itemKey}`
+  }
+  const ident = agentSession ? `s:${agentSession}` : `p:${instanceId}`
+  return `${d.hostId}\0${normalizeServerKey(d.server)}\0${pane}\0${ident}`
+}
+
+export function inboxItemConversationKey(item: InboxQueueItem): string {
+  if (item.kind === 'ask') return item.itemKey
+  return inboxDeliveryConversationKey(item)
+}
+
+function isNewerDelivery(candidate: InboxDeliveryItem, existing: InboxDeliveryItem): boolean {
+  if (candidate.createdAt !== existing.createdAt) return candidate.createdAt > existing.createdAt
+  // Prefer persisted server record over local transient on timestamp tie.
+  if (candidate.isLocalTransient !== existing.isLocalTransient) return !candidate.isLocalTransient
+  if (candidate.id !== existing.id) return candidate.id > existing.id
+  return candidate.itemKey.localeCompare(existing.itemKey) > 0
+}
+
+function dedupeDeliveriesByConversation(items: readonly InboxDeliveryItem[]): InboxDeliveryItem[] {
+  const bestByKey = new Map<string, InboxDeliveryItem>()
+  const order: string[] = []
+  for (const item of items) {
+    const convKey = inboxDeliveryConversationKey(item)
+    const prev = bestByKey.get(convKey)
+    if (!prev) {
+      bestByKey.set(convKey, item)
+      order.push(convKey)
+    } else if (isNewerDelivery(item, prev)) {
+      bestByKey.set(convKey, item)
+    }
+  }
+  return order.map((k) => bestByKey.get(k)!)
+}
+
 export function resolveDeliveryDisplaySummary(
   opts: {
     outcomeKind: InboxDeliveryOutcomeKind
@@ -604,6 +661,7 @@ export function resolveDeliveryDisplaySummary(
       if (loc && loc !== reasonKey) return loc
     }
   }
+  if (opts.outcomeKind === 'done') return ''
   return resolveOutcomeFallbackSummary(opts.outcomeKind, translate)
 }
 
@@ -1048,10 +1106,14 @@ export function buildInboxV2Projection(
     const src = (d.source_label || (live ? defaultSourceLabel(live) : '') || d.server || '').trim()
     const gitLanded = liveMatch.isLive ? live?.gitLanded : undefined
     const effCwd = d.cwd || live?.cwd || ''
+    const dTitle = cleanNonCommandTitle(d.title)
+    const lTitle = cleanNonCommandTitle(live?.title)
     const cleanTitle =
-      cleanNonCommandTitle(d.title) ||
-      cleanNonCommandTitle(live?.title) ||
+      (dTitle && !isAutoWorkspaceSlugTitle(dTitle, effCwd) ? dTitle : '') ||
+      (lTitle && !isAutoWorkspaceSlugTitle(lTitle, effCwd) ? lTitle : '') ||
       extractProjectDirName(effCwd) ||
+      dTitle ||
+      lTitle ||
       d.pane
     return {
       kind: 'delivery',
@@ -1190,7 +1252,16 @@ export function buildInboxV2Projection(
     })
   }
 
-  pendingDeliveries.sort((a, b) => {
+  const dedupedPending = dedupeDeliveriesByConversation(pendingDeliveries)
+  const activePendingConvKeys = new Set<string>()
+  for (const d of dedupedPending) {
+    if (!d.pinnedCompleted) activePendingConvKeys.add(inboxDeliveryConversationKey(d))
+  }
+  const dedupedSnoozed = dedupeDeliveriesByConversation(snoozedDeliveries).filter(
+    (d) => !activePendingConvKeys.has(inboxDeliveryConversationKey(d)),
+  )
+
+  dedupedPending.sort((a, b) => {
     const ra = a.outcomeKind === 'done' ? 1 : 0
     const rb = b.outcomeKind === 'done' ? 1 : 0
     if (ra !== rb) return ra - rb
@@ -1198,7 +1269,7 @@ export function buildInboxV2Projection(
     if (a.id !== b.id) return b.id - a.id
     return a.itemKey.localeCompare(b.itemKey)
   })
-  snoozedDeliveries.sort((a, b) => {
+  dedupedSnoozed.sort((a, b) => {
     if (a.snoozedUntil !== b.snoozedUntil) return a.snoozedUntil - b.snoozedUntil
     if (a.createdAt !== b.createdAt) return b.createdAt - a.createdAt
     return b.id - a.id
@@ -1208,21 +1279,21 @@ export function buildInboxV2Projection(
     return b.id - a.id
   })
 
-  const pendingDeliveryCount = pendingDeliveries.filter((d) => !d.pinnedCompleted).length
+  const pendingDeliveryCount = dedupedPending.filter((d) => !d.pinnedCompleted).length
   const askCount = asks.length
 
   return {
     asks,
-    pendingDeliveries,
-    snoozedDeliveries,
+    pendingDeliveries: dedupedPending,
+    snoozedDeliveries: dedupedSnoozed,
     recentDeliveries,
     askCount,
     pendingDeliveryCount,
-    snoozedCount: snoozedDeliveries.length,
+    snoozedCount: dedupedSnoozed.length,
     recentCount: recentDeliveries.length,
     pendingTotal: askCount + pendingDeliveryCount,
     hasUrgentAsks: askCount > 0,
-    nextSnoozeWakeMs: nextSnoozeExpiryDelayMs(snoozedDeliveries, nowMs),
+    nextSnoozeWakeMs: nextSnoozeExpiryDelayMs(dedupedSnoozed, nowMs),
   }
 }
 
@@ -1514,10 +1585,19 @@ export function resolveVisibleInboxSelection(opts: {
   openedItemKey: string | null
   navigableKeys: readonly string[]
   isSplitLayout: boolean
+  openedConversationKey?: string | null
+  navigableConversationKeys?: ReadonlyMap<string, string>
 }): { nextKey: string | null; closeDrill: boolean } {
-  const { openedItemKey, navigableKeys, isSplitLayout } = opts
+  const { openedItemKey, navigableKeys, isSplitLayout, openedConversationKey, navigableConversationKeys } = opts
   if (openedItemKey && navigableKeys.includes(openedItemKey)) {
     return { nextKey: openedItemKey, closeDrill: false }
+  }
+  if (openedConversationKey && navigableConversationKeys) {
+    for (const key of navigableKeys) {
+      if (navigableConversationKeys.get(key) === openedConversationKey) {
+        return { nextKey: key, closeDrill: false }
+      }
+    }
   }
   if (isSplitLayout) {
     return { nextKey: navigableKeys[0] ?? null, closeDrill: false }
@@ -1672,6 +1752,7 @@ export type InboxShortcutAction =
   | { action: 'ignore' }
   | { action: 'move'; delta: 1 | -1 }
   | { action: 'mark_done' }
+  | { action: 'focus_reply' }
   | { action: 'toggle_read' }
   | { action: 'open_snooze' }
   | { action: 'reopen' }
@@ -1739,9 +1820,13 @@ export function resolveInboxShortcut(
       : { action: 'ignore' }
   }
   if (low === 'r') {
-    return ctx.tab === 'recent' && ctx.selectedKind === 'delivery'
-      ? { action: 'reopen' }
-      : { action: 'ignore' }
+    if (ctx.tab === 'recent' && ctx.selectedKind === 'delivery') {
+      return { action: 'reopen' }
+    }
+    if (ctx.tab === 'pending' && ctx.selectedKind === 'delivery' && !ctx.selectedPinnedCompleted) {
+      return { action: 'focus_reply' }
+    }
+    return { action: 'ignore' }
   }
   return { action: 'ignore' }
 }

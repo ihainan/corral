@@ -1,8 +1,10 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -10,11 +12,13 @@ import (
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
+	"golang.org/x/crypto/ssh"
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
+	"github.com/ihainan/corral/internal/testutil"
 )
 
 func createTestHostForInboxV2(t *testing.T, cli *client, name string) int64 {
@@ -528,38 +532,40 @@ func TestInboxV2SeenOnlySetsReadAtAndDoesNotClearNextRound(t *testing.T) {
 	raw2, _ := json.Marshal(rs.withSeen(sum2))
 	sess.PublishMeta(raw2)
 
-	// Record round N+1 delivery as well.
+	// Record round N+1 delivery: supersedes round N in-place (preserving ID,
+	// bumping version, resetting read_at=0, updating turn_mark to term1#12).
 	h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
 		OwnerID: uid, HostID: hostID, Server: srvKey, SourceLabel: "herdr:default", SourceKind: "herdr", AllowBaseline: true,
 		Workspaces: sum2.Workspaces, RawMarkByPane: map[string]string{"p1": "term1#12"},
 	})
 
-	// Archiving round N (turn_mark = "term1#10") MUST NOT mark round N+1 ("term1#12") as seen in live seenRounds!
+	// Stale client trying to archive round N (old d1.Version) gets skipped_conflict
+	// and MUST NOT mark round N+1 ("term1#12") as seen in live seenRounds!
 	respN := alice.do("POST", "/api/inbox/deliveries/update", map[string]any{
 		"action": "mark_done",
 		"items":  []map[string]any{{"id": d1.ID, "expected_version": d1.Version}},
 	})
-	mustStatus(t, respN, http.StatusOK, "mark_done round N")
+	mustStatus(t, respN, http.StatusOK, "stale mark_done round N")
+	var respNBody inboxDeliveryUpdateResp
+	_ = json.Unmarshal([]byte(respN.Body), &respNBody)
+	if len(respNBody.SkippedConflict) != 1 || respNBody.SkippedConflict[0] != d1.ID {
+		t.Fatalf("expected stale version after supersede to return skipped_conflict=[%d], got %+v", d1.ID, respNBody)
+	}
 
 	projAfterN := rs.withSeen(sum2)
 	if projAfterN.Workspaces[0].Agents[0].Status != herdr.StatusDone {
-		t.Fatalf("archiving round N MUST NOT clear round N+1 green dot! got status=%q", projAfterN.Workspaces[0].Agents[0].Status)
+		t.Fatalf("stale archive of round N MUST NOT clear round N+1 green dot! got status=%q", projAfterN.Workspaces[0].Agents[0].Status)
 	}
 
-	// Verify round N+1 delivery is still pending and unread.
+	// Verify the single superseded delivery has round N+1 turn_mark, same ID, pending & unread.
 	list2, counts2, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 100)
-	if counts2.PendingDeliveries != 1 || counts2.RecentDone != 1 {
-		t.Fatalf("expected 1 pending (N+1) and 1 done (N), got counts=%+v", counts2)
+	if counts2.PendingDeliveries != 1 || counts2.RecentDone != 0 || len(list2) != 1 {
+		t.Fatalf("expected 1 superseded pending delivery (N+1) and 0 done, got counts=%+v list=%+v", counts2, list2)
 	}
 	wantMark2 := opaqueTurnMark("term1#12")
-	var d2 store.InboxDelivery
-	for _, d := range list2 {
-		if d.TurnMark == wantMark2 {
-			d2 = d
-		}
-	}
-	if d2.ID == 0 || d2.ReadAt != 0 || d2.State != store.InboxDeliveryStatePending {
-		t.Fatalf("round N+1 delivery should remain pending & unread, got %+v", d2)
+	d2 := list2[0]
+	if d2.ID != d1.ID || d2.TurnMark != wantMark2 || d2.ReadAt != 0 || d2.State != store.InboxDeliveryStatePending || d2.Version <= d1.Version {
+		t.Fatalf("round N+1 delivery should supersede in-place as pending & unread, got %+v", d2)
 	}
 }
 
@@ -731,25 +737,25 @@ func TestInboxV2SnoozeRulesAndAutoWake(t *testing.T) {
 		t.Fatalf("expected p-rl to remain snoozed, got %+v", byID[rRL.ID])
 	}
 
-	// 4. New delivery on a snoozed pane MUST NOT forcibly wake the earlier
-	//    user-snoozed delivery; it stays snoozed until expiry or live blocked.
+	// 4. New done delivery on a snoozed conversation supersedes in-place while
+	//    respecting active snooze (stays snoozed until expiry, live blocked, or failure).
 	rWakeByNew, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
 		HostID: hostID, ScopeKey: srvKey + "\x00p-rl", EventKey: "ev-rl-2", Status: "done", AllowBaselineCreate: true, NowMs: curNow.Add(time.Minute).UnixMilli(),
 		Delivery: store.InboxDelivery{Server: srvKey, Pane: "p-rl", OutcomeKind: store.InboxOutcomeDone},
 	})
-	if err != nil || !rWakeByNew.Created || rWakeByNew.WokeSnoozed {
-		t.Fatalf("expected new delivery on snoozed pane to be created without waking older snoozed delivery, got %+v err=%v", rWakeByNew, err)
+	if err != nil || !rWakeByNew.Created || rWakeByNew.WokeSnoozed || rWakeByNew.ID != rRL.ID {
+		t.Fatalf("expected new done delivery on snoozed pane to supersede in-place without waking snooze, got %+v err=%v", rWakeByNew, err)
 	}
 	byID2, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rRL.ID})
-	if byID2[rRL.ID].State != store.InboxDeliveryStateSnoozed || byID2[rRL.ID].SnoozedUntil != until3d {
-		t.Fatalf("expected older snoozed delivery to stay snoozed until expiry, got %+v", byID2[rRL.ID])
+	if byID2[rRL.ID].State != store.InboxDeliveryStateSnoozed || byID2[rRL.ID].SnoozedUntil != until3d || byID2[rRL.ID].EventKey != "ev-rl-2" {
+		t.Fatalf("expected superseded snoozed delivery to stay snoozed until expiry, got %+v", byID2[rRL.ID])
 	}
 	_, countsBeforeExp, err := h.store.ListUserInboxDeliveries(ctx, uid, curNow.Add(2*time.Minute).UnixMilli(), 100)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if countsBeforeExp.PendingDeliveries != 3 || countsBeforeExp.SnoozedDeliveries != 1 {
-		t.Fatalf("expected pending=3 snoozed=1 before expiry, got counts=%+v", countsBeforeExp)
+	if countsBeforeExp.PendingDeliveries != 2 || countsBeforeExp.SnoozedDeliveries != 1 {
+		t.Fatalf("expected pending=2 snoozed=1 before expiry, got counts=%+v", countsBeforeExp)
 	}
 
 	// 5. Advancing clock 4 days past snoozed_until auto-wakes p-rl on GET /api/inbox/state!
@@ -758,8 +764,8 @@ func TestInboxV2SnoozeRulesAndAutoWake(t *testing.T) {
 	mustStatus(t, stResp, http.StatusOK, "GET /api/inbox/state after expiry")
 	var stBody inboxStateV2Resp
 	_ = json.Unmarshal([]byte(stResp.Body), &stBody)
-	if stBody.Counts.SnoozedDeliveries != 0 || stBody.Counts.PendingDeliveries != 4 {
-		t.Fatalf("expected expired snooze auto-woken to pending=4 snoozed=0, got counts=%+v", stBody.Counts)
+	if stBody.Counts.SnoozedDeliveries != 0 || stBody.Counts.PendingDeliveries != 3 {
+		t.Fatalf("expected expired snooze auto-woken to pending=3 snoozed=0, got counts=%+v", stBody.Counts)
 	}
 	byID3, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rRL.ID})
 	if byID3[rRL.ID].State != store.InboxDeliveryStatePending || byID3[rRL.ID].SnoozedUntil != 0 {
@@ -949,25 +955,41 @@ func TestInboxV2FailClosedSyncDoesNotClearNextRoundWithoutCodexMark(t *testing.T
 	}
 
 	deliveries, _, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 100)
-	var d1 store.InboxDelivery
-	for _, d := range deliveries {
-		if d.TurnMark == "seq:1" {
-			d1 = d
-		}
+	if len(deliveries) != 1 || deliveries[0].TurnMark != "seq:2" || deliveries[0].Version != 2 {
+		t.Fatalf("expected single superseded seq:2 delivery at version=2, got %+v", deliveries)
 	}
-	if d1.ID == 0 {
-		t.Fatalf("expected seq:1 delivery in store, got %+v", deliveries)
-	}
+	dCur := deliveries[0]
 
-	// Archiving round 1 (seq:1) while live pane is at round 2 (seq:2) MUST NOT clear round 2 green dot!
-	resp := alice.do("POST", "/api/inbox/deliveries/update", map[string]any{
+	// 1. Stale client archiving round 1 (version=1) while live pane is at round 2 (seq:2, version=2)
+	//    gets skipped_conflict and MUST NOT clear round 2 green dot!
+	respStale := alice.do("POST", "/api/inbox/deliveries/update", map[string]any{
 		"action": "mark_done",
-		"items":  []map[string]any{{"id": d1.ID, "expected_version": d1.Version}},
+		"items":  []map[string]any{{"id": dCur.ID, "expected_version": int64(1)}},
 	})
-	mustStatus(t, resp, http.StatusOK, "mark_done seq:1")
+	mustStatus(t, respStale, http.StatusOK, "stale mark_done version 1")
 	proj := rs.withSeen(sumD2)
 	if proj.Workspaces[0].Agents[0].Status != herdr.StatusDone {
-		t.Fatalf("archiving seq:1 MUST NOT clear seq:2 live green dot; got %q", proj.Workspaces[0].Agents[0].Status)
+		t.Fatalf("stale archive MUST NOT clear seq:2 live green dot; got %q", proj.Workspaces[0].Agents[0].Status)
+	}
+
+	// 2. Archiving a distinct older session's delivery (seq:1) on the same pane
+	//    while live pane is at round 2 (seq:2) ALSO MUST NOT clear seq:2 green dot!
+	rOther, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srvKey + "\x00p1:s0", EventKey: "herdr:" + srvKey + ":p1:s0:seq1",
+		Status: "done", AllowBaselineCreate: true,
+		Delivery: store.InboxDelivery{Server: srvKey, Pane: "p1", TurnMark: "seq:1", AgentSession: "s0", OutcomeKind: store.InboxOutcomeDone},
+	})
+	if err != nil || !rOther.Created {
+		t.Fatalf("seed distinct session seq:1: %+v %v", rOther, err)
+	}
+	resp := alice.do("POST", "/api/inbox/deliveries/update", map[string]any{
+		"action": "mark_done",
+		"items":  []map[string]any{{"id": rOther.ID, "expected_version": int64(1)}},
+	})
+	mustStatus(t, resp, http.StatusOK, "mark_done distinct session seq:1")
+	proj2 := rs.withSeen(sumD2)
+	if proj2.Workspaces[0].Agents[0].Status != herdr.StatusDone {
+		t.Fatalf("archiving seq:1 MUST NOT clear seq:2 live green dot; got %q", proj2.Workspaces[0].Agents[0].Status)
 	}
 }
 
@@ -992,13 +1014,14 @@ func TestInboxV2LegacyMarkOutcomesReadDoesNotSweepOlderTurns(t *testing.T) {
 	srvKey := obs.Info().InboxServerKey
 
 	baseMs := time.Now().Add(-5 * time.Minute).UnixMilli()
-	// Insert 3 pending turns on the same pane: one with empty turn_mark, one term1#2, one term1#3.
+	// Insert 3 pending deliveries from distinct sessions on the same pane: "", term1#2, and term1#3.
+	legSessions := []string{"s-old-1", "s-old-2", "s1"}
 	for i, tm := range []string{"", opaqueTurnMark("term1#2"), wantLegacyMark} {
 		_, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
 			HostID: hostID, ScopeKey: srvKey + "\x00p1", EventKey: fmt.Sprintf("ev-leg-%d", i+1),
 			Status: "done", AllowBaselineCreate: true, NowMs: baseMs + int64(i*1000),
 			Delivery: store.InboxDelivery{
-				Server: srvKey, Pane: "p1", TurnMark: tm, AgentSession: "s1",
+				Server: srvKey, Pane: "p1", TurnMark: tm, AgentSession: legSessions[i],
 				OutcomeKind: store.InboxOutcomeDone, CreatedAt: baseMs + int64(i*1000),
 			},
 		})
@@ -1462,17 +1485,12 @@ func TestInboxV2TmuxUnmarkedMultiRoundAndDualObserverDedup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if counts.PendingDeliveries != 2 || len(deliveries) != 2 {
-		t.Fatalf("expected exactly 2 deliveries (seq:1 and seq:2), got counts=%+v deliveries=%+v", counts, deliveries)
+	if counts.PendingDeliveries != 1 || len(deliveries) != 1 {
+		t.Fatalf("expected 1 superseded delivery (seq:2) for same conversation, got counts=%+v deliveries=%+v", counts, deliveries)
 	}
-	wantKeys := map[string]bool{
-		"tmux:" + srvKey + ":%1:seq1": true,
-		"tmux:" + srvKey + ":%1:seq2": true,
-	}
-	for _, d := range deliveries {
-		if !wantKeys[d.EventKey] {
-			t.Fatalf("unexpected unmarked tmux event_key %q (want watcher-independent prefix)", d.EventKey)
-		}
+	wantKey2 := "tmux:" + srvKey + ":%1:seq2"
+	if deliveries[0].EventKey != wantKey2 || deliveries[0].TurnMark != "seq:2" || deliveries[0].Version != 2 {
+		t.Fatalf("expected superseded seq:2 delivery with watcher-independent event_key %q and version=2, got %+v", wantKey2, deliveries[0])
 	}
 }
 
@@ -1554,10 +1572,10 @@ func TestInboxV2MergedAbnormalExitSeenUnreadBidirectionalSync(t *testing.T) {
 	ctx := t.Context()
 
 	const srv = "herdr:/run/herdr/ms.sock:default"
-	// Older completed failure from an earlier turn of the same instance (must NOT be touched!).
+	// Older failure from an earlier session on the same pane (must NOT be touched!).
 	rOld, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
 		HostID: hostID, ScopeKey: srv + "\x00p1", EventKey: "herdr:" + srv + ":p1:old1", Status: "failed", AllowBaselineCreate: true,
-		Delivery: store.InboxDelivery{Server: srv, Pane: "p1", TurnMark: opaqueTurnMark("old1"), InstanceID: "inst-merge-sync", AgentSession: "s1", OutcomeKind: store.InboxOutcomeFailed},
+		Delivery: store.InboxDelivery{Server: srv, Pane: "p1", TurnMark: opaqueTurnMark("old1"), InstanceID: "inst-merge-sync", AgentSession: "s0", OutcomeKind: store.InboxOutcomeFailed},
 	})
 	if err != nil || !rOld.Created {
 		t.Fatalf("create old fail: %+v %v", rOld, err)
@@ -1681,13 +1699,13 @@ func TestInboxV2LegacyMarkOutcomesReadEmptyMarkRetryIdempotent(t *testing.T) {
 
 	const srv = "herdr:/run/herdr/offline.sock:default"
 	baseMs := time.Now().Add(-5 * time.Minute).UnixMilli()
-	// Host has NO live observed session (offline) and 3 historical pending deliveries on p1.
+	// Host has NO live observed session (offline) and 3 historical pending deliveries from distinct instances on p1.
 	for i := 1; i <= 3; i++ {
 		_, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
 			HostID: hostID, ScopeKey: srv + "\x00p1", EventKey: fmt.Sprintf("ev-retry-%d", i),
 			Status: "done", AllowBaselineCreate: true, NowMs: baseMs + int64(i*1000),
 			Delivery: store.InboxDelivery{
-				Server: srv, Pane: "p1", TurnMark: fmt.Sprintf("seq:%d", i), AgentSession: "s1",
+				Server: srv, Pane: "p1", TurnMark: fmt.Sprintf("seq:%d", i), InstanceID: fmt.Sprintf("inst-retry-%d", i),
 				OutcomeKind: store.InboxOutcomeDone, CreatedAt: baseMs + int64(i*1000),
 			},
 		})
@@ -1780,16 +1798,16 @@ func TestInboxV2R3SeenDoesNotSkipReadLatestTurnToMarkOlderTurn(t *testing.T) {
 	baseMs := h.store.Now().UnixMilli() - 10_000
 	r2, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
 		HostID: hostID, ScopeKey: srv + "\x00%1", EventKey: "tmux:" + srv + ":%1:seq2", Status: "done", AllowBaselineCreate: true, NowMs: baseMs,
-		Delivery: store.InboxDelivery{Server: srv, Pane: "%1", TurnMark: "seq:2", AgentSession: "s1", OutcomeKind: store.InboxOutcomeDone, CreatedAt: baseMs},
+		Delivery: store.InboxDelivery{Server: srv, Pane: "%1", TurnMark: "seq:2", InstanceID: "inst-old", OutcomeKind: store.InboxOutcomeDone, CreatedAt: baseMs},
 	})
 	if err != nil || !r2.Created {
 		t.Fatalf("create seq:2: %+v %v", r2, err)
 	}
-	// Advance watermark through working -> done for seq:3.
+	// Advance watermark through working -> done for seq:3 (new instance/session on same pane).
 	_, _, _, _ = h.store.ObserveInboxScopeStatus(ctx, uid, hostID, srv+"\x00%1", herdr.StatusWorking, baseMs+1000)
 	r3, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
 		HostID: hostID, ScopeKey: srv + "\x00%1", EventKey: "", EventKeyPrefix: "tmux:" + srv + ":%1", Status: "done", AllowBaselineCreate: true, NowMs: baseMs + 2000,
-		Delivery: store.InboxDelivery{Server: srv, Pane: "%1", AgentSession: "s1", OutcomeKind: store.InboxOutcomeDone, CreatedAt: baseMs + 2000},
+		Delivery: store.InboxDelivery{Server: srv, Pane: "%1", AgentSession: "s1", InstanceID: "inst-new", OutcomeKind: store.InboxOutcomeDone, CreatedAt: baseMs + 2000},
 	})
 	if err != nil || !r3.Created {
 		t.Fatalf("create seq:3: %+v %v", r3, err)
@@ -1828,7 +1846,7 @@ func TestInboxV2R3LegacyMarkOutcomesReadSameBatchDedup(t *testing.T) {
 			HostID: hostID, ScopeKey: srv + "\x00p1", EventKey: fmt.Sprintf("ev-bdup-%d", i),
 			Status: "done", AllowBaselineCreate: true, NowMs: baseMs + int64(i*1000),
 			Delivery: store.InboxDelivery{
-				Server: srv, Pane: "p1", TurnMark: fmt.Sprintf("seq:%d", i), AgentSession: "s1",
+				Server: srv, Pane: "p1", TurnMark: fmt.Sprintf("seq:%d", i), InstanceID: fmt.Sprintf("inst-bdup-%d", i),
 				OutcomeKind: store.InboxOutcomeDone, CreatedAt: baseMs + int64(i*1000),
 			},
 		})
@@ -1962,29 +1980,20 @@ func TestInboxV2FocusedPaneWorkingToIdleRecordsDeliveries(t *testing.T) {
 	pIdle2 := herdr.Pane{ID: "w1:p1", Agent: "agy", AgentStatus: herdr.StatusIdle, AgentSession: sessInfo, TerminalID: "term_fg", StateSeq: 12, Title: "Round 2"}
 	runStep(pIdle2, false, &herdr.Transition{Pane: pIdle2, From: herdr.StatusWorking, To: herdr.StatusIdle})
 
-	wantM1 := opaqueTurnMark("term_fg#10")
 	wantM2 := opaqueTurnMark("term_fg#12")
 	listMid, countsMid, err := h.store.ListUserInboxDeliveries(ctx, uid, 0, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if countsMid.PendingDeliveries != 2 || len(listMid) != 2 {
-		t.Fatalf("expected 2 pending deliveries right after round 2, got counts=%+v list=%+v", countsMid, listMid)
+	if countsMid.PendingDeliveries != 1 || len(listMid) != 1 {
+		t.Fatalf("expected 1 superseded pending delivery right after round 2, got counts=%+v list=%+v", countsMid, listMid)
 	}
-	byMarkMid := map[string]store.InboxDelivery{}
-	for _, d := range listMid {
-		byMarkMid[d.TurnMark] = d
-	}
-	if byMarkMid[wantM1].ID == 0 || byMarkMid[wantM1].ReadAt != 0 || byMarkMid[wantM1].State != store.InboxDeliveryStatePending {
-		t.Fatalf("expected unwatched round 1 pending & unread, got %+v", byMarkMid[wantM1])
-	}
-	if byMarkMid[wantM2].ID == 0 || byMarkMid[wantM2].ReadAt <= 0 || byMarkMid[wantM2].State != store.InboxDeliveryStatePending {
-		t.Fatalf("expected watched round 2 pending with read_at > 0 before next turn, got %+v", byMarkMid[wantM2])
+	if listMid[0].TurnMark != wantM2 || listMid[0].ReadAt <= 0 || listMid[0].State != store.InboxDeliveryStatePending || listMid[0].Version < 2 {
+		t.Fatalf("expected watched round 2 superseded in-place as pending with read_at > 0, got %+v", listMid[0])
 	}
 
-	// 4. Round 3: working -> idle with Interrupted=true -> MUST NOT create a 3rd delivery!
-	//    Entering working auto-completes the already-read watched round 2 (P1.3),
-	//    while leaving unread round 1 pending.
+	// 4. Round 3: working -> idle with Interrupted=true -> MUST NOT create a new delivery!
+	//    Entering working auto-completes the already-read watched round 2.
 	pWork3 := herdr.Pane{ID: "w1:p1", Agent: "agy", AgentStatus: herdr.StatusWorking, AgentSession: sessInfo, TerminalID: "term_fg", StateSeq: 13}
 	runStep(pWork3, false, &herdr.Transition{Pane: pWork3, From: herdr.StatusIdle, To: herdr.StatusWorking})
 	pInt3 := herdr.Pane{ID: "w1:p1", Agent: "agy", AgentStatus: herdr.StatusIdle, AgentSession: sessInfo, TerminalID: "term_fg", StateSeq: 14, Title: "Interrupted"}
@@ -1994,18 +2003,11 @@ func TestInboxV2FocusedPaneWorkingToIdleRecordsDeliveries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if counts.PendingDeliveries != 1 || counts.RecentDone != 1 || len(list) != 2 {
-		t.Fatalf("expected 1 pending (unread round 1) and 1 done (watched round 2 auto-completed on round 3 working), got counts=%+v list=%+v", counts, list)
+	if counts.PendingDeliveries != 0 || counts.RecentDone != 1 || len(list) != 1 {
+		t.Fatalf("expected 0 pending and 1 done (watched round 2 auto-completed on round 3 working, interrupted round 3 ignored), got counts=%+v list=%+v", counts, list)
 	}
-	byMark := map[string]store.InboxDelivery{}
-	for _, d := range list {
-		byMark[d.TurnMark] = d
-	}
-	if byMark[wantM1].ID == 0 || byMark[wantM1].ReadAt != 0 || byMark[wantM1].State != store.InboxDeliveryStatePending {
-		t.Fatalf("expected unwatched round 1 still pending & unread, got %+v", byMark[wantM1])
-	}
-	if byMark[wantM2].ID == 0 || byMark[wantM2].ReadAt <= 0 || byMark[wantM2].State != store.InboxDeliveryStateDone {
-		t.Fatalf("expected watched round 2 auto-completed to done on next working turn, got %+v", byMark[wantM2])
+	if list[0].TurnMark != wantM2 || list[0].ReadAt <= 0 || list[0].State != store.InboxDeliveryStateDone {
+		t.Fatalf("expected watched round 2 auto-completed to done on next working turn, got %+v", list[0])
 	}
 }
 
@@ -2212,17 +2214,17 @@ func TestInboxV2AutoCompletePendingDeliveriesOnContinue(t *testing.T) {
 	srvKey := sess.Info().InboxServerKey
 	nowMs := h.store.Now().UnixMilli()
 
-	// Seed 4 pending deliveries on pane p1:
-	//  - dRead: session s1, done, read_at > 0 -> SHOULD auto-complete on working (requireRead=true)
-	//  - dUnread: session s1, done, read_at == 0 -> MUST stay pending on working (requireRead=true)
-	//  - dCrash: session s1, abnormal_exit, read_at > 0 -> MUST NEVER auto-complete
-	//  - dOtherSess: session s2, done, read_at > 0 -> MUST NOT be touched by s1
-	mk := func(ev, agSess, outcome string, read bool) int64 {
+	// Seed 4 pending deliveries across p1 and p2:
+	//  - dRead: pane p1, session s1, done, read_at > 0 -> SHOULD auto-complete on working (requireRead=true)
+	//  - dUnread: pane p2, session s1, done, read_at == 0 -> MUST stay pending on working (requireRead=true)
+	//  - dCrash: pane p1, session s1, abnormal_exit, read_at > 0 -> MUST NEVER auto-complete
+	//  - dOtherSess: pane p1, session s2, done, read_at > 0 -> MUST NOT be touched by s1
+	mk := func(pane, ev, agSess, outcome string, read bool) int64 {
 		r, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
-			HostID: hostID, ScopeKey: srvKey + "\x00p1:" + ev, EventKey: ev,
+			HostID: hostID, ScopeKey: srvKey + "\x00" + pane + ":" + ev, EventKey: ev,
 			Status: "done", AllowBaselineCreate: true, NowMs: nowMs,
 			Delivery: store.InboxDelivery{
-				Server: srvKey, Pane: "p1", AgentSession: agSess,
+				Server: srvKey, Pane: pane, AgentSession: agSess,
 				OutcomeKind: outcome, Title: ev, CreatedAt: nowMs,
 			},
 		})
@@ -2237,19 +2239,22 @@ func TestInboxV2AutoCompletePendingDeliveriesOnContinue(t *testing.T) {
 		}
 		return r.ID
 	}
-	idRead := mk("ev-cont-read", "s1", store.InboxOutcomeDone, true)
-	idUnread := mk("ev-cont-unread", "s1", store.InboxOutcomeDone, false)
-	idCrash := mk("ev-cont-crash", "s1", store.InboxOutcomeAbnormalExit, true)
-	idOther := mk("ev-cont-other", "s2", store.InboxOutcomeDone, true)
+	idRead := mk("p1", "ev-cont-read", "s1", store.InboxOutcomeDone, true)
+	idUnread := mk("p2", "ev-cont-unread", "s1", store.InboxOutcomeDone, false)
+	idCrash := mk("p1", "ev-cont-crash", "s1", store.InboxOutcomeAbnormalExit, true)
+	idOther := mk("p1", "ev-cont-other", "s2", store.InboxOutcomeDone, true)
 
-	// 1. External/CLI working turn transition on session s1 (requireRead=true):
+	// 1. External/CLI working turn transition on p1 & p2 (session s1, requireRead=true):
 	//    auto-completes ONLY idRead; keeps idUnread, idCrash, and idOther pending!
 	h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
 		OwnerID: uid, HostID: hostID, Server: srvKey, SourceLabel: "herdr:default", SourceKind: "herdr",
 		AllowBaseline: true, NowMs: nowMs + 1000,
 		Workspaces: []herdrWorkspace{{
 			ID: "w1", Label: "repo",
-			Agents: []herdrAgent{{PaneID: "p1", Agent: "claude", Status: herdr.StatusWorking, Session: "s1"}},
+			Agents: []herdrAgent{
+				{PaneID: "p1", Agent: "claude", Status: herdr.StatusWorking, Session: "s1"},
+				{PaneID: "p2", Agent: "claude", Status: herdr.StatusWorking, Session: "s1"},
+			},
 		}},
 	})
 	got1, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{idRead, idUnread, idCrash, idOther})
@@ -2266,7 +2271,7 @@ func TestInboxV2AutoCompletePendingDeliveriesOnContinue(t *testing.T) {
 		t.Fatalf("other session delivery must not be affected, got %+v", got1[idOther])
 	}
 
-	// 1b. P1-2: While the SAME working turn is still running, user opens idUnread
+	// 1b. P1-2: While the SAME working turn is still running on p2, user opens idUnread
 	//     (marking read_at > 0). Steady-state working heartbeats MUST NOT
 	//     auto-complete idUnread because watermark did NOT transition into working!
 	if _, err := h.store.UpdateUserInboxDeliveries(ctx, uid, "mark_read",
@@ -2278,7 +2283,7 @@ func TestInboxV2AutoCompletePendingDeliveriesOnContinue(t *testing.T) {
 		AllowBaseline: true, NowMs: nowMs + 1500,
 		Workspaces: []herdrWorkspace{{
 			ID: "w1", Label: "repo",
-			Agents: []herdrAgent{{PaneID: "p1", Agent: "claude", Status: herdr.StatusWorking, Session: "s1"}},
+			Agents: []herdrAgent{{PaneID: "p2", Agent: "claude", Status: herdr.StatusWorking, Session: "s1"}},
 		}},
 	})
 	gotSteady, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{idUnread})
@@ -2288,30 +2293,33 @@ func TestInboxV2AutoCompletePendingDeliveriesOnContinue(t *testing.T) {
 
 	// 1c. P1-1: Empty / NO_SESSION continue on the same pane MUST NOT sweep rows
 	//     owned by named session s1, and maxCreatedAt MUST protect newer rows.
-	if nEmpty := h.srv.autoCompleteDeliveriesOnUserContinue(ctx, sess, "p1", "", false, nowMs+2000); nEmpty != 0 {
+	if nEmpty := h.srv.autoCompleteDeliveriesOnUserContinue(ctx, sess, "p2", "", false, nowMs+2000); nEmpty != 0 {
 		t.Fatalf("empty agentSession must not auto-complete named session s1, got n=%d", nEmpty)
 	}
-	if nNoSess := h.srv.autoCompleteDeliveriesOnUserContinue(ctx, sess, "p1", "NO_SESSION", false, nowMs+2000); nNoSess != 0 {
+	if nNoSess := h.srv.autoCompleteDeliveriesOnUserContinue(ctx, sess, "p2", "NO_SESSION", false, nowMs+2000); nNoSess != 0 {
 		t.Fatalf("NO_SESSION must not auto-complete named session s1, got n=%d", nNoSess)
 	}
-	if nBefore := h.srv.autoCompleteDeliveriesOnUserContinue(ctx, sess, "p1", "s1", false, nowMs-1); nBefore != 0 {
+	if nBefore := h.srv.autoCompleteDeliveriesOnUserContinue(ctx, sess, "p2", "s1", false, nowMs-1); nBefore != 0 {
 		t.Fatalf("maxCreatedAt before row created_at must not sweep newer row, got n=%d", nBefore)
 	}
 
-	// 2. Direct user send in Corral UI (requireRead=false) for session s1:
-	//    immediately auto-completes idUnread of session s1 + broadcasts WS event,
-	//    while still preserving abnormal_exit idCrash and other session idOther!
+	// 2. Direct user send in Corral UI (requireRead=false) for session s1 on p2:
+	//    immediately auto-completes idUnread + broadcasts WS event,
+	//    while direct continue on p1 still preserves abnormal_exit idCrash and other session idOther!
 	ws, _, err := dialEventsWS(t, h, alice, h.ts.URL)
 	if err != nil {
 		t.Fatalf("dial ws: %v", err)
 	}
 	defer ws.Close(websocket.StatusNormalClosure, "")
 
-	n := h.srv.autoCompleteDeliveriesOnUserContinue(ctx, sess, "p1", "s1", false, nowMs+2000)
+	n := h.srv.autoCompleteDeliveriesOnUserContinue(ctx, sess, "p2", "s1", false, nowMs+2000)
 	if n != 1 {
 		t.Fatalf("expected autoCompleteDeliveriesOnUserContinue to complete 1 row (idUnread), got %d", n)
 	}
 	readWSInboxEvent(t, ws, "auto_done_on_continue")
+	if nP1 := h.srv.autoCompleteDeliveriesOnUserContinue(ctx, sess, "p1", "s1", false, nowMs+2000); nP1 != 0 {
+		t.Fatalf("direct user continue on p1 must not touch abnormal_exit or other session, got %d", nP1)
+	}
 
 	got2, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{idUnread, idCrash, idOther})
 	if got2[idUnread].State != store.InboxDeliveryStateDone || got2[idUnread].ReadAt <= 0 || got2[idUnread].DoneAt <= 0 {
@@ -2347,19 +2355,19 @@ func TestInboxV2UpdateAtomicOnlyOutcomeDoneAndEnrichedBroadcast(t *testing.T) {
 
 	rDone1, _ := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
 		HostID: hostID, ScopeKey: srvKey + "\x00p-ok:1", EventKey: "ev-at-1", Status: "done", AllowBaselineCreate: true, NowMs: nowMs,
-		Delivery: store.InboxDelivery{Server: srvKey, Pane: "p-ok", TurnMark: "tm1:1", OutcomeKind: store.InboxOutcomeDone, Title: "Done 1"},
+		Delivery: store.InboxDelivery{Server: srvKey, Pane: "p-ok", TurnMark: "tm1:1", AgentSession: "s-ok-1", OutcomeKind: store.InboxOutcomeDone, Title: "Done 1"},
 	})
 	rDone2, _ := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
 		HostID: hostID, ScopeKey: srvKey + "\x00p-ok:2", EventKey: "ev-at-2", Status: "done", AllowBaselineCreate: true, NowMs: nowMs,
-		Delivery: store.InboxDelivery{Server: srvKey, Pane: "p-ok", TurnMark: "tm1:2", OutcomeKind: store.InboxOutcomeDone, Title: "Done 2"},
+		Delivery: store.InboxDelivery{Server: srvKey, Pane: "p-ok", TurnMark: "tm1:2", AgentSession: "s-ok-2", OutcomeKind: store.InboxOutcomeDone, Title: "Done 2"},
 	})
 	rFail, _ := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
 		HostID: hostID, ScopeKey: srvKey + "\x00p-ok:3", EventKey: "ev-at-3", Status: "failed", AllowBaselineCreate: true, NowMs: nowMs,
-		Delivery: store.InboxDelivery{Server: srvKey, Pane: "p-ok", TurnMark: "tm1:3", OutcomeKind: store.InboxOutcomeFailed, Title: "Fail 1"},
+		Delivery: store.InboxDelivery{Server: srvKey, Pane: "p-ok", TurnMark: "tm1:3", AgentSession: "s-ok-3", OutcomeKind: store.InboxOutcomeFailed, Title: "Fail 1"},
 	})
 	rBlk, _ := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
 		HostID: hostID, ScopeKey: srvKey + "\x00p-blk:1", EventKey: "ev-at-4", Status: "done", AllowBaselineCreate: true, NowMs: nowMs,
-		Delivery: store.InboxDelivery{Server: srvKey, Pane: "p-blk", TurnMark: "tm1:4", OutcomeKind: store.InboxOutcomeDone, Title: "Blocked 1"},
+		Delivery: store.InboxDelivery{Server: srvKey, Pane: "p-blk", TurnMark: "tm1:4", AgentSession: "s-blk", OutcomeKind: store.InboxOutcomeDone, Title: "Blocked 1"},
 	})
 
 	// 1. only_outcome_done + atomic: rFail has outcome_kind='failed', so the entire batch
@@ -2800,5 +2808,104 @@ func TestInboxV2R3AsyncBackfillStrictCacheFreshnessAndEmptySessionGuard(t *testi
 	}
 	if !strings.Contains(byID[rFresh.ID].Summary, "Round 2 fresh reply accepted") {
 		t.Fatalf("fresh matching cache MUST backfill summary, got %+v", byID[rFresh.ID])
+	}
+}
+
+func TestInboxV3AutoWorkspaceSlugTitleCleaning(t *testing.T) {
+	if got := cleanInboxTitleCandidates("agy", "/home/alice/Projects/AI", "ai-zkipf"); got != "AI" {
+		t.Fatalf("expected ai-zkipf to fall back to AI, got %q", got)
+	}
+	if got := cleanInboxTitleCandidates("claude", "/home/alice/Projects/Corral", "corral-wbdrs"); got != "Corral" {
+		t.Fatalf("expected corral-wbdrs to fall back to Corral, got %q", got)
+	}
+	if got := cleanInboxTitleCandidates("claude", "/home/alice/Projects/api", "api-fixes"); got != "api-fixes" {
+		t.Fatalf("expected common dev word api-fixes preserved, got %q", got)
+	}
+	if got := inboxTitleForAgent(herdrAgent{Agent: "agy", Title: "corral-wbdrs", Cwd: "/home/alice/Projects/Corral"}, "corral-wbdrs"); got != "Corral" {
+		t.Fatalf("expected inboxTitleForAgent to clean workspace slug to Corral, got %q", got)
+	}
+}
+
+func TestInboxV3ApiConversationPostUnlockEnrichment(t *testing.T) {
+	sshSrv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
+	sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+		return func(ch ssh.Channel) {
+			defer ch.Close()
+			_, _ = io.Copy(io.Discard, ch)
+			if strings.Contains(cmd, "message_nodes") {
+				_, _ = ch.Write([]byte("{\"k\":\"s\",\"tip\":3}\n{\"k\":\"cur\",\"tip\":3}\n"))
+			}
+			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+		}
+	})
+	client, err := ssh.Dial("tcp", sshSrv.Addr.String(), &ssh.ClientConfig{
+		User:            "alice",
+		Auth:            []ssh.AuthMethod{ssh.Password("alice-pass")},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	h := newHarness(t)
+	admin := h.admin()
+	uid := h.userID(admin)
+	hostID := createTestHostForInboxV2(t, admin, "convo-enrich-box")
+	ctx := t.Context()
+
+	resv, err := h.terms.Reserve(uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := h.terms.Start(context.Background(), resv, uid, hostID, "convo-enrich-box", client, term.StartOptions{Cols: 80, Rows: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.SetPersistence("herdr")
+	sess.SetHerdrIdentity("/run/herdr/enrich.sock", "")
+	srvKey := sess.Info().InboxServerKey
+
+	const cwd = "/home/alice/Projects/AI"
+	nowMs := h.store.Now().UnixMilli()
+	rec, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srvKey + "\x00w1:p1", EventKey: "ev-convo-enr-1",
+		Status: "done", AllowBaselineCreate: true, NowMs: nowMs,
+		Delivery: store.InboxDelivery{
+			Server: srvKey, Pane: "w1:p1", TurnMark: "tm1:1",
+			Title: "ai-zkipf", Cwd: cwd, Summary: "",
+			OutcomeKind: store.InboxOutcomeDone, CreatedAt: nowMs,
+		},
+	})
+	if err != nil || !rec.Created {
+		t.Fatalf("seed delivery: %+v %v", rec, err)
+	}
+
+	d := convo.NewDevin()
+	d.Feed([]byte("{\"k\":\"u\",\"n\":1,\"id\":\"u1\",\"c\":\"优化 Inbox v3 渲染性能\"}\n{\"k\":\"a\",\"n\":2,\"id\":\"a1\",\"c\":\"已完成卡片去重并减少 DOM 重绘。\"}\n"))
+	st := h.srv.convos.get(sess.ID + "\x00w1:p1")
+	st.bind = &convoBind{Pane: "w1:p1", PID: 10, Start: 20, Session: "sess-devin-1", Agent: "devin", cwd: cwd}
+	st.agent, st.sid, st.log, st.parser = "devin", "sess-devin-1", "/tmp/devin.db", d
+	st.located, st.dvTip, st.size, st.pane = time.Now(), 3, 0, "w1:p1"
+	st.done()
+
+	ws, _, err := dialEventsWS(t, h, admin, h.ts.URL)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer ws.Close(websocket.StatusNormalClosure, "")
+
+	r := admin.do("GET", "/api/sessions/"+sess.ID+"/conversation?pane=w1:p1", nil)
+	mustStatus(t, r, http.StatusOK, "GET conversation triggers postUnlock enrichment")
+	readWSInboxEvent(t, ws, "delivery_enriched")
+
+	byID, err := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rec.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := byID[rec.ID]
+	if got.Title != "优化 Inbox v3 渲染性能" || got.Summary != "已完成卡片去重并减少 DOM 重绘。" || got.AgentSession != "sess-devin-1" || got.Version != 1 {
+		t.Fatalf("expected postUnlock enrichment of title/summary/session with version=1, got %+v", got)
 	}
 }

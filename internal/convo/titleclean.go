@@ -471,6 +471,52 @@ func FallbackTitleFromCwd(cwd string) string {
 	return base
 }
 
+var autoWorkspaceSlugDevWords = map[string]bool{
+	"fixes": true, "tests": true, "build": true, "debug": true, "clean": true,
+	"patch": true, "draft": true, "setup": true, "check": true, "tools": true,
+	"agent": true, "admin": true, "proxy": true, "panel": true, "modal": true,
+	"inbox": true, "theme": true, "types": true, "utils": true, "hooks": true,
+	"store": true, "views": true, "pages": true, "model": true, "bench": true,
+	"probe": true, "audit": true, "guard": true, "merge": true, "split": true,
+	"shell": true, "local": true, "cloud": true, "infra": true, "webui": true,
+	"stage": true, "alpha": true, "smoke": true, "login": true, "oauth": true,
+	"token": true, "cache": true, "queue": true, "route": true, "style": true,
+	"table": true, "chart": true, "image": true, "video": true, "audio": true,
+	"voice": true, "files": true, "hosts": true, "users": true, "roles": true,
+	"certs": true, "ports": true, "locks": true, "tasks": true, "notes": true,
+	"docs1": true, "phase": true,
+}
+
+// IsAutoWorkspaceSlugTitle reports whether title is a herdr auto-generated
+// workspace slug matching "<cwd-base>-<5 lowercase alnum>" (e.g. "ai-zkipf",
+// "corral-wbdrs"), while excluding common 5-letter English dev words so real
+// branch or topic names like "api-fixes" or "web-tests" are preserved.
+func IsAutoWorkspaceSlugTitle(title, cwd string) bool {
+	base := FallbackTitleFromCwd(cwd)
+	if base == "" {
+		return false
+	}
+	t := strings.TrimSpace(title)
+	if len(t) <= 6 || t[len(t)-6] != '-' {
+		return false
+	}
+	prefix := t[:len(t)-6]
+	suffix := t[len(t)-5:]
+	if !strings.EqualFold(prefix, base) {
+		return false
+	}
+	for i := 0; i < 5; i++ {
+		c := suffix[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	if autoWorkspaceSlugDevWords[suffix] {
+		return false
+	}
+	return true
+}
+
 // CleanTerminalAgentTitle cleans an agent pane's terminal OSC title by
 // stripping leading spinners/icons and agent brand prefixes (such as
 // "Antigravity CLI · ", "OC | ", "Claude Code - ", "Codex · ").

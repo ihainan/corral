@@ -220,6 +220,9 @@ func cleanInboxTitleCandidates(agent, cwd string, candidates ...string) string {
 			continue
 		}
 		if cleaned, isBare := convo.CleanTerminalAgentTitle(agent, cand); !isBare && cleaned != "" {
+			if convo.IsAutoWorkspaceSlugTitle(cleaned, cwd) {
+				continue
+			}
 			return truncate(cleaned, 120)
 		}
 	}
@@ -502,7 +505,7 @@ func (s *Server) recordInboxDeliveriesFromWorkspaces(in inboxDeliveryWorkspaceIn
 					return
 				}
 				cleaned, isBare := convo.CleanTerminalAgentTitle(ag.Agent, ag.ThreadTitle)
-				if isBare || cleaned == "" {
+				if isBare || cleaned == "" || convo.IsAutoWorkspaceSlugTitle(cleaned, ag.Cwd) {
 					return
 				}
 				if base := cwdBaseName(ag.Cwd); base != "" && cleaned == base {
@@ -1127,6 +1130,48 @@ func (s *Server) enrichInboxDeliverySummaryFromTurn(sess *term.Session, pane, tu
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	updated, err := s.store.EnrichInboxDeliverySummary(ctx, sess.OwnerID, sess.HostID, server, pane, opaqueTurnMark(turnMark), strings.TrimSpace(agentSession), summary)
+	if err == nil && updated && s.events != nil {
+		s.events.BroadcastInboxStateChanged(sess.OwnerID, "delivery_enriched", sess.HostID, pane)
+	}
+}
+
+// enrichInboxDeliveryFromConvo opportunistically enriches the active non-crash
+// delivery on (sess, pane) with a clean title, summary, and agent_session from
+// an already-parsed conversation snapshot (zero SSH cost).
+func (s *Server) enrichInboxDeliveryFromConvo(sess *term.Session, pane, agentSession, cwd, rawTitle, rawReply string) {
+	if s == nil || s.store == nil || sess == nil || sess.OwnerID <= 0 || sess.HostID <= 0 {
+		return
+	}
+	pane = strings.TrimSpace(pane)
+	if pane == "" {
+		return
+	}
+	info := sess.Info()
+	server := strings.TrimSpace(info.InboxServerKey)
+	if server == "" {
+		server = canonicalInboxServerForInfo(info, inboxMetaEnvelope{})
+	}
+	if server == "" {
+		return
+	}
+	cwd = strings.TrimSpace(cwd)
+	var title string
+	if rt := strings.TrimSpace(rawTitle); rt != "" {
+		if cleaned, isBare := convo.CleanTerminalAgentTitle("", rt); !isBare && cleaned != "" && !convo.IsAutoWorkspaceSlugTitle(cleaned, cwd) {
+			title = truncate(cleaned, 120)
+		}
+	}
+	summary := sanitizeInboxSummary(rawReply)
+	sid := strings.TrimSpace(agentSession)
+	if isInitialNoSession(sid) {
+		sid = ""
+	}
+	if title == "" && summary == "" && sid == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	updated, err := s.store.EnrichActiveInboxDeliveryFromConvo(ctx, sess.OwnerID, sess.HostID, server, pane, sid, cwd, title, summary)
 	if err == nil && updated && s.events != nil {
 		s.events.BroadcastInboxStateChanged(sess.OwnerID, "delivery_enriched", sess.HostID, pane)
 	}

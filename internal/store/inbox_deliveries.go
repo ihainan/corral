@@ -217,12 +217,35 @@ func isActiveWatermarkStatus(status string) bool {
 	return status == "working" || status == "blocked" || status == "waiting"
 }
 
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func sameLogicalConversation(d, row InboxDelivery) bool {
+	ds := normalizeDeliveryAgentSessionFilter(d.AgentSession)
+	rs := normalizeDeliveryAgentSessionFilter(row.AgentSession)
+	if ds != "" && rs != "" {
+		return rs == ds
+	}
+	di := strings.TrimSpace(d.InstanceID)
+	ri := strings.TrimSpace(row.InstanceID)
+	return ri == "" || di == "" || ri == di
+}
+
 func isFallbackOrShellTitle(title, cwd string) bool {
 	t := strings.TrimSpace(title)
 	if t == "" {
 		return true
 	}
 	if convo.IsShellLaunchTitle(t) {
+		return true
+	}
+	if convo.IsAutoWorkspaceSlugTitle(t, cwd) {
 		return true
 	}
 	if _, bare := convo.CleanTerminalAgentTitle("", t); bare {
@@ -474,7 +497,7 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 	d.HostID = in.HostID
 	d.OutcomeKind = normalizeOutcomeKind(d.OutcomeKind)
 	d.Title = strings.TrimSpace(d.Title)
-	if convo.IsShellLaunchTitle(d.Title) {
+	if convo.IsShellLaunchTitle(d.Title) || convo.IsAutoWorkspaceSlugTitle(d.Title, d.Cwd) {
 		d.Title = convo.FallbackTitleFromCwd(d.Cwd)
 	}
 	if d.CreatedAt <= 0 {
@@ -750,6 +773,148 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 			res.ID = target.ID
 			res.TurnMark = merged.TurnMark
 			res.Enriched = changed
+			return res, nil
+		}
+	}
+
+	// 3.5. In-place conversation-level superseding: keep at most 1 active
+	//      (pending/snoozed) non-crash delivery per logical conversation on
+	//      (owner_id, host_id, server, pane), preserving row ID & semantic title
+	//      while replacing turn-specific fields with Turn N's outcome.
+	if d.OutcomeKind != InboxOutcomeAbnormalExit && d.Server != "" && d.Pane != "" {
+		rows, qerr := tx.QueryContext(ctx,
+			`SELECT id, host_id, event_key, server, pane, turn_mark, agent_session, instance_id,
+			        agent_kind, source_label, title, cwd, branch, summary, outcome_kind,
+			        files_changed, lines_added, lines_removed,
+			        created_at, read_at, state, snoozed_until, done_at, version
+			 FROM inbox_deliveries
+			 WHERE owner_id = ? AND host_id = ? AND server = ? AND pane = ?
+			   AND state IN ('pending', 'snoozed')
+			   AND outcome_kind != 'abnormal_exit'
+			 ORDER BY created_at DESC, id DESC`,
+			ownerID, in.HostID, d.Server, d.Pane,
+		)
+		if qerr != nil {
+			return res, qerr
+		}
+		var matches []InboxDelivery
+		for rows.Next() {
+			row, serr := scanInboxDelivery(rows, false)
+			if serr != nil {
+				rows.Close()
+				return res, serr
+			}
+			if sameLogicalConversation(d, row) {
+				matches = append(matches, row)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return res, err
+		}
+		rows.Close()
+
+		if len(matches) > 0 {
+			target := matches[0]
+			// Out-of-order late-arrival guard: never let an older turn overwrite a newer one.
+			if d.CreatedAt > 0 && target.CreatedAt > 0 && d.CreatedAt < target.CreatedAt {
+				if err := recordSeenDeliveryEventTx(ctx, tx, ownerID, in.HostID, eventKey, nowMs); err != nil {
+					return res, err
+				}
+				if err := tx.Commit(); err != nil {
+					return res, err
+				}
+				res.ID = target.ID
+				res.TurnMark = target.TurnMark
+				res.SuppressedByWatermark = true
+				return res, nil
+			}
+
+			nextCwd := firstNonEmpty(d.Cwd, target.Cwd)
+			inTitle := strings.TrimSpace(d.Title)
+			if convo.IsShellLaunchTitle(inTitle) || convo.IsAutoWorkspaceSlugTitle(inTitle, nextCwd) {
+				inTitle = convo.FallbackTitleFromCwd(nextCwd)
+			}
+			targetTitle := strings.TrimSpace(target.Title)
+			nextTitle := inTitle
+			if !isFallbackOrShellTitle(targetTitle, nextCwd) && (inTitle == "" || isFallbackOrShellTitle(inTitle, nextCwd)) {
+				nextTitle = targetTitle
+			} else if nextTitle == "" {
+				nextTitle = targetTitle
+			}
+
+			nextAgentSession := firstNonEmpty(d.AgentSession, target.AgentSession)
+			nextInstanceID := firstNonEmpty(d.InstanceID, target.InstanceID)
+			nextAgentKind := firstNonEmpty(d.AgentKind, target.AgentKind)
+			nextSourceLabel := firstNonEmpty(d.SourceLabel, target.SourceLabel)
+			nextBranch := firstNonEmpty(d.Branch, target.Branch)
+
+			nextCreatedAt := target.CreatedAt
+			if d.CreatedAt > nextCreatedAt {
+				nextCreatedAt = d.CreatedAt
+			}
+
+			nextReadAt := int64(0)
+			nextState := InboxDeliveryStatePending
+			nextSnoozedUntil := int64(0)
+			wokeSnoozed := false
+			if target.State == InboxDeliveryStateSnoozed && target.SnoozedUntil > nowMs {
+				if d.OutcomeKind != InboxOutcomeDone {
+					nextState = InboxDeliveryStatePending
+					nextSnoozedUntil = 0
+					wokeSnoozed = true
+				} else {
+					nextState = InboxDeliveryStateSnoozed
+					nextSnoozedUntil = target.SnoozedUntil
+				}
+			}
+
+			if err := recordSeenDeliveryEventTx(ctx, tx, ownerID, in.HostID, target.EventKey, nowMs); err != nil {
+				return res, err
+			}
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE inbox_deliveries
+				 SET event_key = ?, turn_mark = ?, agent_session = ?, instance_id = ?,
+				     agent_kind = ?, source_label = ?, title = ?, cwd = ?, branch = ?,
+				     summary = ?, outcome_kind = ?, files_changed = ?, lines_added = ?, lines_removed = ?,
+				     created_at = ?, read_at = ?, state = ?, snoozed_until = ?, done_at = 0,
+				     version = version + 1
+				 WHERE id = ? AND owner_id = ?`,
+				eventKey, d.TurnMark, nextAgentSession, nextInstanceID,
+				nextAgentKind, nextSourceLabel, nextTitle, nextCwd, nextBranch,
+				d.Summary, d.OutcomeKind, nullIntPtr(d.FilesChanged), nullIntPtr(d.LinesAdded), nullIntPtr(d.LinesRemoved),
+				nextCreatedAt, nextReadAt, nextState, nextSnoozedUntil,
+				target.ID, ownerID,
+			); err != nil {
+				return res, err
+			}
+
+			for _, extra := range matches[1:] {
+				if err := recordSeenDeliveryEventTx(ctx, tx, ownerID, in.HostID, extra.EventKey, nowMs); err != nil {
+					return res, err
+				}
+				if _, err := tx.ExecContext(ctx,
+					`DELETE FROM inbox_deliveries WHERE id = ? AND owner_id = ?`,
+					extra.ID, ownerID,
+				); err != nil {
+					return res, err
+				}
+			}
+
+			if err := recordSeenDeliveryEventTx(ctx, tx, ownerID, in.HostID, eventKey, nowMs); err != nil {
+				return res, err
+			}
+			if err := upsertWatermarkTx(ctx, tx, ownerID, in.HostID, in.ScopeKey, eventKey, wmStatus, nextSeq, nowMs); err != nil {
+				return res, err
+			}
+			if err := tx.Commit(); err != nil {
+				return res, err
+			}
+			res.ID = target.ID
+			res.EventKey = eventKey
+			res.TurnMark = d.TurnMark
+			res.Created = true
+			res.WokeSnoozed = wokeSnoozed
 			return res, nil
 		}
 	}
@@ -1822,6 +1987,89 @@ func (s *Store) EnrichInboxDeliverySummary(
 	} else {
 		return false, nil
 	}
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// EnrichActiveInboxDeliveryFromConvo opportunistically enriches the newest
+// active non-crash delivery for (ownerID, hostID, server, pane) from an
+// already-loaded conversation view without bumping optimistic-lock version.
+// It upgrades fallback/shell/slug titles, fills empty summaries, and fills an
+// empty agent_session. Returns (true, nil) only when at least one column changed.
+func (s *Store) EnrichActiveInboxDeliveryFromConvo(
+	ctx context.Context,
+	ownerID, hostID int64,
+	server, pane, agentSession, cwd, title, summary string,
+) (bool, error) {
+	server = strings.TrimSpace(server)
+	pane = strings.TrimSpace(pane)
+	agentSession = normalizeDeliveryAgentSessionFilter(agentSession)
+	cwd = strings.TrimSpace(cwd)
+	title = strings.TrimSpace(title)
+	summary = strings.TrimSpace(summary)
+	if ownerID <= 0 || hostID <= 0 || server == "" || pane == "" {
+		return false, nil
+	}
+	if title == "" && summary == "" && agentSession == "" {
+		return false, nil
+	}
+
+	var id int64
+	var curSession, curTitle, curCwd, curSummary string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, agent_session, title, cwd, summary
+		 FROM inbox_deliveries
+		 WHERE owner_id = ? AND host_id = ? AND server = ? AND pane = ?
+		   AND state IN ('pending', 'snoozed')
+		   AND outcome_kind != 'abnormal_exit'
+		   AND (? = '' OR agent_session = '' OR agent_session = ?)
+		 ORDER BY created_at DESC, id DESC
+		 LIMIT 1`,
+		ownerID, hostID, server, pane, agentSession, agentSession,
+	).Scan(&id, &curSession, &curTitle, &curCwd, &curSummary)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+
+	effCwd := firstNonEmpty(cwd, curCwd)
+	nextTitle := curTitle
+	nextSummary := curSummary
+	nextSession := curSession
+	changed := false
+
+	if title != "" && !convo.IsShellLaunchTitle(title) && !isFallbackOrShellTitle(title, effCwd) && isFallbackOrShellTitle(curTitle, effCwd) {
+		nextTitle = title
+		changed = true
+	}
+	if strings.TrimSpace(curSummary) == "" && summary != "" {
+		nextSummary = summary
+		changed = true
+	}
+	if strings.TrimSpace(curSession) == "" && agentSession != "" {
+		nextSession = agentSession
+		changed = true
+	}
+	if !changed {
+		return false, nil
+	}
+
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE inbox_deliveries
+		 SET title = ?, summary = ?, agent_session = ?
+		 WHERE id = ? AND owner_id = ?
+		   AND state IN ('pending', 'snoozed')
+		   AND outcome_kind != 'abnormal_exit'
+		   AND title = ? AND summary = ? AND agent_session = ?`,
+		nextTitle, nextSummary, nextSession,
+		id, ownerID,
+		curTitle, curSummary, curSession,
+	)
 	if err != nil {
 		return false, err
 	}

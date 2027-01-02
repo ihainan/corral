@@ -314,6 +314,38 @@ func TestFallbackTitleFromCwd(t *testing.T) {
 	}
 }
 
+func TestIsAutoWorkspaceSlugTitle(t *testing.T) {
+	cases := []struct {
+		name  string
+		title string
+		cwd   string
+		want  bool
+	}{
+		{"ai random slug", "ai-zkipf", "/home/alice/shared/Projects/AI", true},
+		{"corral random slug", "corral-wbdrs", "/home/alice/shared/Projects/AI/Corral", true},
+		{"alnum slug", "corral-a1b2c", "/work/Corral", true},
+		{"hyphenated base dir", "corral-inbox-core-9x8y7", "/work/Corral-Inbox-Core", true},
+		{"uppercase suffix not slug", "AI-ZKIPF", "/home/alice/shared/Projects/AI", false},
+		{"common dev word fixes", "api-fixes", "/work/api", false},
+		{"common dev word tests", "web-tests", "/work/web", false},
+		{"common dev word build", "corral-build", "/work/Corral", false},
+		{"common dev word inbox", "corral-inbox", "/work/Corral", false},
+		{"common dev word phase", "app-phase", "/work/app", false},
+		{"too short suffix", "corral-v2", "/work/Corral", false},
+		{"too long suffix", "corral-abcdef", "/work/Corral", false},
+		{"mismatched base", "other-zkipf", "/work/Corral", false},
+		{"home cwd returns false", "alice-zkipf", "/home/alice", false},
+		{"empty cwd returns false", "ai-zkipf", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsAutoWorkspaceSlugTitle(tc.title, tc.cwd); got != tc.want {
+				t.Errorf("IsAutoWorkspaceSlugTitle(%q, %q) = %v, want %v", tc.title, tc.cwd, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestPiSetTitlePreservedAcrossFeedAndFollowUpSkip(t *testing.T) {
 	// 1. SetTitle called before Feed (tail read) must survive rebuildFromNodes().
 	p := NewPi()
