@@ -347,24 +347,48 @@ func TestInboxV3Migration0070CollapseAndAntiResurrection(t *testing.T) {
 		}
 	}
 	// Seed 1 abnormal_exit on same pane, 1 done row on same session, and 1 distinct session row (all MUST survive).
+	// Also seed a pre-session (agent_session = '') row + newer initialized-session row sharing the same instance_id
+	// on another pane (w63:p1) to verify 0070 collapses the pre-session row and prevents resurrection.
 	if _, err := raw.ExecContext(ctx,
 		`INSERT INTO inbox_deliveries (owner_id, host_id, event_key, server, pane, turn_mark, agent_session, instance_id, title, summary, outcome_kind, created_at, state, version)
 		 VALUES
 		   (1, 10, 'exit:inst-1', ?, 'p1', 'exit:inst-1', 'sess-dup', 'inst-1', 'Crash', 'SIGKILL', 'abnormal_exit', 15000, 'pending', 1),
 		   (1, 10, 'ev-done-old', ?, 'p1', 'tm1:old', 'sess-dup', 'inst-1', 'Archived', 'old', 'done', 9000, 'done', 1),
-		   (1, 10, 'ev-other-sess', ?, 'p1', 'tm1:other', 'sess-other', 'inst-2', 'Other', 'other', 'done', 12000, 'pending', 1)`,
-		srv, srv, srv,
+		   (1, 10, 'ev-other-sess', ?, 'p1', 'tm1:other', 'sess-other', 'inst-2', 'Other', 'other', 'done', 12000, 'pending', 1),
+		   (1, 10, 'ev-pre-empty', ?, 'w63:p1', 'tm63:1', '', 'inst_799c074d', 'Pre Session', 'turn 1', 'done', 11000, 'pending', 1),
+		   (1, 10, 'ev-pre-init', ?, 'w63:p1', 'tm63:2', 'aebd57c4-1111-2222-3333-444444444444', 'inst_799c074d', 'Init Session', 'turn 2', 'done', 13000, 'pending', 1)`,
+		srv, srv, srv, srv, srv,
 	); err != nil {
 		t.Fatal(err)
+	}
+	// Apply 0070 alone first on raw DB to verify 0070 itself collapses ev-pre-empty (not only 0071).
+	body0070, err := migrationFS.ReadFile("migrations/0070_inbox_session_supersede.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range splitSQL(string(body0070)) {
+		if _, eerr := raw.ExecContext(ctx, stmt); eerr != nil {
+			t.Fatalf("apply 0070: %v", eerr)
+		}
+	}
+	if _, err := raw.ExecContext(ctx, `INSERT INTO schema_migrations (name, applied_at) VALUES ('migrations/0070_inbox_session_supersede.sql', ?)`, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	var preEmptyCountAfter0070 int
+	if err := raw.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_deliveries WHERE event_key = 'ev-pre-empty'`).Scan(&preEmptyCountAfter0070); err != nil {
+		t.Fatal(err)
+	}
+	if preEmptyCountAfter0070 != 0 {
+		t.Fatalf("expected 0070 alone to delete ev-pre-empty, found %d rows", preEmptyCountAfter0070)
 	}
 	if err := raw.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	// Open runs migration 0070.
+	// Open runs remaining migrations (0071, idempotent no-op here).
 	st, err := Open(dataDir)
 	if err != nil {
-		t.Fatalf("Store.Open upgrade with 0070 failed: %v", err)
+		t.Fatalf("Store.Open upgrade with 0070/0071 failed: %v", err)
 	}
 	defer st.Close()
 
@@ -372,27 +396,39 @@ func TestInboxV3Migration0070CollapseAndAntiResurrection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Expected surviving rows: ev-dup-20 (newest of 20), exit:inst-1, ev-other-sess (3 pending) + ev-done-old (1 done).
-	if counts.PendingDeliveries != 3 || counts.SnoozedDeliveries != 0 || counts.RecentDone != 1 || len(list) != 4 {
+	// Expected surviving rows: ev-dup-20 (newest of 20), exit:inst-1, ev-other-sess, ev-pre-init (4 pending) + ev-done-old (1 done).
+	if counts.PendingDeliveries != 4 || counts.SnoozedDeliveries != 0 || counts.RecentDone != 1 || len(list) != 5 {
 		t.Fatalf("migration 0070 collapse mismatch: counts=%+v list=%+v", counts, list)
 	}
 	foundWinner := false
+	foundPreInit := false
 	for _, d := range list {
 		if d.EventKey == "ev-dup-20" {
 			foundWinner = true
+		}
+		if d.EventKey == "ev-pre-init" {
+			foundPreInit = true
+		}
+		if d.EventKey == "ev-pre-empty" {
+			t.Fatalf("pre-session duplicate ev-pre-empty should have been deleted by 0070")
 		}
 		if d.AgentSession == "sess-dup" && d.State != InboxDeliveryStateDone && d.OutcomeKind != InboxOutcomeAbnormalExit && d.EventKey != "ev-dup-20" {
 			t.Fatalf("older duplicate row %q should have been deleted by 0070", d.EventKey)
 		}
 	}
-	if !foundWinner {
-		t.Fatalf("expected newest duplicate ev-dup-20 to win, got %+v", list)
+	if !foundWinner || !foundPreInit {
+		t.Fatalf("expected ev-dup-20 and ev-pre-init to survive, got %+v", list)
 	}
 
-	// Re-reporting ANY of the 19 deleted event_keys MUST be suppressed by inbox_delivery_events!
+	// Re-reporting ANY of the 19 deleted event_keys OR ev-pre-empty MUST be suppressed by inbox_delivery_events!
+	deletedKeys := make([]string, 0, 20)
 	for i := 1; i <= 19; i++ {
+		deletedKeys = append(deletedKeys, fmt.Sprintf("ev-dup-%02d", i))
+	}
+	deletedKeys = append(deletedKeys, "ev-pre-empty")
+	for _, ek := range deletedKeys {
 		res, err := st.RecordInboxDelivery(ctx, 1, InboxDeliveryRecordInput{
-			HostID: 10, ScopeKey: srv + "\x00p1", EventKey: fmt.Sprintf("ev-dup-%02d", i),
+			HostID: 10, ScopeKey: srv + "\x00p1", EventKey: ek,
 			Status: "done", AllowBaselineCreate: true, NowMs: 25000,
 			Delivery: InboxDelivery{
 				Server: srv, Pane: "p1", AgentSession: "sess-dup", InstanceID: "inst-1",
@@ -400,11 +436,228 @@ func TestInboxV3Migration0070CollapseAndAntiResurrection(t *testing.T) {
 			},
 		})
 		if err != nil {
-			t.Fatalf("re-report ev-dup-%02d: %v", i, err)
+			t.Fatalf("re-report %s: %v", ek, err)
 		}
 		if res.Created || !res.SuppressedByWatermark {
-			t.Fatalf("deleted ev-dup-%02d resurrected! got %+v", i, res)
+			t.Fatalf("deleted %s resurrected! got %+v", ek, res)
 		}
+	}
+}
+
+func TestInboxV3Migration0071InstanceSessionDedup(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, "corral.db")
+
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, `PRAGMA foreign_keys = ON`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, `CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	names, err := fs.Glob(migrationFS, "migrations/*.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if name >= "migrations/0071_" {
+			break
+		}
+		body, rerr := migrationFS.ReadFile(name)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		for _, stmt := range splitSQL(string(body)) {
+			if _, eerr := raw.ExecContext(ctx, stmt); eerr != nil {
+				t.Fatalf("apply %s: %v", name, eerr)
+			}
+		}
+		if _, ierr := raw.ExecContext(ctx, `INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)`, name, time.Now().Unix()); ierr != nil {
+			t.Fatal(ierr)
+		}
+	}
+
+	if _, err := raw.ExecContext(ctx, `INSERT INTO users (id, username, display_name, password_hash, role, created_at, password_changed_at) VALUES (1, 'alice', 'Alice', 'hash', 'admin', 1000, 1000)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, `INSERT INTO hosts (id, owner_id, name, address, port, username, auth, persistence, tmux_session, tmux_socket, herdr_session, created_at, updated_at) VALUES (10, 1, 'devbox', '10.0.0.1', 22, 'alice', 'key', 'herdr', '', '', '', 1000, 1000)`); err != nil {
+		t.Fatal(err)
+	}
+
+	const srv = "herdr:/run/herdr/m71.sock:default"
+	// Simulate a host (like .230) that already ran old 0070 and still has:
+	// - older pre-session pending row (ev-86) + newer initialized row (ev-183) on same instance_id
+	// - same-timestamp older-id pre-session snoozed row (ev-tie-old) + higher-id initialized row (ev-tie-new)
+	// - rows that MUST survive: abnormal_exit with empty session, done row with empty session,
+	//   newer empty-session row after initialized row, empty-session row with a different instance_id.
+	if _, err := raw.ExecContext(ctx,
+		`INSERT INTO inbox_deliveries (id, owner_id, host_id, event_key, server, pane, turn_mark, agent_session, instance_id, title, summary, outcome_kind, created_at, state, snoozed_until, version)
+		 VALUES
+		   (86,  1, 10, 'ev-86',        ?, 'w63:p1', 'tm63:1', '',            'inst_799c', 'Pre',       'old turn',   'done',          10000, 'pending', 0, 1),
+		   (183, 1, 10, 'ev-183',       ?, 'w63:p1', 'tm63:2', 'aebd57c4-1',  'inst_799c', 'Init',      'new turn',   'done',          20000, 'pending', 0, 1),
+		   (200, 1, 10, 'ev-tie-old',   ?, 'w64:p1', 'tm64:1', '',            'inst_tie',  'Tie Old',   'tie 1',      'done',          15000, 'snoozed', 9999999999999, 1),
+		   (201, 1, 10, 'ev-tie-new',   ?, 'w64:p1', 'tm64:2', 'sess-tie-1',  'inst_tie',  'Tie New',   'tie 2',      'done',          15000, 'pending', 0, 1),
+		   (210, 1, 10, 'ev-crash',     ?, 'w63:p1', 'exit:1', '',            'inst_799c', 'Crash',     'SIGKILL',    'abnormal_exit',  9000, 'pending', 0, 1),
+		   (211, 1, 10, 'ev-done',      ?, 'w63:p1', 'tm63:0', '',            'inst_799c', 'Archived',  'done',       'done',           8000, 'done',    0, 1),
+		   (212, 1, 10, 'ev-newer-emp', ?, 'w63:p1', 'tm63:3', '',            'inst_799c', 'Newer Emp', 'later turn', 'done',          25000, 'pending', 0, 1),
+		   (213, 1, 10, 'ev-diff-inst', ?, 'w63:p1', 'tm63:4', '',            'inst_other','Diff Inst', 'other',      'done',           9500, 'pending', 0, 1)`,
+		srv, srv, srv, srv, srv, srv, srv, srv,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Open(dataDir)
+	if err != nil {
+		t.Fatalf("Store.Open upgrade with 0071 failed: %v", err)
+	}
+	defer st.Close()
+
+	list, counts, err := st.ListUserInboxDeliveries(ctx, 1, 30000, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts.PendingDeliveries != 5 || counts.SnoozedDeliveries != 0 || counts.RecentDone != 1 || len(list) != 6 {
+		t.Fatalf("migration 0071 dedup mismatch: counts=%+v list=%+v", counts, list)
+	}
+	present := make(map[string]bool, len(list))
+	for _, d := range list {
+		present[d.EventKey] = true
+	}
+	for _, want := range []string{"ev-183", "ev-tie-new", "ev-crash", "ev-done", "ev-newer-emp", "ev-diff-inst"} {
+		if !present[want] {
+			t.Fatalf("expected %q to survive 0071, got keys=%v", want, present)
+		}
+	}
+	for _, deleted := range []string{"ev-86", "ev-tie-old"} {
+		if present[deleted] {
+			t.Fatalf("expected %q to be deleted by 0071", deleted)
+		}
+		res, err := st.RecordInboxDelivery(ctx, 1, InboxDeliveryRecordInput{
+			HostID: 10, ScopeKey: srv + "\x00w63:p1", EventKey: deleted,
+			Status: "done", AllowBaselineCreate: true, NowMs: 35000,
+			Delivery: InboxDelivery{
+				Server: srv, Pane: "w63:p1", AgentSession: "", InstanceID: "inst_799c",
+				OutcomeKind: InboxOutcomeDone, CreatedAt: 35000,
+			},
+		})
+		if err != nil {
+			t.Fatalf("re-report %s: %v", deleted, err)
+		}
+		if res.Created || !res.SuppressedByWatermark {
+			t.Fatalf("deleted %s resurrected after 0071! got %+v", deleted, res)
+		}
+	}
+}
+
+func TestInboxV3PreSessionToInitializedSessionSameInstanceSupersede(t *testing.T) {
+	st, uid, hostID := openInboxV3TestStore(t)
+	ctx := context.Background()
+	const srv = "herdr:/run/herdr/preinit.sock:default"
+	const pane = "w63:p1"
+	base := int64(1798800000000)
+
+	// 1. Seed a historical session on the same pane (so paneRowCount > 1) plus a pre-session row
+	//    (agent_session = '') for a new instance_id.
+	rHist, err := st.RecordInboxDelivery(ctx, uid, InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00" + pane, EventKey: "ev-pi-hist",
+		Status: "done", AllowBaselineCreate: true, NowMs: base + 1000,
+		Delivery: InboxDelivery{
+			Server: srv, Pane: pane, TurnMark: "tm:1", AgentSession: "sess-old", InstanceID: "inst-old",
+			Title: "Old Session", Summary: "old", OutcomeKind: InboxOutcomeDone, CreatedAt: base + 1000,
+		},
+	})
+	if err != nil || !rHist.Created {
+		t.Fatalf("seed rHist: %+v %v", rHist, err)
+	}
+	rPre, err := st.RecordInboxDelivery(ctx, uid, InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00" + pane, EventKey: "ev-pi-pre",
+		Status: "done", AllowBaselineCreate: true, NowMs: base + 2000,
+		Delivery: InboxDelivery{
+			Server: srv, Pane: pane, TurnMark: "tm:2", AgentSession: "", InstanceID: "inst-new",
+			Title: "Pre Session", Summary: "turn 1", OutcomeKind: InboxOutcomeDone, CreatedAt: base + 2000,
+		},
+	})
+	if err != nil || !rPre.Created || rPre.ID == rHist.ID {
+		t.Fatalf("seed rPre: %+v %v", rPre, err)
+	}
+
+	// Incoming initialized-session turn with the EXACT same instance_id MUST supersede rPre in-place
+	// even though paneRowCount > 1, while leaving rHist untouched!
+	rInit, err := st.RecordInboxDelivery(ctx, uid, InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00" + pane, EventKey: "ev-pi-init",
+		Status: "done", AllowBaselineCreate: true, NowMs: base + 3000,
+		Delivery: InboxDelivery{
+			Server: srv, Pane: pane, TurnMark: "tm:3", AgentSession: "sess-new", InstanceID: "inst-new",
+			Title: "Init Session", Summary: "turn 2", OutcomeKind: InboxOutcomeDone, CreatedAt: base + 3000,
+		},
+	})
+	if err != nil || !rInit.Created || rInit.ID != rPre.ID {
+		t.Fatalf("expected initialized-session turn to supersede rPre (%d) in-place, got %+v err=%v", rPre.ID, rInit, err)
+	}
+	byID, _ := st.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rHist.ID, rPre.ID})
+	if len(byID) != 2 || byID[rPre.ID].AgentSession != "sess-new" || byID[rHist.ID].AgentSession != "sess-old" {
+		t.Fatalf("unexpected rows after pre->init supersede: %+v", byID)
+	}
+
+	// 2. If a pre-session orphan AND an initialized row already coexist on the same non-conflicting
+	//    instance_id (e.g. legacy pre-dedup state), a subsequent turn for that initialized session
+	//    supersedes the initialized row AND cleans up the older pre-session orphan without resurrecting it.
+	const paneLegacy = "w63:p2"
+	if _, err := st.db.ExecContext(ctx,
+		`INSERT INTO inbox_deliveries (owner_id, host_id, event_key, server, pane, turn_mark, agent_session, instance_id, title, summary, outcome_kind, created_at, state, version)
+		 VALUES
+		   (?, ?, 'ev-leg-other', ?, ?, 'tm:0', 'sess-other', 'inst-other', 'Other', 'other', 'done', ?, 'pending', 1),
+		   (?, ?, 'ev-leg-pre',   ?, ?, 'tm:1', '',           'inst-leg',   'Pre',   'old',   'done', ?, 'pending', 1),
+		   (?, ?, 'ev-leg-init',  ?, ?, 'tm:2', 'sess-leg',   'inst-leg',   'Init',  'mid',   'done', ?, 'pending', 1)`,
+		uid, hostID, srv, paneLegacy, base+1000,
+		uid, hostID, srv, paneLegacy, base+2000,
+		uid, hostID, srv, paneLegacy, base+3000,
+	); err != nil {
+		t.Fatal(err)
+	}
+	rNext, err := st.RecordInboxDelivery(ctx, uid, InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00" + paneLegacy, EventKey: "ev-leg-next",
+		Status: "done", AllowBaselineCreate: true, NowMs: base + 4000,
+		Delivery: InboxDelivery{
+			Server: srv, Pane: paneLegacy, TurnMark: "tm:3", AgentSession: "sess-leg", InstanceID: "inst-leg",
+			Title: "Init", Summary: "latest", OutcomeKind: InboxOutcomeDone, CreatedAt: base + 4000,
+		},
+	})
+	if err != nil || !rNext.Created {
+		t.Fatalf("record rNext: %+v %v", rNext, err)
+	}
+	var legacyPreCount int
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_deliveries WHERE event_key = 'ev-leg-pre'`).Scan(&legacyPreCount); err != nil {
+		t.Fatal(err)
+	}
+	if legacyPreCount != 0 {
+		t.Fatalf("expected older pre-session orphan ev-leg-pre to be cleaned up, found %d rows", legacyPreCount)
+	}
+	var legacyOtherCount int
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_deliveries WHERE event_key = 'ev-leg-other'`).Scan(&legacyOtherCount); err != nil {
+		t.Fatal(err)
+	}
+	if legacyOtherCount != 1 {
+		t.Fatalf("expected unrelated session ev-leg-other to survive, found %d rows", legacyOtherCount)
+	}
+	rResurrect, err := st.RecordInboxDelivery(ctx, uid, InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00" + paneLegacy, EventKey: "ev-leg-pre",
+		Status: "done", AllowBaselineCreate: true, NowMs: base + 5000,
+		Delivery: InboxDelivery{
+			Server: srv, Pane: paneLegacy, TurnMark: "tm:1", AgentSession: "", InstanceID: "inst-leg",
+			OutcomeKind: InboxOutcomeDone, CreatedAt: base + 2000,
+		},
+	})
+	if err != nil || rResurrect.Created || !rResurrect.SuppressedByWatermark {
+		t.Fatalf("cleaned-up ev-leg-pre must not resurrect, got %+v err=%v", rResurrect, err)
 	}
 }
 

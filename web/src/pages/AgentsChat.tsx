@@ -123,6 +123,7 @@ import { saveTranslateConfig, useTranslateConfig } from '../terminal/thoughtTran
 import { useCode } from '../terminal/CodeDialog'
 
 import { LazyDialogSlot, lazyRetry } from '../components/lazyDialog'
+import { LoadFailed } from './lazyPages'
 
 const ColdStartHostCard = lazyRetry(() => import('../components/ColdStartHostCard').then((m) => ({ default: m.ColdStartHostCard })))
 const HerdrInstallDialog = lazyRetry(() => import('../components/HerdrInstallDialog').then((m) => ({ default: m.HerdrInstallDialog })))
@@ -5275,6 +5276,7 @@ export function AgentsChat({
         <LazyDialogSlot
           reset={LazyInboxWorkspaceView.reset}
           onError={(err) => toast(errorText(err), true)}
+          errorFallback={<LoadFailed />}
           fallback={
             <div className="inbox-ws-empty" role="status">
               <p className="hint">{t('common.loading')}</p>
@@ -7250,6 +7252,7 @@ export function AgentsChat({
               <LazyDialogSlot
                 reset={LazyInboxWorkspaceView.reset}
                 onError={(err) => toast(errorText(err), true)}
+                errorFallback={<LoadFailed />}
                 fallback={
                   <div className="inbox-ws-empty" role="status">
                     <p className="hint">{t('common.loading')}</p>

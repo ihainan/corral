@@ -245,12 +245,17 @@ func sameLogicalConversation(d, row InboxDelivery, paneRowCount int) bool {
 func definiteDuplicateOfTarget(target, extra InboxDelivery) bool {
 	ts := normalizeDeliveryAgentSessionFilter(target.AgentSession)
 	es := normalizeDeliveryAgentSessionFilter(extra.AgentSession)
-	if ts != "" || es != "" {
-		return ts != "" && es == ts
+	if ts != "" && es != "" {
+		return ts == es
 	}
 	ti := strings.TrimSpace(target.InstanceID)
 	ei := strings.TrimSpace(extra.InstanceID)
-	return ti != "" && ei == ti
+	if ti != "" && ei == ti {
+		if es == "" && (ts == "" || extra.CreatedAt < target.CreatedAt || (extra.CreatedAt == target.CreatedAt && extra.ID < target.ID)) {
+			return true
+		}
+	}
+	return false
 }
 
 func isFallbackOrShellTitle(title, cwd string) bool {
@@ -845,6 +850,16 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 
 		var matches []InboxDelivery
 		if ds := normalizeDeliveryAgentSessionFilter(d.AgentSession); ds != "" {
+			di := strings.TrimSpace(d.InstanceID)
+			hasConflictingInstanceSession := false
+			if di != "" {
+				for _, row := range paneRows {
+					if rs := normalizeDeliveryAgentSessionFilter(row.AgentSession); rs != "" && rs != ds && strings.TrimSpace(row.InstanceID) == di {
+						hasConflictingInstanceSession = true
+						break
+					}
+				}
+			}
 			var exact []InboxDelivery
 			for _, row := range paneRows {
 				if normalizeDeliveryAgentSessionFilter(row.AgentSession) == ds {
@@ -853,22 +868,20 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 			}
 			if len(exact) > 0 {
 				matches = exact
-			} else {
-				di := strings.TrimSpace(d.InstanceID)
-				hasConflictingInstanceSession := false
-				if di != "" {
+				if di != "" && !hasConflictingInstanceSession {
+					head := exact[0]
 					for _, row := range paneRows {
-						if rs := normalizeDeliveryAgentSessionFilter(row.AgentSession); rs != "" && rs != ds && strings.TrimSpace(row.InstanceID) == di {
-							hasConflictingInstanceSession = true
-							break
+						if normalizeDeliveryAgentSessionFilter(row.AgentSession) == "" &&
+							strings.TrimSpace(row.InstanceID) == di &&
+							(row.CreatedAt < head.CreatedAt || (row.CreatedAt == head.CreatedAt && row.ID < head.ID)) {
+							matches = append(matches, row)
 						}
 					}
 				}
-				if !hasConflictingInstanceSession {
-					for _, row := range paneRows {
-						if sameLogicalConversation(d, row, len(paneRows)) {
-							matches = append(matches, row)
-						}
+			} else if !hasConflictingInstanceSession {
+				for _, row := range paneRows {
+					if sameLogicalConversation(d, row, len(paneRows)) {
+						matches = append(matches, row)
 					}
 				}
 			}

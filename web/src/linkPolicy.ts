@@ -36,32 +36,13 @@ const EXTERNAL_OS_SCHEMES = new Set(['mailto:', 'tel:', 'sms:'])
 const HTTP_SCHEMES = new Set(['http:', 'https:'])
 const SCHEME_RE = /^([a-zA-Z][a-zA-Z\d+.-]*):/
 
+const APP_ROUTE_RE =
+  /^\/(?:|hosts(?:\/new|\/[^/]+\/(?:edit|diagnostics))?|agents|inbox|subscriptions|keys|settings(?:\/[^/]+){0,2}|recordings(?:\/[^/]+)?|admin\/(?:users(?:\/[^/]+)?|audit|settings)|login|setup|t|[tw]\/[^/]+|invite\/[^/]+)$/
+
 // Matches Corral's client-side SPA routes (see web/src/app.tsx route()).
 export function isAppRoutePath(pathname: string): boolean {
   const p = pathname.length > 1 && pathname.endsWith('/') ? pathname.slice(0, -1) : pathname
-  if (
-    p === '/' ||
-    p === '/hosts' ||
-    p === '/hosts/new' ||
-    p === '/agents' ||
-    p === '/t' ||
-    p === '/keys' ||
-    p === '/settings' ||
-    p === '/recordings' ||
-    p === '/admin/users' ||
-    p === '/admin/audit' ||
-    p === '/admin/settings' ||
-    p === '/login' ||
-    p === '/setup'
-  ) {
-    return true
-  }
-  if (/^\/hosts\/[^/]+\/edit$/.test(p)) return true
-  if (/^\/settings\/[^/]+(?:\/[^/]+)?$/.test(p)) return true
-  if (/^\/[tw]\/[^/]+$/.test(p)) return true
-  if (/^\/recordings\/[^/]+$/.test(p)) return true
-  if (/^\/invite\/[^/]+$/.test(p)) return true
-  return false
+  return APP_ROUTE_RE.test(p)
 }
 
 export function classifyLink(href: string, baseUrl: string): LinkInfo {
