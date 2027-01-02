@@ -217,7 +217,7 @@ func applyHerdrFocusedAndDeferredBgCompletions(
 					// on published Meta so frontend suppresses provisional done
 					// cards) until a fresh scan confirms background tasks ended.
 					rawStatusByPane[ag.PaneID] = herdr.StatusWorking
-					if ag.Bg == "" {
+					if ag.Bg != bgRunning {
 						ag.Bg = bgChecking
 					}
 					continue

@@ -3256,12 +3256,13 @@ func TestInboxV3BgCmdsDefersDoneAndDeliversOnDropToZero(t *testing.T) {
 	if _, ok := deferredBg["w1:p1"]; !ok {
 		t.Fatal("P1-3 regression: historical Exited row on same PaneID wiped live deferredBg entry")
 	}
-	// P1-2 + R2-P1-1: Transient SSH error on cmdProber (cmdsFresh=false) while pane is STILL StatusDone:
+	// P1-2 + R2-P1-1: Transient SSH error on cmdProber (cmdsFresh=false) while pane is STILL StatusDone
+	// (including Claude-style Bg="none" when 0 native subagents are running):
 	// MUST hold delivery (rawStatusByPane overridden to working), set ag.Bg = bgChecking on published Meta,
 	// and NOT deliver prematurely!
-	agErr := step(herdrAgent{PaneID: "w1:p1", TerminalID: "t1", Agent: "agy", Status: herdr.StatusDone, Session: "s1", Mark: "t1#10", BgCmds: 0}, nil, false, histExited)
+	agErr := step(herdrAgent{PaneID: "w1:p1", TerminalID: "t1", Agent: "agy", Status: herdr.StatusDone, Session: "s1", Mark: "t1#10", Bg: "none", BgCmds: 0}, nil, false, histExited)
 	if agErr.Bg != bgChecking {
-		t.Fatalf("R2-P1-1 regression: expected ag.Bg=%q on published Meta during !cmdsFresh hold, got %q", bgChecking, agErr.Bg)
+		t.Fatalf("R2-P1-1 regression: expected ag.Bg=%q on published Meta during !cmdsFresh hold (even from Bg='none'), got %q", bgChecking, agErr.Bg)
 	}
 	if _, c, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 50); c.PendingDeliveries != 0 {
 		t.Fatalf("P1-2 regression: non-focused StatusDone during !cmdsFresh delivered prematurely, got %+v", c)
