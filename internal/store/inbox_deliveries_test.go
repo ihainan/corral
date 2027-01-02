@@ -348,7 +348,9 @@ func TestInboxV3Migration0070CollapseAndAntiResurrection(t *testing.T) {
 	}
 	// Seed 1 abnormal_exit on same pane, 1 done row on same session, and 1 distinct session row (all MUST survive).
 	// Also seed a pre-session (agent_session = '') row + newer initialized-session row sharing the same instance_id
-	// on another pane (w63:p1) to verify 0070 collapses the pre-session row and prevents resurrection.
+	// on another pane (w63:p1) to verify 0070 collapses the pre-session row and prevents resurrection, PLUS a
+	// conflicting /resume shared-instance_id pane (w65:p1: Session A t=1000, Session B t=2000, empty t=3000,
+	// Session A t=4000) where the empty-session row MUST be preserved because ownership is ambiguous.
 	if _, err := raw.ExecContext(ctx,
 		`INSERT INTO inbox_deliveries (owner_id, host_id, event_key, server, pane, turn_mark, agent_session, instance_id, title, summary, outcome_kind, created_at, state, version)
 		 VALUES
@@ -356,12 +358,17 @@ func TestInboxV3Migration0070CollapseAndAntiResurrection(t *testing.T) {
 		   (1, 10, 'ev-done-old', ?, 'p1', 'tm1:old', 'sess-dup', 'inst-1', 'Archived', 'old', 'done', 9000, 'done', 1),
 		   (1, 10, 'ev-other-sess', ?, 'p1', 'tm1:other', 'sess-other', 'inst-2', 'Other', 'other', 'done', 12000, 'pending', 1),
 		   (1, 10, 'ev-pre-empty', ?, 'w63:p1', 'tm63:1', '', 'inst_799c074d', 'Pre Session', 'turn 1', 'done', 11000, 'pending', 1),
-		   (1, 10, 'ev-pre-init', ?, 'w63:p1', 'tm63:2', 'aebd57c4-1111-2222-3333-444444444444', 'inst_799c074d', 'Init Session', 'turn 2', 'done', 13000, 'pending', 1)`,
-		srv, srv, srv, srv, srv,
+		   (1, 10, 'ev-pre-init', ?, 'w63:p1', 'tm63:2', 'aebd57c4-1111-2222-3333-444444444444', 'inst_799c074d', 'Init Session', 'turn 2', 'done', 13000, 'pending', 1),
+		   (1, 10, 'ev-res-a1', ?, 'w65:p1', 'tm65:1', 'sess-res-A', 'inst_resume', 'Res A1', 'a1', 'done', 1000, 'pending', 1),
+		   (1, 10, 'ev-res-b1', ?, 'w65:p1', 'tm65:2', 'sess-res-B', 'inst_resume', 'Res B1', 'b1', 'done', 2000, 'pending', 1),
+		   (1, 10, 'ev-res-emp', ?, 'w65:p1', 'tm65:3', '', 'inst_resume', 'Res Empty', 'emp', 'done', 3000, 'pending', 1),
+		   (1, 10, 'ev-res-a2', ?, 'w65:p1', 'tm65:4', 'sess-res-A', 'inst_resume', 'Res A2', 'a2', 'done', 4000, 'pending', 1)`,
+		srv, srv, srv, srv, srv, srv, srv, srv, srv,
 	); err != nil {
 		t.Fatal(err)
 	}
-	// Apply 0070 alone first on raw DB to verify 0070 itself collapses ev-pre-empty (not only 0071).
+	// Apply 0070 alone first on raw DB to verify 0070 itself collapses ev-pre-empty (not only 0071)
+	// while preserving ev-res-emp under conflicting /resume sessions on inst_resume.
 	body0070, err := migrationFS.ReadFile("migrations/0070_inbox_session_supersede.sql")
 	if err != nil {
 		t.Fatal(err)
@@ -381,6 +388,13 @@ func TestInboxV3Migration0070CollapseAndAntiResurrection(t *testing.T) {
 	if preEmptyCountAfter0070 != 0 {
 		t.Fatalf("expected 0070 alone to delete ev-pre-empty, found %d rows", preEmptyCountAfter0070)
 	}
+	var resEmptyCountAfter0070 int
+	if err := raw.QueryRowContext(ctx, `SELECT COUNT(*) FROM inbox_deliveries WHERE event_key = 'ev-res-emp'`).Scan(&resEmptyCountAfter0070); err != nil {
+		t.Fatal(err)
+	}
+	if resEmptyCountAfter0070 != 1 {
+		t.Fatalf("expected 0070 alone to preserve ambiguous /resume row ev-res-emp, found %d rows", resEmptyCountAfter0070)
+	}
 	if err := raw.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -396,18 +410,22 @@ func TestInboxV3Migration0070CollapseAndAntiResurrection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Expected surviving rows: ev-dup-20 (newest of 20), exit:inst-1, ev-other-sess, ev-pre-init (4 pending) + ev-done-old (1 done).
-	if counts.PendingDeliveries != 4 || counts.SnoozedDeliveries != 0 || counts.RecentDone != 1 || len(list) != 5 {
+	// Expected surviving rows: ev-dup-20, exit:inst-1, ev-other-sess, ev-pre-init, ev-res-a2, ev-res-b1, ev-res-emp (7 pending) + ev-done-old (1 done).
+	if counts.PendingDeliveries != 7 || counts.SnoozedDeliveries != 0 || counts.RecentDone != 1 || len(list) != 8 {
 		t.Fatalf("migration 0070 collapse mismatch: counts=%+v list=%+v", counts, list)
 	}
 	foundWinner := false
 	foundPreInit := false
+	foundResEmp := false
 	for _, d := range list {
 		if d.EventKey == "ev-dup-20" {
 			foundWinner = true
 		}
 		if d.EventKey == "ev-pre-init" {
 			foundPreInit = true
+		}
+		if d.EventKey == "ev-res-emp" {
+			foundResEmp = true
 		}
 		if d.EventKey == "ev-pre-empty" {
 			t.Fatalf("pre-session duplicate ev-pre-empty should have been deleted by 0070")
@@ -416,8 +434,8 @@ func TestInboxV3Migration0070CollapseAndAntiResurrection(t *testing.T) {
 			t.Fatalf("older duplicate row %q should have been deleted by 0070", d.EventKey)
 		}
 	}
-	if !foundWinner || !foundPreInit {
-		t.Fatalf("expected ev-dup-20 and ev-pre-init to survive, got %+v", list)
+	if !foundWinner || !foundPreInit || !foundResEmp {
+		t.Fatalf("expected ev-dup-20, ev-pre-init, and ev-res-emp to survive, got %+v", list)
 	}
 
 	// Re-reporting ANY of the 19 deleted event_keys OR ev-pre-empty MUST be suppressed by inbox_delivery_events!
@@ -493,6 +511,8 @@ func TestInboxV3Migration0071InstanceSessionDedup(t *testing.T) {
 	// Simulate a host (like .230) that already ran old 0070 and still has:
 	// - older pre-session pending row (ev-86) + newer initialized row (ev-183) on same instance_id
 	// - same-timestamp older-id pre-session snoozed row (ev-tie-old) + higher-id initialized row (ev-tie-new)
+	// - conflicting /resume shared-instance_id rows (Session A t=1000, Session B t=2000, empty t=3000,
+	//   newer Session A t=4000) where empty row MUST survive because ownership between A and B is ambiguous
 	// - rows that MUST survive: abnormal_exit with empty session, done row with empty session,
 	//   newer empty-session row after initialized row, empty-session row with a different instance_id.
 	if _, err := raw.ExecContext(ctx,
@@ -500,13 +520,17 @@ func TestInboxV3Migration0071InstanceSessionDedup(t *testing.T) {
 		 VALUES
 		   (86,  1, 10, 'ev-86',        ?, 'w63:p1', 'tm63:1', '',            'inst_799c', 'Pre',       'old turn',   'done',          10000, 'pending', 0, 1),
 		   (183, 1, 10, 'ev-183',       ?, 'w63:p1', 'tm63:2', 'aebd57c4-1',  'inst_799c', 'Init',      'new turn',   'done',          20000, 'pending', 0, 1),
-		   (200, 1, 10, 'ev-tie-old',   ?, 'w64:p1', 'tm64:1', '',            'inst_tie',  'Tie Old',   'tie 1',      'done',          15000, 'snoozed', 9999999999999, 1),
+		   (200, 1, 10, 'ev-tie-old',   ?, 'w64:p1', 'tm64:1', '  ',          ' inst_tie ','Tie Old',   'tie 1',      'done',          15000, 'snoozed', 9999999999999, 1),
 		   (201, 1, 10, 'ev-tie-new',   ?, 'w64:p1', 'tm64:2', 'sess-tie-1',  'inst_tie',  'Tie New',   'tie 2',      'done',          15000, 'pending', 0, 1),
 		   (210, 1, 10, 'ev-crash',     ?, 'w63:p1', 'exit:1', '',            'inst_799c', 'Crash',     'SIGKILL',    'abnormal_exit',  9000, 'pending', 0, 1),
 		   (211, 1, 10, 'ev-done',      ?, 'w63:p1', 'tm63:0', '',            'inst_799c', 'Archived',  'done',       'done',           8000, 'done',    0, 1),
 		   (212, 1, 10, 'ev-newer-emp', ?, 'w63:p1', 'tm63:3', '',            'inst_799c', 'Newer Emp', 'later turn', 'done',          25000, 'pending', 0, 1),
-		   (213, 1, 10, 'ev-diff-inst', ?, 'w63:p1', 'tm63:4', '',            'inst_other','Diff Inst', 'other',      'done',           9500, 'pending', 0, 1)`,
-		srv, srv, srv, srv, srv, srv, srv, srv,
+		   (213, 1, 10, 'ev-diff-inst', ?, 'w63:p1', 'tm63:4', '',            'inst_other','Diff Inst', 'other',      'done',           9500, 'pending', 0, 1),
+		   (220, 1, 10, 'ev-res-a1',    ?, 'w65:p1', 'tm65:1', 'sess-res-A',  'inst_res',  'Res A1',    'a1',         'done',           1000, 'pending', 0, 1),
+		   (221, 1, 10, 'ev-res-b1',    ?, 'w65:p1', 'tm65:2', 'sess-res-B',  'inst_res',  'Res B1',    'b1',         'done',           2000, 'pending', 0, 1),
+		   (222, 1, 10, 'ev-res-emp',   ?, 'w65:p1', 'tm65:3', '',            'inst_res',  'Res Empty', 'emp',        'done',           3000, 'pending', 0, 1),
+		   (223, 1, 10, 'ev-res-a2',    ?, 'w65:p1', 'tm65:4', 'sess-res-A',  'inst_res',  'Res A2',    'a2',         'done',           4000, 'pending', 0, 1)`,
+		srv, srv, srv, srv, srv, srv, srv, srv, srv, srv, srv, srv,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -524,14 +548,14 @@ func TestInboxV3Migration0071InstanceSessionDedup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if counts.PendingDeliveries != 5 || counts.SnoozedDeliveries != 0 || counts.RecentDone != 1 || len(list) != 6 {
+	if counts.PendingDeliveries != 9 || counts.SnoozedDeliveries != 0 || counts.RecentDone != 1 || len(list) != 10 {
 		t.Fatalf("migration 0071 dedup mismatch: counts=%+v list=%+v", counts, list)
 	}
 	present := make(map[string]bool, len(list))
 	for _, d := range list {
 		present[d.EventKey] = true
 	}
-	for _, want := range []string{"ev-183", "ev-tie-new", "ev-crash", "ev-done", "ev-newer-emp", "ev-diff-inst"} {
+	for _, want := range []string{"ev-183", "ev-tie-new", "ev-crash", "ev-done", "ev-newer-emp", "ev-diff-inst", "ev-res-a1", "ev-res-b1", "ev-res-emp", "ev-res-a2"} {
 		if !present[want] {
 			t.Fatalf("expected %q to survive 0071, got keys=%v", want, present)
 		}
