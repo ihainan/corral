@@ -17653,7 +17653,7 @@ html.kb-open .new-agent-mascot-wrap {
   }
 
   /* Soft keyboard open: maximize conversation reading viewport (>=250px on 390x460) */
-  html.kb-open .agents-phone-tabbar {
+  html.kb-open:has(input:focus, textarea:focus, [contenteditable="true"]:focus) .agents-phone-tabbar {
     display: none !important;
   }
   html.kb-open .agents-chat :is(
@@ -17834,8 +17834,20 @@ html.kb-open .new-agent-mascot-wrap {
 @media (max-width: 429.98px) {
   .convo-bar {
     gap: 2px;
-    padding-left: max(8px, env(safe-area-inset-left, 0px));
-    padding-right: max(8px, env(safe-area-inset-right, 0px));
+    padding-left: max(6px, env(safe-area-inset-left, 0px));
+    padding-right: max(6px, env(safe-area-inset-right, 0px));
+  }
+  .convo-bar .agents-chat-back {
+    width: 26px;
+    min-width: 26px;
+  }
+  .convo-bar-wbsheet-btn {
+    width: 32px;
+    min-width: 32px;
+  }
+  .convo-bar-more {
+    width: 30px;
+    min-width: 30px;
   }
   .convo-bar-status {
     max-width: 64px;
