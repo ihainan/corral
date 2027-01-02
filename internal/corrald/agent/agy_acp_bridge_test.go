@@ -7,17 +7,55 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/ihainan/corral/internal/corrald/daemon"
 	"github.com/ihainan/corral/internal/corrald/proto"
 )
+
+func cleanupDetachedACPWorkers(stateDir string) {
+	sessDir := filepath.Join(stateDir, "acp", "sessions")
+	entries, err := os.ReadDir(sessDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".json") || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(sessDir, e.Name()))
+		if err != nil {
+			continue
+		}
+		var rec proto.AgyACPWorkerRecord
+		if json.Unmarshal(raw, &rec) != nil || rec.PID <= 1 {
+			continue
+		}
+		if !daemon.ProcessMatches(rec.PID, rec.StartTicks) {
+			continue
+		}
+		_ = syscall.Kill(rec.PID, syscall.SIGTERM)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if !daemon.ProcessMatches(rec.PID, rec.StartTicks) {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if daemon.ProcessMatches(rec.PID, rec.StartTicks) {
+			_ = syscall.Kill(rec.PID, syscall.SIGKILL)
+		}
+	}
+}
 
 func buildCorraldForAgentTest(t *testing.T) string {
 	t.Helper()
@@ -154,6 +192,12 @@ func TestAgyACPBridgePermissionRulesAndHandoffSurvival(t *testing.T) {
 	fakeAgy := writeFakeAgyForBridgeTest(t, base)
 	const sid = "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb"
 
+	// Ensure any surviving detached worker (and its fake-agy child process group)
+	// is cleaned up even if the test fails before bridge2.CloseSession.
+	t.Cleanup(func() {
+		cleanupDetachedACPWorkers(stateDir)
+	})
+
 	// Launch detached ACP worker.
 	cmd := exec.Command(corraldBin,
 		"agy-acp-worker",
@@ -208,6 +252,7 @@ func TestAgyACPBridgePermissionRulesAndHandoffSurvival(t *testing.T) {
 		Perms:        perms1,
 		PollInterval: 100 * time.Millisecond,
 	})
+	defer bridge1.Stop()
 
 	ctx := context.Background()
 	sessions := bridge1.List(ctx)
@@ -432,4 +477,199 @@ func TestPermissionRegistryAgyACPMidSubmitFailureDoesNotMarkResolved(t *testing.
 	}
 	// Avoid unused import warning for daemon package if any.
 	_ = daemon.ErrLocked
+}
+
+func TestAgyACPBridgeReconcileWaitsForConcurrentPollScan(t *testing.T) {
+	startTicks, alive, err := daemon.ProcStartTime(os.Getpid())
+	if err != nil || !alive {
+		t.Fatalf("ProcStartTime(self): err=%v alive=%v", err, alive)
+	}
+
+	const (
+		sid        = "bbbbbbbb-1111-2222-3333-cccccccccccc"
+		instanceID = "inst-race-check"
+		permReqID  = "acpperm-0123456789abcdef01234567"
+	)
+
+	snap := proto.AgyACPSessionSnap{
+		SID:              sid,
+		WorkerInstanceID: instanceID,
+		PID:              os.Getpid(),
+		StartTicks:       startTicks,
+		CWD:              "/tmp",
+		Sandbox:          proto.AgyACPSandboxDisabled,
+		Phase:            proto.AgyACPPhaseStreaming,
+		PendingPermissions: []proto.AgyACPPendingPermission{
+			{
+				RequestID:  permReqID,
+				Kind:       proto.PermissionKindPermission,
+				ToolCallID: "call-1",
+				ToolName:   "Bash",
+				ToolInput:  json.RawMessage(`{"command":"ls"}`),
+				PermissionSuggestions: []proto.AgyACPPermissionOption{
+					{OptionID: "allow_once", Name: "Allow Once", Kind: "allow_once"},
+				},
+				CreatedAtMs: time.Now().UnixMilli(),
+			},
+		},
+	}
+	snapRaw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runCase := func(t *testing.T, waitForPollSubscribe bool, iterations int) {
+		t.Helper()
+		for iter := 0; iter < iterations; iter++ {
+			base := t.TempDir()
+			stateDir := filepath.Join(base, "state")
+			sessDir := filepath.Join(stateDir, "acp", "sessions")
+			if err := os.MkdirAll(sessDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			sockDir, err := os.MkdirTemp("/tmp", "corral-acp-race-")
+			if err != nil {
+				t.Fatalf("iter %d: mkdirtemp sockDir: %v", iter, err)
+			}
+			sockPath := filepath.Join(sockDir, "w.sock")
+			ln, err := net.Listen("unix", sockPath)
+			if err != nil {
+				_ = os.RemoveAll(sockDir)
+				t.Fatalf("iter %d: listen unix: %v", iter, err)
+			}
+
+			rec := proto.AgyACPWorkerRecord{
+				SID:              sid,
+				WorkerInstanceID: instanceID,
+				PID:              os.Getpid(),
+				StartTicks:       startTicks,
+				CWD:              "/tmp",
+				SockPath:         sockPath,
+				CreatedAtMs:      time.Now().UnixMilli(),
+			}
+			recRaw, err := json.Marshal(rec)
+			if err != nil {
+				_ = ln.Close()
+				_ = os.RemoveAll(sockDir)
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(sessDir, sid+".json"), recRaw, 0o600); err != nil {
+				_ = ln.Close()
+				_ = os.RemoveAll(sockDir)
+				t.Fatal(err)
+			}
+
+			var acceptCount atomic.Int32
+			firstSubCh := make(chan struct{})
+			var firstSubOnce sync.Once
+			secondSubCh := make(chan struct{})
+			var secondSubOnce sync.Once
+			stopSrv := make(chan struct{})
+
+			var srvWG sync.WaitGroup
+			srvWG.Add(1)
+			go func() {
+				defer srvWG.Done()
+				for {
+					conn, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					n := acceptCount.Add(1)
+					srvWG.Add(1)
+					go func(c net.Conn, connNum int32) {
+						defer srvWG.Done()
+						defer c.Close()
+						var req proto.Request
+						if err := proto.DecodeFrameJSON(c, &req); err != nil {
+							return
+						}
+						if req.Method == proto.AgyACPWorkerMethodSubscribe {
+							if connNum == 1 {
+								firstSubOnce.Do(func() { close(firstSubCh) })
+								if waitForPollSubscribe {
+									// Give concurrent Reconcile a chance to race against pollLoop's
+									// in-flight subscribe if ScanNow is not serialized.
+									select {
+									case <-secondSubCh:
+									case <-time.After(10 * time.Millisecond):
+									case <-stopSrv:
+										return
+									}
+								}
+							} else {
+								secondSubOnce.Do(func() { close(secondSubCh) })
+							}
+							_ = proto.WriteJSON(c, proto.Response{ID: req.ID, Result: snapRaw})
+						}
+						// Hold connection open until test ends so readLoop does not mark it closed.
+						<-stopSrv
+					}(conn, n)
+				}
+			}()
+
+			emit := func(name string, data any) (proto.Event, error) {
+				raw, _ := json.Marshal(data)
+				return proto.Event{Event: name, Data: raw}, nil
+			}
+			perms := NewPermissionRegistry(PermissionRegistryOptions{Emit: emit})
+			bridge := NewAgyACPBridge(AgyACPBridgeOptions{
+				StateDir:     stateDir,
+				UID:          uint32(os.Geteuid()),
+				CheckUID:     true,
+				Emit:         emit,
+				Perms:        perms,
+				PollInterval: 1 * time.Millisecond,
+			})
+
+			if waitForPollSubscribe {
+				select {
+				case <-firstSubCh:
+				case <-time.After(2 * time.Second):
+					bridge.Stop()
+					perms.Close()
+					close(stopSrv)
+					_ = ln.Close()
+					srvWG.Wait()
+					_ = os.RemoveAll(sockDir)
+					t.Fatalf("iter %d: timed out waiting for pollLoop subscribe", iter)
+				}
+			}
+
+			err = bridge.Reconcile(context.Background())
+			list := perms.List()
+			dials := acceptCount.Load()
+
+			bridge.Stop()
+			perms.Close()
+			close(stopSrv)
+			_ = ln.Close()
+			srvWG.Wait()
+			_ = os.RemoveAll(sockDir)
+
+			if err != nil {
+				t.Fatalf("iter %d: Reconcile failed: %v", iter, err)
+			}
+			var found bool
+			for _, req := range list {
+				if req.AgentKind == proto.PermissionAgentAgyACP && req.ID == permReqID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("iter %d: expected %q projected into PermissionRegistry immediately after Reconcile, got %+v", iter, permReqID, list)
+			}
+			if dials != 1 {
+				t.Fatalf("iter %d: expected exactly 1 worker dial (no concurrent double-dial), got %d", iter, dials)
+			}
+		}
+	}
+
+	t.Run("immediate_reconcile", func(t *testing.T) {
+		runCase(t, false, 25)
+	})
+	t.Run("reconcile_during_inflight_poll_subscribe", func(t *testing.T) {
+		runCase(t, true, 5)
+	})
 }

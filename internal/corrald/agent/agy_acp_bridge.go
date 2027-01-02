@@ -61,6 +61,16 @@ type AgyACPBridge struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
+	// scanMu serializes ScanNow() across pollLoop(), Reconcile(), List(), and
+	// getWorker() so concurrent callers never double-dial a worker or return
+	// before wc.applySnapshot(snap) has finished projecting pending permissions.
+	//
+	// Lock order: scanMu -> mu.
+	// Stop() must NOT acquire scanMu: it sets closed under mu and cancels ctx
+	// so any in-flight dialAndSubscribe aborts immediately, allowing pollLoop()
+	// to release scanMu and wg.Wait() to complete without deadlock.
+	scanMu sync.Mutex
+
 	mu      sync.Mutex
 	closed  bool
 	workers map[string]*acpWorkerConn // keyed by sid
@@ -159,6 +169,9 @@ func (b *AgyACPBridge) ScanNow() {
 	if b == nil || b.sessionsDir == "" {
 		return
 	}
+	b.scanMu.Lock()
+	defer b.scanMu.Unlock()
+
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()

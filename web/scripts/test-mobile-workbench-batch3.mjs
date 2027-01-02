@@ -987,13 +987,22 @@ async function runBrowserChecks() {
       target?.click();
     })()`)
     await waitFor(`document.querySelector('.gch-mobile-jump-name')?.textContent?.trim() === 'changesView.tsx'`, 'jumped to changesView.tsx')
+    await new Promise((r) => setTimeout(r, 120))
     const afterJump = await evalJson(`({
       name: document.querySelector('.gch-mobile-jump-name')?.textContent?.trim(),
       pos: document.querySelector('.gch-mobile-jump-pos')?.textContent?.trim(),
       focused: document.querySelector('[data-diff-path="web/src/terminal/changesView.tsx"]')?.classList.contains('is-focused-file'),
     })`)
+    assert.equal(afterJump.name, 'changesView.tsx', `expected changesView.tsx after jumping, got ${JSON.stringify(afterJump)}`)
     assert.equal(afterJump.pos, '(4/5)', `expected (4/5) after jumping to changesView.tsx, got ${JSON.stringify(afterJump)}`)
-    console.log(`[mwb-b3] 390x844 Git Changes: jumpTo changesView.tsx -> ${afterJump.pos}, firstFileTop=${gch390.firstFileTop}px`)
+    await evalJson(`document.querySelector('.gch-mobile-jump-nav:last-of-type').click()`)
+    await new Promise((r) => setTimeout(r, 120))
+    const afterNext = await evalJson(`({
+      name: document.querySelector('.gch-mobile-jump-name')?.textContent?.trim(),
+      pos: document.querySelector('.gch-mobile-jump-pos')?.textContent?.trim(),
+    })`)
+    assert.equal(afterNext.pos, '(5/5)', `expected (5/5) after clicking Next from (4/5), got ${JSON.stringify(afterNext)}`)
+    console.log(`[mwb-b3] 390x844 Git Changes: jumpTo changesView.tsx -> ${afterJump.pos}, next -> ${afterNext.pos}, firstFileTop=${gch390.firstFileTop}px`)
 
     // Dark theme Git Changes screenshot
     await setMockState({ theme: 'dark' })
