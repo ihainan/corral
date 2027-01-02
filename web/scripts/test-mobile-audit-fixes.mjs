@@ -300,4 +300,29 @@ const {
   assert.match(agentsSrc, /const tabStripBar\s*=\s*!stack\s*&&\s*\(wb\b/, 'tablet workbench tab strip aligns chrome color with #f6f7f9 / #15181d')
 }
 
+// ============================================================================
+// 6. Mobile/narrow .composer-plus menu only keeps upload & commands (no history)
+// ============================================================================
+{
+  const agentsSrc = readSrc('../src/pages/AgentsChat.tsx')
+  const convoSrc = readSrc('../src/terminal/Conversation.tsx')
+
+  const plusMatch = agentsSrc.match(/<span className="composer-plus">([\s\S]*?)<\/span>\s*<span className="composer-tools-full">/)
+  assert.ok(plusMatch, 'AgentsChat.tsx must render .composer-plus directly before .composer-tools-full')
+  const plusBlock = plusMatch[1]
+  assert.match(plusBlock, /t\('term\.upload'\)/, '.composer-plus must include upload item')
+  assert.match(plusBlock, /t\('term\.commands'\)/, '.composer-plus must include commands item')
+  assert.doesNotMatch(plusBlock, /sessionHistory/, '.composer-plus must not render inline sessionHistory rows')
+  assert.doesNotMatch(plusBlock, /hostHistory\.open/, '.composer-plus must not render hostHistory.open row')
+  assert.doesNotMatch(plusBlock, /canHostHistory/, '.composer-plus must not reference canHostHistory')
+  assert.doesNotMatch(plusBlock, /putBack/, '.composer-plus must not reference putBack')
+
+  const fullMatch = agentsSrc.match(/<span className="composer-tools-full">([\s\S]*?)<\/span>/)
+  assert.ok(fullMatch, 'AgentsChat.tsx must keep .composer-tools-full')
+  assert.match(fullMatch[1], /composer-history-btn/, '.composer-tools-full must keep composer-history-btn')
+  assert.match(fullMatch[1], /sessionHistory/, '.composer-tools-full must keep sessionHistory menu')
+  assert.match(fullMatch[1], /hostHistory\.open/, '.composer-tools-full must keep hostHistory.open menu item')
+  assert.match(convoSrc, /t\('hostHistory\.open'\)/, 'Conversation.tsx overflow menu must keep hostHistory.open')
+}
+
 console.log('mobile-audit-fixes: all tests passed')

@@ -1,3 +1,4 @@
+import { noteGatewayVersion } from '../api'
 import { PUSH_SUBSCRIPTION_CHANGE_EVENT, pushEndpointHash } from '../push'
 import { PUSH_FOCUS_IDLE_MS, PushEventClient, type PushApprovalReceipt, type PushHostAgentsDeltaMsg, type PushInboxStateChangedMsg, type PushInPageAlert, type PushSessionStateMsg, type SocketLike } from './pushEventsLogic'
 
@@ -23,6 +24,7 @@ const client = new PushEventClient({
   isFocused: isPageFocused,
   getSubHash: () => cachedSubHash,
   getLastInputAt: () => lastInputAt,
+  onVersion: noteGatewayVersion,
 })
 
 function refreshSubHash() {

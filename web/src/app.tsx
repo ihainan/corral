@@ -1218,6 +1218,7 @@ function UpdateNotice({ loaded, signedIn = false }: { loaded: string; signedIn?:
     ctlRef.current = ctl
     const onVersion = (e: Event) => ctl.onVersion((e as CustomEvent<string>).detail)
     const onVisible = () => ctl.onVisibilityChange()
+    const onOnline = () => ctl.onOnline()
     const onInteract = () => ctl.onUserInteraction()
     const offClear = onClearToasts(() => {
       closeUpdateToastRef.current = null
@@ -1226,6 +1227,7 @@ function UpdateNotice({ loaded, signedIn = false }: { loaded: string; signedIn?:
     })
     window.addEventListener(VERSION_EVENT, onVersion)
     document.addEventListener('visibilitychange', onVisible)
+    window.addEventListener('online', onOnline)
     window.addEventListener('pointerdown', onInteract, { capture: true, passive: true })
     window.addEventListener('keydown', onInteract, { capture: true, passive: true })
     window.addEventListener('wheel', onInteract, { capture: true, passive: true })
@@ -1239,6 +1241,7 @@ function UpdateNotice({ loaded, signedIn = false }: { loaded: string; signedIn?:
       offClear()
       window.removeEventListener(VERSION_EVENT, onVersion)
       document.removeEventListener('visibilitychange', onVisible)
+      window.removeEventListener('online', onOnline)
       window.removeEventListener('pointerdown', onInteract, true)
       window.removeEventListener('keydown', onInteract, true)
       window.removeEventListener('wheel', onInteract, true)

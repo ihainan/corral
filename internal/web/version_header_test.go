@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -107,5 +108,54 @@ func TestGuardVersionHeader(t *testing.T) {
 	_ = wsConn.Close(websocket.StatusNormalClosure, "done")
 	if wsResp != nil && wsResp.StatusCode != http.StatusSwitchingProtocols {
 		t.Fatalf("WebSocket handshake status = %d, want 101", wsResp.StatusCode)
+	}
+}
+
+func TestEventsWSCoverVersion(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	member := h.member(admin, "bob")
+
+	prevVer := Version
+	t.Cleanup(func() { Version = prevVer })
+
+	readInitialCover := func(t *testing.T) map[string]any {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		wsURL := "ws" + strings.TrimPrefix(h.ts.URL, "http") + "/api/events/ws"
+		hdr := http.Header{}
+		hdr.Set("Origin", h.cfg.Origin())
+		hdr.Set("Cookie", h.srv.cookieName()+"="+member.cookie)
+		wsConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: hdr})
+		if err != nil {
+			t.Fatalf("WebSocket dial /api/events/ws failed: %v", err)
+		}
+		defer wsConn.Close(websocket.StatusNormalClosure, "done")
+
+		_, data, err := wsConn.Read(ctx)
+		if err != nil {
+			t.Fatalf("read initial cover frame failed: %v", err)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(data, &raw); err != nil {
+			t.Fatalf("unmarshal cover frame %q: %v", string(data), err)
+		}
+		if raw["t"] != "cover" {
+			t.Fatalf("initial frame t = %v, want \"cover\"", raw["t"])
+		}
+		return raw
+	}
+
+	Version = "v1.2.3-ws-test"
+	withVer := readInitialCover(t)
+	if got, ok := withVer["version"].(string); !ok || got != Version {
+		t.Fatalf("cover frame version = %#v, want %q", withVer["version"], Version)
+	}
+
+	Version = ""
+	withoutVer := readInitialCover(t)
+	if _, exists := withoutVer["version"]; exists {
+		t.Fatalf("cover frame with empty Version must omit version key, got %#v", withoutVer["version"])
 	}
 }
