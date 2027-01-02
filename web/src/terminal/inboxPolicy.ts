@@ -584,6 +584,24 @@ export function formatInboxCardSourceLabel(sourceLabel: string | undefined): str
   return clean
 }
 
+const QUICK_REPLY_NO_SESSION_SENTINELS = new Set([
+  '00000000-0000-0000-0000-000000000000',
+  '__none__',
+])
+
+export function isInboxQuickReplySessionMismatch(
+  deliveryAgentSession: string | undefined,
+  bindSession: string | undefined,
+): boolean {
+  const dSess = (deliveryAgentSession ?? '').trim()
+  const bSess = (bindSession ?? '').trim()
+  if (!dSess || !bSess) return false
+  if (QUICK_REPLY_NO_SESSION_SENTINELS.has(dSess) || QUICK_REPLY_NO_SESSION_SENTINELS.has(bSess)) {
+    return false
+  }
+  return dSess !== bSess
+}
+
 export function inboxDeliveryConversationKey(
   d: Pick<
     InboxDeliveryItem,

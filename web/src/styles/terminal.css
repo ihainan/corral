@@ -2778,10 +2778,13 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
   .md-carousel-copy::after { content: ''; position: absolute; inset: -4px; }
 }
 .md-table { overflow-x: auto; }
-/* (A narrow screen: a table's first column keeps a few letters' width, the rest scrolls sideways.) */
+/* (A narrow screen: a table's first column keeps a few letters' width, non-first cells keep >= 8em, and inline code wraps anywhere so long commands cannot collapse trailing columns into tall off-screen ribbons.) */
 .md-table th:first-child, .md-table td:first-child { min-width: 4.5em; }
+.md-table th:not(:first-child), .md-table td:not(:first-child) { min-width: 8em; }
 .md-table table { border-collapse: collapse; font-size: var(--fs-ui); line-height: var(--lh-ui); }
 .md-table th, .md-table td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--term-line); vertical-align: top; }
+.md-table td { overflow-wrap: break-word; }
+.md-table td code { overflow-wrap: anywhere; }
 .md-table th:first-child, .md-table td:first-child { padding-left: 0; }
 .md-table th { font-weight: 600; color: var(--term-fg); white-space: nowrap; border-bottom-color: color-mix(in srgb, var(--term-fg) 18%, transparent); }
 

@@ -433,8 +433,8 @@ func TestInboxV3EnrichActiveInboxDeliveryFromConvo(t *testing.T) {
 		t.Fatalf("expected auto-workspace slug normalized to AI, got %q", byID0[r1.ID].Title)
 	}
 
-	// Enrich from convo upgrades title, fills empty summary, fills empty session, WITHOUT bumping version!
-	updated, err := st.EnrichActiveInboxDeliveryFromConvo(ctx, uid, hostID, srv, pane, "sess-resolved", cwd, "修复多主机同步延迟", "已完成全部修复并跑通测试。")
+	// Enrich from convo upgrades title, fills empty summary (when turnMark matches), fills empty session, WITHOUT bumping version!
+	updated, err := st.EnrichActiveInboxDeliveryFromConvo(ctx, uid, hostID, srv, pane, "sess-resolved", "tm1:1", cwd, "修复多主机同步延迟", "已完成全部修复并跑通测试。")
 	if err != nil || !updated {
 		t.Fatalf("expected EnrichActiveInboxDeliveryFromConvo updated=true, got %v err=%v", updated, err)
 	}
@@ -445,8 +445,173 @@ func TestInboxV3EnrichActiveInboxDeliveryFromConvo(t *testing.T) {
 	}
 
 	// Second call must NOT overwrite existing semantic title or non-empty summary -> updated=false.
-	updated2, err := st.EnrichActiveInboxDeliveryFromConvo(ctx, uid, hostID, srv, pane, "sess-resolved", cwd, "另一个标题", "另一段摘要")
+	updated2, err := st.EnrichActiveInboxDeliveryFromConvo(ctx, uid, hostID, srv, pane, "sess-resolved", "tm1:1", cwd, "另一个标题", "另一段摘要")
 	if err != nil || updated2 {
 		t.Fatalf("expected no-op second enrichment, got updated=%v err=%v", updated2, err)
+	}
+
+	// Mismatched turnMark MUST NOT backfill stale summary onto a newer turn with empty summary!
+	r2, err := st.RecordInboxDelivery(ctx, uid, InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00" + pane, EventKey: "ev-enr-2",
+		Status: "done", AllowBaselineCreate: true, NowMs: base + 1000,
+		Delivery: InboxDelivery{
+			Server: srv, Pane: pane, TurnMark: "tm1:2", AgentSession: "sess-resolved",
+			Title: "AI", Cwd: cwd, Summary: "", OutcomeKind: InboxOutcomeDone, CreatedAt: base + 1000,
+		},
+	})
+	if err != nil || !r2.Created {
+		t.Fatalf("seed turn 2: %+v %v", r2, err)
+	}
+	updatedMismatch, err := st.EnrichActiveInboxDeliveryFromConvo(ctx, uid, hostID, srv, pane, "sess-resolved", "tm1:1", cwd, "", "Turn 1 stale summary")
+	if err != nil || updatedMismatch {
+		t.Fatalf("mismatched turnMark must not write stale summary, got updated=%v err=%v", updatedMismatch, err)
+	}
+	byID2, _ := st.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{r2.ID})
+	if byID2[r2.ID].Summary != "" {
+		t.Fatalf("expected Turn 2 summary to stay empty on turnMark mismatch, got %q", byID2[r2.ID].Summary)
+	}
+
+	// Empty agent_session row MUST NOT upgrade to a session already owned by another active row in the same pane!
+	const paneDup = "w1:p-dup"
+	rOwned, err := st.RecordInboxDelivery(ctx, uid, InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00" + paneDup + ":1", EventKey: "ev-owned-1",
+		Status: "done", AllowBaselineCreate: true, NowMs: base + 1000,
+		Delivery: InboxDelivery{
+			Server: srv, Pane: paneDup, TurnMark: "tm1:10", AgentSession: "sess-owned", InstanceID: "inst-a",
+			Title: "Owned Row", Cwd: cwd, Summary: "ok", OutcomeKind: InboxOutcomeDone, CreatedAt: base + 1000,
+		},
+	})
+	if err != nil || !rOwned.Created {
+		t.Fatalf("seed rOwned: %+v %v", rOwned, err)
+	}
+	rUnowned, err := st.RecordInboxDelivery(ctx, uid, InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00" + paneDup + ":2", EventKey: "ev-unowned-1",
+		Status: "done", AllowBaselineCreate: true, NowMs: base + 2000,
+		Delivery: InboxDelivery{
+			Server: srv, Pane: paneDup, TurnMark: "tm1:11", AgentSession: "", InstanceID: "inst-b",
+			Title: "Unowned Row", Cwd: cwd, Summary: "ok", OutcomeKind: InboxOutcomeDone, CreatedAt: base + 2000,
+		},
+	})
+	if err != nil || !rUnowned.Created || rUnowned.ID == rOwned.ID {
+		t.Fatalf("seed rUnowned: %+v %v", rUnowned, err)
+	}
+	updatedDup, err := st.EnrichActiveInboxDeliveryFromConvo(ctx, uid, hostID, srv, paneDup, "sess-owned", "tm1:11", cwd, "", "")
+	if err != nil || updatedDup {
+		t.Fatalf("must not upgrade empty agent_session to a session already owned by another active row, got updated=%v err=%v", updatedDup, err)
+	}
+	byIDDup, _ := st.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rUnowned.ID})
+	if byIDDup[rUnowned.ID].AgentSession != "" {
+		t.Fatalf("rUnowned agent_session must remain empty, got %q", byIDDup[rUnowned.ID].AgentSession)
+	}
+}
+
+func TestInboxV3NoWildcardCrossSessionDeletion(t *testing.T) {
+	st, uid, hostID := openInboxV3TestStore(t)
+	ctx := context.Background()
+	const srv = "herdr:/run/herdr/wild.sock:default"
+	const pane = "w1:p1"
+	base := int64(1798800000000)
+
+	// 1. Two distinct active sessions in the same pane.
+	rA, err := st.RecordInboxDelivery(ctx, uid, InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00" + pane, EventKey: "ev-w-a",
+		Status: "done", AllowBaselineCreate: true, NowMs: base + 1000,
+		Delivery: InboxDelivery{Server: srv, Pane: pane, TurnMark: "tm1:a", AgentSession: "sess-A", OutcomeKind: InboxOutcomeDone, CreatedAt: base + 1000},
+	})
+	if err != nil || !rA.Created {
+		t.Fatalf("seed rA: %+v %v", rA, err)
+	}
+	rB, err := st.RecordInboxDelivery(ctx, uid, InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00" + pane, EventKey: "ev-w-b",
+		Status: "done", AllowBaselineCreate: true, NowMs: base + 2000,
+		Delivery: InboxDelivery{Server: srv, Pane: pane, TurnMark: "tm1:b", AgentSession: "sess-B", OutcomeKind: InboxOutcomeDone, CreatedAt: base + 2000},
+	})
+	if err != nil || !rB.Created || rB.ID == rA.ID {
+		t.Fatalf("seed rB: %+v %v", rB, err)
+	}
+
+	// Incomplete identity (empty agent_session AND empty instance_id) MUST NOT
+	// wildcard-match or delete sess-A / sess-B when len(paneRows) > 1!
+	rWild, err := st.RecordInboxDelivery(ctx, uid, InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00" + pane, EventKey: "ev-w-empty",
+		Status: "done", AllowBaselineCreate: true, NowMs: base + 3000,
+		Delivery: InboxDelivery{Server: srv, Pane: pane, TurnMark: "tm1:empty", AgentSession: "", InstanceID: "", OutcomeKind: InboxOutcomeDone, CreatedAt: base + 3000},
+	})
+	if err != nil || !rWild.Created {
+		t.Fatalf("record incomplete identity: %+v %v", rWild, err)
+	}
+	if rWild.ID == rA.ID || rWild.ID == rB.ID {
+		t.Fatalf("incomplete identity must NOT overwrite sess-A or sess-B when pane has >1 active rows, got %+v", rWild)
+	}
+	byID, _ := st.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rA.ID, rB.ID, rWild.ID})
+	if len(byID) != 3 {
+		t.Fatalf("all 3 rows (sess-A, sess-B, incomplete) must survive without wildcard cross-session deletion, got %+v", byID)
+	}
+
+	// 2. When a pane has ONLY 1 active row, incomplete identity still supersedes it in-place.
+	const paneSolo = "w1:p-solo"
+	rSolo1, err := st.RecordInboxDelivery(ctx, uid, InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00" + paneSolo, EventKey: "ev-solo-1",
+		Status: "done", AllowBaselineCreate: true, NowMs: base + 1000,
+		Delivery: InboxDelivery{Server: srv, Pane: paneSolo, TurnMark: "tm1:s1", AgentSession: "sess-solo", OutcomeKind: InboxOutcomeDone, CreatedAt: base + 1000},
+	})
+	if err != nil || !rSolo1.Created {
+		t.Fatalf("seed solo1: %+v %v", rSolo1, err)
+	}
+	rSolo2, err := st.RecordInboxDelivery(ctx, uid, InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00" + paneSolo, EventKey: "ev-solo-2",
+		Status: "done", AllowBaselineCreate: true, NowMs: base + 2000,
+		Delivery: InboxDelivery{Server: srv, Pane: paneSolo, TurnMark: "tm1:s2", AgentSession: "", InstanceID: "", OutcomeKind: InboxOutcomeDone, CreatedAt: base + 2000},
+	})
+	if err != nil || !rSolo2.Created || rSolo2.ID != rSolo1.ID {
+		t.Fatalf("sole active row in pane should supersede in-place, got %+v err=%v", rSolo2, err)
+	}
+}
+
+func TestInboxV3ExactEventKeySeverityUpgradeWakesSnoozed(t *testing.T) {
+	st, uid, hostID := openInboxV3TestStore(t)
+	ctx := context.Background()
+	const srv = "herdr:/run/herdr/sev.sock:default"
+	const pane = "w1:p1"
+	base := int64(1798800000000)
+	snoozeUntil := base + 3600_000
+
+	r1, err := st.RecordInboxDelivery(ctx, uid, InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00" + pane, EventKey: "ev-sev-same",
+		Status: "done", AllowBaselineCreate: true, NowMs: base + 1000,
+		Delivery: InboxDelivery{
+			Server: srv, Pane: pane, TurnMark: "tm1:1", AgentSession: "sess-sev",
+			Title: "Sev Task", Summary: "Initial done", OutcomeKind: InboxOutcomeDone, CreatedAt: base + 1000,
+		},
+	})
+	if err != nil || !r1.Created {
+		t.Fatalf("seed r1: %+v %v", r1, err)
+	}
+	// Mark read + snooze the delivery.
+	if _, err := st.UpdateUserInboxDeliveries(ctx, uid, "mark_read",
+		[]InboxDeliveryUpdateItem{{ID: r1.ID, ExpectedVersion: 1}}, 0, base+1100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateUserInboxDeliveries(ctx, uid, "snooze",
+		[]InboxDeliveryUpdateItem{{ID: r1.ID, ExpectedVersion: 2}}, snoozeUntil, base+1200); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-report EXACT same event_key upgraded from done -> rate_limit: MUST wake snoozed row!
+	rUp, err := st.RecordInboxDelivery(ctx, uid, InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00" + pane, EventKey: "ev-sev-same",
+		Status: "failed", AllowBaselineCreate: true, NowMs: base + 2000,
+		Delivery: InboxDelivery{
+			Server: srv, Pane: pane, TurnMark: "tm1:1", AgentSession: "sess-sev",
+			Title: "Sev Task", Summary: "Upgraded to 429 rate limit", OutcomeKind: InboxOutcomeRateLimit, CreatedAt: base + 2000,
+		},
+	})
+	if err != nil || rUp.Created || !rUp.Enriched || !rUp.WokeSnoozed || rUp.ID != r1.ID {
+		t.Fatalf("exact event_key severity upgrade must wake snoozed row, got %+v err=%v", rUp, err)
+	}
+	byID, _ := st.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{r1.ID})
+	got := byID[r1.ID]
+	if got.State != InboxDeliveryStatePending || got.SnoozedUntil != 0 || got.ReadAt != 0 || got.OutcomeKind != InboxOutcomeRateLimit || got.Version != 4 {
+		t.Fatalf("expected woken unread pending rate_limit at version=4, got %+v", got)
 	}
 }

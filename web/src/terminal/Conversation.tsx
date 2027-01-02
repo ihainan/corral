@@ -1501,24 +1501,53 @@ export function ConversationView({
       setAway(false)
       return true
     }
-    const answers = [...c.querySelectorAll<HTMLElement>(':scope > .convo-answer:not(.convo-turn-footer)')]
-    let anchorEl: HTMLElement | undefined = answers[answers.length - 1]
-    if (!anchorEl) {
-      const mids = [...c.querySelectorAll<HTMLElement>(':scope > .convo-mid:not(.is-brief)')]
-      anchorEl = mids[mids.length - 1]
+    const kids = [...c.children] as HTMLElement[]
+    let lastUserIdx = -1
+    for (let i = kids.length - 1; i >= 0; i--) {
+      if (kids[i].classList.contains('convo-user')) {
+        lastUserIdx = i
+        break
+      }
     }
-    if (!anchorEl) {
-      const allAnswers = [...c.querySelectorAll<HTMLElement>(':scope > .convo-answer')]
-      anchorEl = allAnswers[allAnswers.length - 1]
+    const turnKids = lastUserIdx >= 0 ? kids.slice(lastUserIdx + 1) : kids
+    let anchorIdx = -1
+    for (let i = turnKids.length - 1; i >= 0; i--) {
+      const k = turnKids[i]
+      if (k.classList.contains('convo-answer') && !k.classList.contains('convo-turn-footer')) {
+        anchorIdx = i
+        break
+      }
+    }
+    if (anchorIdx < 0) {
+      for (let i = turnKids.length - 1; i >= 0; i--) {
+        const k = turnKids[i]
+        if (k.classList.contains('convo-mid') && !k.classList.contains('is-brief')) {
+          anchorIdx = i
+          break
+        }
+      }
+    }
+    if (anchorIdx < 0) {
+      for (let i = turnKids.length - 1; i >= 0; i--) {
+        const k = turnKids[i]
+        if (k.classList.contains('convo-answer') || k.classList.contains('convo-fold')) {
+          anchorIdx = i
+          break
+        }
+      }
+    }
+    let anchorEl: HTMLElement | undefined =
+      anchorIdx >= 0 ? turnKids[anchorIdx] : lastUserIdx >= 0 ? kids[lastUserIdx] : undefined
+    if (anchorIdx > 0) {
+      let prevIdx = anchorIdx - 1
+      while (prevIdx >= 0 && turnKids[prevIdx].classList.contains('convo-held')) {
+        prevIdx--
+      }
+      if (prevIdx >= 0 && turnKids[prevIdx].classList.contains('convo-fold')) {
+        anchorEl = turnKids[prevIdx]
+      }
     }
     if (anchorEl) {
-      let prev = anchorEl.previousElementSibling as HTMLElement | null
-      while (prev && prev.classList.contains('convo-held')) {
-        prev = prev.previousElementSibling as HTMLElement | null
-      }
-      if (prev && prev.classList.contains('convo-fold')) {
-        anchorEl = prev
-      }
       const targetTop = Math.max(
         0,
         el.scrollTop + anchorEl.getBoundingClientRect().top - el.getBoundingClientRect().top - 16,

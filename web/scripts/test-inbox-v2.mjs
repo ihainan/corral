@@ -652,6 +652,21 @@ function makeDelivery(overrides = {}) {
     /\.inbox-ws-search-input\s*\{[^}]*text-overflow:\s*ellipsis;/,
     '.inbox-ws-search-input must declare text-overflow: ellipsis',
   )
+  assert.match(
+    termCss,
+    /\.md-table\s+th:not\(:first-child\),\s*\.md-table\s+td:not\(:first-child\)\s*\{[^}]*min-width:\s*8em;/,
+    '.md-table non-first cells must declare min-width: 8em so trailing columns never collapse into tall ribbons',
+  )
+  assert.match(
+    termCss,
+    /\.md-table\s+td\s*\{[^}]*overflow-wrap:\s*break-word;/,
+    '.md-table td must declare overflow-wrap: break-word',
+  )
+  assert.match(
+    termCss,
+    /\.md-table\s+td\s+code\s*\{[^}]*overflow-wrap:\s*anywhere;/,
+    '.md-table td code must declare overflow-wrap: anywhere to constrain table min-content width',
+  )
 
   // Inbox v3 Streamlined UI removal guards: no multi-turn pills/subturns, no turn switcher, no filter select, no mobile chips
   assert.equal(wsSrc.includes('inbox-card-turns-bar'), false, 'must remove .inbox-card-turns-bar (> N turns pill)')
@@ -828,6 +843,7 @@ function makeDelivery(overrides = {}) {
     'inbox.quickReply.placeholderMobile',
     'inbox.quickReply.runningPlaceholder',
     'inbox.quickReply.connectingPlaceholder',
+    'inbox.quickReply.sessionMismatchPlaceholder',
     'inbox.quickReply.send',
     'inbox.quickReply.cancel',
     'inbox.quickReply.sentToast',
@@ -1099,9 +1115,11 @@ function makeDelivery(overrides = {}) {
   assert.equal(inbox.formatInboxCardSourceLabel('tmux:work'), 'tmux:work', 'non-herdr labels must remain intact')
   assert.equal(inbox.formatInboxCardSourceLabel(''), '')
 
-  // Quick-Reply draft persistence wiring & send payload construction (requireInitialSession)
+  // Quick-Reply draft persistence wiring, send payload construction, session-mismatch guard,
+  // itemKey-scoped liveSendState (no child-before-parent race), and latest-turn-scoped anchor
   const wsSrc2 = readSrc('../src/terminal/InboxWorkspaceView.tsx')
   const detailSrc2 = readSrc('../src/terminal/InboxDetailPane.tsx')
+  const convoSrc2 = readSrc('../src/terminal/Conversation.tsx')
   const sendSrc2 = readSrc('../src/terminal/conversationSend.ts')
   assert.match(wsSrc2, /const \[quickReplyDrafts, setQuickReplyDrafts\] = useState<ReadonlyMap<string, string>>/, 'InboxWorkspaceView must persist per-conversation Quick-Reply drafts across J/K switches')
   assert.match(wsSrc2, /handleQuickReplyDraftChange/, 'InboxWorkspaceView must expose draft change handler keyed by logical conversation')
@@ -1109,6 +1127,28 @@ function makeDelivery(overrides = {}) {
   assert.match(detailSrc2, /openChatAfter[\s\S]*?onOpenInWorkbench\(item\)/, 'Cmd/Ctrl+Enter must open chat on 200 OK')
   assert.match(detailSrc2, /onQuickReplySent\?\.\(item\)/, 'Enter/Send must advance inbox selection via onQuickReplySent on 200 OK')
   assert.match(sendSrc2, /\.\.\.\(requireInitialSession \? \{ require_initial_session: true \} : \{\}\)/, 'buildConversationSendBody must include require_initial_session when true')
+
+  // P1 #2: isInboxQuickReplySessionMismatch unit tests & InboxDetailPane wiring
+  assert.equal(inbox.isInboxQuickReplySessionMismatch('sess-a', 'sess-b'), true, 'different non-empty sessions must report mismatch')
+  assert.equal(inbox.isInboxQuickReplySessionMismatch(' sess-a ', 'sess-a'), false, 'equal trimmed sessions must match')
+  assert.equal(inbox.isInboxQuickReplySessionMismatch('', 'sess-b'), false, 'empty delivery session must not falsely mismatch')
+  assert.equal(inbox.isInboxQuickReplySessionMismatch('sess-a', ''), false, 'empty bind session must not falsely mismatch')
+  assert.equal(inbox.isInboxQuickReplySessionMismatch('sess-a', '00000000-0000-0000-0000-000000000000'), false, 'CONVO_NO_SESSION UUID sentinel must not falsely mismatch')
+  assert.equal(inbox.isInboxQuickReplySessionMismatch('sess-a', '__none__'), false, '__none__ sentinel must not falsely mismatch')
+  assert.equal(inbox.isInboxQuickReplySessionMismatch('__none__', 'sess-b'), false, '__none__ delivery sentinel must not falsely mismatch')
+  assert.match(detailSrc2, /isInboxQuickReplySessionMismatch\(item\.agentSession, liveBind\?\.session\)/, 'InboxDetailPane must guard Quick-Reply with isInboxQuickReplySessionMismatch')
+  assert.match(detailSrc2, /isSessionMismatch \|\|\s*sendingReply/, 'submitQuickReply must reject sending on session mismatch')
+
+  // P1 #4: itemKey-scoped InboxLiveSendState (no parent setLiveSendState(null) clobbering child mount)
+  assert.match(detailSrc2, /interface InboxLiveSendState \{\s*itemKey: string/, 'InboxLiveSendState must carry itemKey')
+  assert.match(detailSrc2, /setLiveSendState\(\(prev\) => \(prev\?\.itemKey === key \? null : prev\)\)/, 'unmount clear must only clear matching itemKey')
+  assert.match(detailSrc2, /const activeLiveSendState = liveSendState && item && liveSendState\.itemKey === item\.itemKey \? liveSendState : null/, 'InboxDetailPane must derive activeLiveSendState synchronously by itemKey')
+  assert.equal(detailSrc2.includes('setLiveSendState(null)'), false, 'parent useEffect must NEVER call bare setLiveSendState(null)')
+
+  // P2 #8: applyLatestAnswerAnchor scoped strictly to latest turn after last .convo-user
+  assert.match(convoSrc2, /if \(kids\[i\]\.classList\.contains\('convo-user'\)\)/, 'applyLatestAnswerAnchor must locate last .convo-user boundary')
+  assert.match(convoSrc2, /const turnKids = lastUserIdx >= 0 \? kids\.slice\(lastUserIdx \+ 1\) : kids/, 'applyLatestAnswerAnchor must slice strictly to latest turn')
+  assert.match(convoSrc2, /turnKids\[prevIdx\]\.classList\.contains\('convo-fold'\)/, 'preceding .convo-fold check must stay inside turnKids')
 }
 
 // ============================================================================

@@ -1166,12 +1166,37 @@ func (s *Server) enrichInboxDeliveryFromConvo(sess *term.Session, pane, agentSes
 	if isInitialNoSession(sid) {
 		sid = ""
 	}
+	var curTurnMark string
+	if len(info.Meta) > 0 {
+		var env inboxMetaEnvelope
+		if json.Unmarshal(info.Meta, &env) == nil && !env.Lost {
+			for _, ws := range env.Workspaces {
+				for _, ag := range ws.Agents {
+					if ag.Exited || ag.PaneID != pane {
+						continue
+					}
+					agSess := strings.TrimSpace(ag.Session)
+					if isInitialNoSession(agSess) {
+						agSess = ""
+					}
+					if agSess != "" && sid != "" && agSess != sid {
+						return
+					}
+					if isActiveInboxStatus(ag.Status) {
+						summary = ""
+					}
+					curTurnMark = opaqueTurnMark(firstNonEmptyStr(ag.TurnMark, ag.Mark))
+					break
+				}
+			}
+		}
+	}
 	if title == "" && summary == "" && sid == "" {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	updated, err := s.store.EnrichActiveInboxDeliveryFromConvo(ctx, sess.OwnerID, sess.HostID, server, pane, sid, cwd, title, summary)
+	updated, err := s.store.EnrichActiveInboxDeliveryFromConvo(ctx, sess.OwnerID, sess.HostID, server, pane, sid, curTurnMark, cwd, title, summary)
 	if err == nil && updated && s.events != nil {
 		s.events.BroadcastInboxStateChanged(sess.OwnerID, "delivery_enriched", sess.HostID, pane)
 	}

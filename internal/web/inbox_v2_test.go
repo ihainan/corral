@@ -2867,6 +2867,23 @@ func TestInboxV3ApiConversationPostUnlockEnrichment(t *testing.T) {
 	sess.SetHerdrIdentity("/run/herdr/enrich.sock", "")
 	srvKey := sess.Info().InboxServerKey
 
+	publishMeta := func(turnMark, status, session string) {
+		raw, err := json.Marshal(herdrSummary{
+			T: "herdr", Session: "default",
+			Workspaces: []herdrWorkspace{{
+				ID: "w1", Label: "AI",
+				Agents: []herdrAgent{{
+					PaneID: "w1:p1", Agent: "devin", Status: status,
+					Session: session, TurnMark: turnMark,
+				}},
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess.PublishMeta(raw)
+	}
+
 	const cwd = "/home/alice/Projects/AI"
 	nowMs := h.store.Now().UnixMilli()
 	rec, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
@@ -2886,9 +2903,11 @@ func TestInboxV3ApiConversationPostUnlockEnrichment(t *testing.T) {
 	d.Feed([]byte("{\"k\":\"u\",\"n\":1,\"id\":\"u1\",\"c\":\"优化 Inbox v3 渲染性能\"}\n{\"k\":\"a\",\"n\":2,\"id\":\"a1\",\"c\":\"已完成卡片去重并减少 DOM 重绘。\"}\n"))
 	st := h.srv.convos.get(sess.ID + "\x00w1:p1")
 	st.bind = &convoBind{Pane: "w1:p1", PID: 10, Start: 20, Session: "sess-devin-1", Agent: "devin", cwd: cwd}
-	st.agent, st.sid, st.log, st.parser = "devin", "sess-devin-1", "/tmp/devin.db", d
+	st.agent, st.sid, st.log, st.parser, st.status = "devin", "sess-devin-1", "/tmp/devin.db", d, "idle"
 	st.located, st.dvTip, st.size, st.pane = time.Now(), 3, 0, "w1:p1"
 	st.done()
+
+	publishMeta("tm1:1", herdr.StatusDone, "sess-devin-1")
 
 	ws, _, err := dialEventsWS(t, h, admin, h.ts.URL)
 	if err != nil {
@@ -2896,6 +2915,7 @@ func TestInboxV3ApiConversationPostUnlockEnrichment(t *testing.T) {
 	}
 	defer ws.Close(websocket.StatusNormalClosure, "")
 
+	// 1. Happy path: idle + matching turn_mark ("tm1:1") enriches title, summary, and session.
 	r := admin.do("GET", "/api/sessions/"+sess.ID+"/conversation?pane=w1:p1", nil)
 	mustStatus(t, r, http.StatusOK, "GET conversation triggers postUnlock enrichment")
 	readWSInboxEvent(t, ws, "delivery_enriched")
@@ -2907,5 +2927,66 @@ func TestInboxV3ApiConversationPostUnlockEnrichment(t *testing.T) {
 	got := byID[rec.ID]
 	if got.Title != "优化 Inbox v3 渲染性能" || got.Summary != "已完成卡片去重并减少 DOM 重绘。" || got.AgentSession != "sess-devin-1" || got.Version != 1 {
 		t.Fatalf("expected postUnlock enrichment of title/summary/session with version=1, got %+v", got)
+	}
+
+	// 2. Sub-case (a): turn_mark mismatch (DB superseded to tm1:2 with empty summary while
+	//    live meta still holds tm1:1) MUST NOT write stale Turn 1 summary onto Turn 2!
+	rec2, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srvKey + "\x00w1:p1", EventKey: "ev-convo-enr-2",
+		Status: "done", AllowBaselineCreate: true, NowMs: nowMs + 1000,
+		Delivery: store.InboxDelivery{
+			Server: srvKey, Pane: "w1:p1", TurnMark: "tm1:2", AgentSession: "sess-devin-1",
+			Title: "优化 Inbox v3 渲染性能", Cwd: cwd, Summary: "",
+			OutcomeKind: store.InboxOutcomeDone, CreatedAt: nowMs + 1000,
+		},
+	})
+	if err != nil || !rec2.Created || rec2.ID != rec.ID {
+		t.Fatalf("supersede to tm1:2: %+v %v", rec2, err)
+	}
+	publishMeta("tm1:1", herdr.StatusDone, "sess-devin-1")
+	rMismatch := admin.do("GET", "/api/sessions/"+sess.ID+"/conversation?pane=w1:p1", nil)
+	mustStatus(t, rMismatch, http.StatusOK, "GET conversation with mismatched turn_mark")
+	byIDMismatch, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rec.ID})
+	if byIDMismatch[rec.ID].Summary != "" {
+		t.Fatalf("turn_mark mismatch MUST NOT write stale summary onto tm1:2, got %q", byIDMismatch[rec.ID].Summary)
+	}
+
+	// 3. Sub-case (b): waiting status (paused mid-turn for user approval/input) MUST NOT
+	//    extract or write mid-turn summary even when turn_mark matches!
+	publishMeta("tm1:2", herdr.StatusDone, "sess-devin-1")
+	st.mu.Lock()
+	st.dvWait = true
+	st.dvWaitFor = "w1:p1\x0010\x0020\x00sess-devin-1"
+	st.dvWaitAt = time.Now()
+	st.located = time.Now()
+	st.mu.Unlock()
+	rWaiting := admin.do("GET", "/api/sessions/"+sess.ID+"/conversation?pane=w1:p1", nil)
+	mustStatus(t, rWaiting, http.StatusOK, "GET conversation while waiting")
+	var waitAns convoAnswer
+	if err := json.Unmarshal([]byte(rWaiting.Body), &waitAns); err != nil {
+		t.Fatalf("unmarshal waiting answer: %v", err)
+	}
+	if waitAns.AgentStatus != "waiting" {
+		t.Fatalf("expected agent_status=waiting for sub-case (b), got %q", waitAns.AgentStatus)
+	}
+	byIDWait, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rec.ID})
+	if byIDWait[rec.ID].Summary != "" {
+		t.Fatalf("waiting status MUST NOT write mid-turn summary, got %q", byIDWait[rec.ID].Summary)
+	}
+
+	// 4. Sub-case (c): live meta showing pane switched to a different session MUST abort enrichment.
+	publishMeta("tm1:2", herdr.StatusDone, "sess-other-switched")
+	st.mu.Lock()
+	st.dvWait = false
+	st.dvWaitFor = ""
+	st.dvWaitAt = time.Time{}
+	st.status = "idle"
+	st.located = time.Now()
+	st.mu.Unlock()
+	rSwitched := admin.do("GET", "/api/sessions/"+sess.ID+"/conversation?pane=w1:p1", nil)
+	mustStatus(t, rSwitched, http.StatusOK, "GET conversation after session switch")
+	byIDSwitched, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rec.ID})
+	if byIDSwitched[rec.ID].Summary != "" {
+		t.Fatalf("switched session in live meta MUST abort summary enrichment, got %q", byIDSwitched[rec.ID].Summary)
 	}
 }

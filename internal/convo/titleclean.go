@@ -511,10 +511,7 @@ func IsAutoWorkspaceSlugTitle(title, cwd string) bool {
 			return false
 		}
 	}
-	if autoWorkspaceSlugDevWords[suffix] {
-		return false
-	}
-	return true
+	return !autoWorkspaceSlugDevWords[suffix]
 }
 
 // CleanTerminalAgentTitle cleans an agent pane's terminal OSC title by

@@ -45,6 +45,7 @@ import {
   computeSnoozePresets,
   formatSnoozeUntil,
   inboxItemConversationKey,
+  isInboxQuickReplySessionMismatch,
   resolveOutcomeFallbackSummary,
   type InboxAskItem,
   type InboxDeliveryItem,
@@ -76,6 +77,7 @@ export interface InboxLiveBinding {
 }
 
 interface InboxLiveSendState {
+  itemKey: string
   bind: ConvoBind | null
   agentStatus?: 'idle' | 'busy' | 'waiting'
 }
@@ -195,6 +197,7 @@ function formatDateTime(ms: number): string {
 // Mounted ONLY for live asks or exact same-turn live deliveries.
 // Strictly excludes Composer, draft auto-restore, terminal takeover, and tab promotion.
 const InboxDetailLiveBody = memo(function InboxDetailLiveBody({
+  itemKey,
   binding,
   active,
   isAsk,
@@ -203,11 +206,12 @@ const InboxDetailLiveBody = memo(function InboxDetailLiveBody({
   onOpenInWorkbench,
   onAskResolved,
 }: {
+  itemKey: string
   binding: InboxLiveBinding
   active: boolean
   isAsk: boolean
   summaryFallback: string
-  onLiveStateChange?: (state: InboxLiveSendState | null) => void
+  onLiveStateChange?: (itemKey: string, state: Omit<InboxLiveSendState, 'itemKey'> | null) => void
   onOpenInWorkbench: () => void
   onAskResolved?: (resolvedKey: string) => void
 }) {
@@ -218,12 +222,13 @@ const InboxDetailLiveBody = memo(function InboxDetailLiveBody({
   const convo = useConversation(sid, active, pane, hostId, false)
 
   useEffect(() => {
-    onLiveStateChange?.({
+    onLiveStateChange?.(itemKey, {
       bind: convo.bind ?? null,
       agentStatus: convo.agentStatus,
     })
   }, [
     onLiveStateChange,
+    itemKey,
     convo.bind?.pane,
     convo.bind?.pid,
     convo.bind?.start,
@@ -235,9 +240,9 @@ const InboxDetailLiveBody = memo(function InboxDetailLiveBody({
 
   useEffect(() => {
     return () => {
-      onLiveStateChange?.(null)
+      onLiveStateChange?.(itemKey, null)
     }
-  }, [onLiveStateChange])
+  }, [onLiveStateChange, itemKey])
 
   const [releasedPermIds, setReleasedPermIds] = useState<ReadonlySet<string>>(() => new Set())
   const [liveReceipts, setLiveReceipts] = useState<PushApprovalReceipt[]>([])
@@ -653,7 +658,6 @@ export const InboxDetailPane = memo(function InboxDetailPane({
     const nextKey = item?.itemKey ?? null
     if (prevItemKeyRef.current !== nextKey) {
       prevItemKeyRef.current = nextKey
-      setLiveSendState(null)
       setMobileReplyOpen(false)
     }
   }, [item?.itemKey])
@@ -781,15 +785,27 @@ export const InboxDetailPane = memo(function InboxDetailPane({
     [quotaResetMs, item?.itemKey],
   )
 
-  const handleLiveStateChange = useCallback((state: InboxLiveSendState | null) => {
-    setLiveSendState(state)
-  }, [])
+  const handleLiveStateChange = useCallback(
+    (key: string, next: Omit<InboxLiveSendState, 'itemKey'> | null) => {
+      if (next === null) {
+        setLiveSendState((prev) => (prev?.itemKey === key ? null : prev))
+      } else {
+        setLiveSendState({ itemKey: key, ...next })
+      }
+    },
+    [],
+  )
 
   const convKey = item ? inboxItemConversationKey(item) : ''
-  const liveBind = liveSendState?.bind ?? null
-  const isAgentBusy = liveSendState?.agentStatus === 'busy' || liveBinding?.row?.status === 'working'
+  const activeLiveSendState = liveSendState && item && liveSendState.itemKey === item.itemKey ? liveSendState : null
+  const liveBind = activeLiveSendState?.bind ?? null
+  const isAgentBusy = activeLiveSendState?.agentStatus === 'busy' || liveBinding?.row?.status === 'working'
   const isConnecting = !isAgentBusy && (!liveBind || liveBind.pid <= 0)
-  const isQuickReplyDisabled = sendingReply || isAgentBusy || isConnecting
+  const isSessionMismatch =
+    item && item.kind === 'delivery'
+      ? isInboxQuickReplySessionMismatch(item.agentSession, liveBind?.session)
+      : false
+  const isQuickReplyDisabled = sendingReply || isAgentBusy || isConnecting || isSessionMismatch
   const canSubmitQuickReply = Boolean(
     canQuickReply && !isQuickReplyDisabled && quickReplyDraft.trim().length > 0,
   )
@@ -804,6 +820,7 @@ export const InboxDetailPane = memo(function InboxDetailPane({
         !liveBind ||
         liveBind.pid <= 0 ||
         isAgentBusy ||
+        isSessionMismatch ||
         sendingReply
       ) {
         return
@@ -863,6 +880,7 @@ export const InboxDetailPane = memo(function InboxDetailPane({
       liveBinding,
       liveBind,
       isAgentBusy,
+      isSessionMismatch,
       sendingReply,
       quickReplyDraft,
       convKey,
@@ -873,13 +891,15 @@ export const InboxDetailPane = memo(function InboxDetailPane({
     ],
   )
 
-  const quickReplyPlaceholder = isAgentBusy
-    ? t('inbox.quickReply.runningPlaceholder')
-    : isConnecting
-      ? t('inbox.quickReply.connectingPlaceholder')
-      : isPhone
-        ? t('inbox.quickReply.placeholderMobile')
-        : t('inbox.quickReply.placeholder')
+  const quickReplyPlaceholder = isSessionMismatch
+    ? t('inbox.quickReply.sessionMismatchPlaceholder')
+    : isAgentBusy
+      ? t('inbox.quickReply.runningPlaceholder')
+      : isConnecting
+        ? t('inbox.quickReply.connectingPlaceholder')
+        : isPhone
+          ? t('inbox.quickReply.placeholderMobile')
+          : t('inbox.quickReply.placeholder')
 
   const handleQuickReplyKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1202,6 +1222,7 @@ export const InboxDetailPane = memo(function InboxDetailPane({
         {canRenderLive && liveBinding ? (
           <InboxDetailLiveBody
             key={`${item.itemKey}:${liveBinding.session.id}:${liveBinding.pane ?? ''}`}
+            itemKey={item.itemKey}
             binding={liveBinding}
             active={active}
             isAsk={isAsk}

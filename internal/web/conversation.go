@@ -4417,7 +4417,7 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 			bindTitle = strings.TrimSpace(ans.Title)
 		}
 		var latestText string
-		if len(ans.Running) == 0 {
+		if ans.AgentStatus == "idle" && len(ans.Running) == 0 {
 			if rep, ok := convo.LastAssistantReply(st.parser); ok {
 				latestText = rep.Text
 			}
