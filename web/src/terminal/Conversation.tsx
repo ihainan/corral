@@ -12533,12 +12533,11 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
               i++
             }
             const isParentCollapsed = !query.trim() && parentFolded.includes(r.key)
-            const isIdleExpanded = idleExpanded.includes(r.key)
+            const isIdleOpen = idleExpanded.includes(r.key)
             const allExpandedVisibleTasks = visibleChildTasks(r, query, false, matchQuery)
             const foldedCmdCandidates = foldBgCmds && !query.trim() ? allExpandedVisibleTasks.filter((x) => x.kind === 'cmd') : []
             const bgCmdsFolded = foldedCmdCandidates.length > 0 && !pickerBgExpanded.includes(r.key)
             const bgCmdsExplicitlyExpanded = foldedCmdCandidates.length > 0 && !bgCmdsFolded
-            const isIdleOpen = isIdleExpanded || bgCmdsExplicitlyExpanded
             const expandedVisibleTasks = foldedCmdCandidates.length > 0
               ? allExpandedVisibleTasks.filter((x) => x.kind !== 'cmd')
               : allExpandedVisibleTasks
@@ -12570,15 +12569,17 @@ export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPi
             const hiddenKids = isParentCollapsed
               ? (childMap.get(r.key) ?? kidsInList).filter((k) => !showWhenParentCollapsed(k))
               : []
-            const mergedTasks = bgCmdsExplicitlyExpanded ? [...rawVisibleTasks, ...foldedCmdCandidates] : rawVisibleTasks
-            const mergedChildren = mergeAndSortChildren(rawVisibleKids, mergedTasks)
+            const mergedChildren = mergeAndSortChildren(rawVisibleKids, rawVisibleTasks)
             const idleSplit =
               !isParentCollapsed && !query.trim()
                 ? splitIdleChildEntries(mergedChildren, isIdleOpen, { openTaskIds })
                 : null
-            const visibleChildren = idleSplit ? idleSplit.visible : mergedChildren
+            const baseVisibleChildren = idleSplit ? idleSplit.visible : mergedChildren
+            const visibleChildren = bgCmdsExplicitlyExpanded
+              ? [...baseVisibleChildren, ...mergeAndSortChildren([], foldedCmdCandidates)]
+              : baseVisibleChildren
             const foldedIdleCount = idleSplit ? idleSplit.foldedCount : 0
-            const canCollapseIdle = !!idleSplit && isIdleExpanded && !bgCmdsExplicitlyExpanded && idleSplit.foldableCount > IDLE_CHILDREN_KEEP
+            const canCollapseIdle = !!idleSplit && isIdleOpen && idleSplit.foldableCount > IDLE_CHILDREN_KEEP
             const collapsedPill = isParentCollapsed
               ? collapsedParentCounts(r, hiddenKids, expandedVisibleTasks)
               : null

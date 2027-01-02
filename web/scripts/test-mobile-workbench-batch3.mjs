@@ -101,7 +101,7 @@ async function runBrowserChecks() {
 
   const mockGitChanges = {
     repo: true,
-    root: '/home/ihainan/projects/corral',
+    root: '/home/alice/projects/corral',
     base: 'origin/main',
     files: [
       {
@@ -226,7 +226,7 @@ async function runBrowserChecks() {
       name: 'debian-dev',
       address: '192.168.100.101',
       port: 22,
-      username: 'ihainan',
+      username: 'alice',
       auth: 'key',
       host_key_trusted: true,
       last_connected_at: nowSec - 180,
@@ -237,7 +237,7 @@ async function runBrowserChecks() {
       name: 'gpu-node-02',
       address: '10.1.13.202',
       port: 22,
-      username: 'ihainan',
+      username: 'alice',
       auth: 'key',
       host_key_trusted: true,
       last_connected_at: nowSec - 1200,
@@ -277,7 +277,7 @@ async function runBrowserChecks() {
                 status: 'idle',
                 name: 'Mobile Workbench Batch 3',
                 title: 'Mobile Workbench Batch 3',
-                cwd: '/home/ihainan/projects/corral',
+                cwd: '/home/alice/projects/corral',
                 since: nowMs - 65000,
               },
               {
@@ -287,7 +287,7 @@ async function runBrowserChecks() {
                 wait_kind: 'approve',
                 name: 'Run Playwright Mobile Visual Regression',
                 title: 'Run Playwright Mobile Visual Regression',
-                cwd: '/home/ihainan/projects/corral',
+                cwd: '/home/alice/projects/corral',
                 since: nowMs - 45000,
               },
               {
@@ -297,7 +297,7 @@ async function runBrowserChecks() {
                 wait_kind: 'question',
                 name: 'Mobile Navigation Architecture RFC',
                 title: 'Mobile Navigation Architecture RFC',
-                cwd: '/home/ihainan/projects/corral',
+                cwd: '/home/alice/projects/corral',
                 since: nowMs - 30000,
               },
             ],
@@ -412,11 +412,11 @@ async function runBrowserChecks() {
     if (p === '/api/sessions/sess-1') return sendJson(mockSessions[0])
     if (p === '/api/sessions/sess-1/card' || p === '/api/sessions/sess-1/conversation/card') {
       return sendJson({
-        cwd: '/home/ihainan/projects/corral',
+        cwd: '/home/alice/projects/corral',
         git: {
           repo: true,
           branch: 'feat/mobile-wb-batch3',
-          root: '/home/ihainan/projects/corral',
+          root: '/home/alice/projects/corral',
           base: 'origin/main',
           changed: 5,
           add: 186,
@@ -429,7 +429,7 @@ async function runBrowserChecks() {
       return sendJson({
         repo: true,
         branch: 'feat/mobile-wb-batch3',
-        root: '/home/ihainan/projects/corral',
+        root: '/home/alice/projects/corral',
         base: 'origin/main',
         work: { files: 5, add: 186, del: 42 },
         against: { files: 5, add: 186, del: 42 },
@@ -442,7 +442,7 @@ async function runBrowserChecks() {
         return sendJson({
           available: true,
           bind: { agent: 'claude', pane: 'pane-approve', pid: 4310, start: 100, session: '22222222-2222-2222-2222-222222222222' },
-          meta: { model: 'claude-opus-4-6', effort: 'high', mode: 'acceptEdits', branch: 'feat/mobile-wb-batch3', cwd: '/home/ihainan/projects/corral', context: 82000, window: 200000 },
+          meta: { model: 'claude-opus-4-6', effort: 'high', mode: 'acceptEdits', branch: 'feat/mobile-wb-batch3', cwd: '/home/alice/projects/corral', context: 82000, window: 200000 },
           agent_status: 'blocked',
           entries: [
             { seq: 1, rev: 1, id: 'u-ap-1', role: 'user', ts: new Date(nowMs - 120000).toISOString(), parts: [{ kind: 'text', text: '把 360px 和 390px 两个断点的回归截图跑完。' }] },
@@ -488,7 +488,7 @@ async function runBrowserChecks() {
         return sendJson({
           available: true,
           bind: { agent: 'claude', pane: 'pane-ask', pid: 4410, start: 100, session: '33333333-3333-3333-3333-333333333333' },
-          meta: { model: 'claude-opus-4-6', effort: 'high', mode: 'default', branch: 'feat/mobile-wb-batch3', cwd: '/home/ihainan/projects/corral', context: 64000, window: 200000 },
+          meta: { model: 'claude-opus-4-6', effort: 'high', mode: 'default', branch: 'feat/mobile-wb-batch3', cwd: '/home/alice/projects/corral', context: 64000, window: 200000 },
           agent_status: 'blocked',
           entries: [
             { seq: 1, rev: 1, id: 'u-q-1', role: 'user', ts: new Date(nowMs - 180000).toISOString(), parts: [{ kind: 'text', text: '起草移动端二期方案，先把几个取舍问清楚。' }] },
@@ -512,7 +512,7 @@ async function runBrowserChecks() {
       return sendJson({
         available: true,
         bind: { agent: 'claude', pane: 'pane-md', pid: 4321, start: 100, session: '11111111-1111-1111-1111-111111111111' },
-        meta: { model: 'claude-sonnet-4-5', effort: 'high', mode: 'default', branch: 'feat/mobile-wb-batch3', cwd: '/home/ihainan/projects/corral', context: 42000, window: 200000 },
+        meta: { model: 'claude-sonnet-4-5', effort: 'high', mode: 'default', branch: 'feat/mobile-wb-batch3', cwd: '/home/alice/projects/corral', context: 42000, window: 200000 },
         agent_status: 'idle',
         entries: [
           { seq: 1, rev: 1, id: 'u-1', role: 'user', ts: new Date(nowMs - 60000).toISOString(), parts: [{ kind: 'text', text: '列出移动端各模块对比表，并检查 360px 窄屏下的表格横向滚动。' }] },
@@ -535,7 +535,7 @@ async function runBrowserChecks() {
             '',
             ' Do you want to proceed?',
             ' ❯ 1. Yes',
-            "   2. Yes, and don't ask again for similar commands in /home/ihainan/projects/corral",
+            "   2. Yes, and don't ask again for similar commands in /home/alice/projects/corral",
             '   3. No, and tell Claude what to do differently',
             '',
             ' Esc to cancel',
@@ -550,7 +550,7 @@ async function runBrowserChecks() {
             log_tool_name: 'Bash',
             log_command: longBashCmd,
             log_description: 'Run headless mobile visual regression suite and export screenshots',
-            log_cwd: '/home/ihainan/projects/corral',
+            log_cwd: '/home/alice/projects/corral',
           })
         }
         if (pane === 'pane-ask') {
