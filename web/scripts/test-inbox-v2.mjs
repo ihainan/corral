@@ -20,6 +20,7 @@ function transpile(rel, replacements = {}) {
 }
 
 const sanitizerUrl = toDataUrl(transpile('../src/terminal/displaySanitizer.ts'))
+const sanitizer = await import(sanitizerUrl)
 const inbox = await import(
   toDataUrl(
     transpile('../src/terminal/inboxPolicy.ts', {
@@ -737,10 +738,251 @@ function makeDelivery(overrides = {}) {
     'inbox.snapshot.endedNote',
     'inbox.waitFallback.approve',
     'inbox.outcomeFallback.rateLimit',
+    'inbox.recentRetentionHint',
+    'inbox.groupTurnsPill',
+    'inbox.turnLatest',
+    'inbox.turnEarlier',
+    'inbox.markedGroupDoneToast',
+    'inbox.statusShortcutHint',
+    'inbox.returnToInbox',
+    'inbox.returnToInboxRemaining',
+    'inbox.doneAndNext',
+    'inbox.syncingTitle',
+    'inbox.syncErrorTitle',
   ]) {
     const count = (i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g')) || []).length
     assert.equal(count, 2, `i18n key ${key} must exist in both zh-CN and en (found ${count})`)
   }
+}
+
+// ============================================================================
+// 10. sanitizeAgentDisplayTitle: shell launch command cleaning & cwd fallback
+// ============================================================================
+{
+  assert.equal(
+    sanitizer.sanitizeAgentDisplayTitle(
+      'cd /home/ihainan/shared/Projects/AI/Corral-wb && exec ag',
+      '/home/ihainan/shared/Projects/AI/Corral-wb',
+    ),
+    'Corral-wb',
+    'cd ... && exec ag must fall back to project directory basename',
+  )
+  assert.equal(
+    sanitizer.sanitizeAgentDisplayTitle(
+      "cd '/work/my-app' ; env FOO=1 BAR=2 exec claude --resume",
+      '/work/my-app/',
+    ),
+    'my-app',
+    'cd ... ; env ... exec claude must fall back to project basename',
+  )
+  assert.equal(
+    sanitizer.sanitizeAgentDisplayTitle('exec agy --model fast', '/work/demo-repo'),
+    'demo-repo',
+    'exec agy must fall back to project basename',
+  )
+  assert.equal(
+    sanitizer.sanitizeAgentDisplayTitle('/bin/bash -lc "codex run"', '/Users/alice/service-api'),
+    'service-api',
+    'bash -lc must fall back to project basename',
+  )
+  assert.equal(
+    sanitizer.sanitizeAgentDisplayTitle('sh -c "claude"', '/home/ihainan'),
+    '',
+    '/home/<user> is excluded so launch command never leaks',
+  )
+  assert.equal(
+    sanitizer.sanitizeAgentDisplayTitle('cd /tmp && exec ag', '~'),
+    '',
+    '~ is excluded so launch command never leaks',
+  )
+  assert.equal(
+    sanitizer.sanitizeAgentDisplayTitle('  ', '/Users/alice/corral-ui/'),
+    'corral-ui',
+    'blank title falls back to valid cwd basename',
+  )
+  assert.equal(
+    sanitizer.sanitizeAgentDisplayTitle('Fix OAuth token refresh', '/work/Corral-wb'),
+    'Fix OAuth token refresh',
+    'normal task title must not be altered',
+  )
+  assert.equal(
+    sanitizer.sanitizeAgentDisplayTitle('Run cd test suite', '/work/Corral-wb'),
+    'Run cd test suite',
+    'normal title containing "cd" must not be misclassified',
+  )
+
+  // Verify buildInboxV2Projection cleans dirty DB delivery & live ask titles
+  const projDirty = inbox.buildInboxV2Projection(
+    [
+      makeLive({
+        key: 's1:p-dirty-ask',
+        pane: 'p-dirty-ask',
+        status: 'blocked',
+        waitKind: 'approve',
+        title: 'cd /home/ihainan/shared/Projects/AI/Corral-wb && exec ag',
+        cwd: '/home/ihainan/shared/Projects/AI/Corral-wb',
+      }),
+    ],
+    [
+      makeDelivery({
+        id: 501,
+        pane: 'p-dirty-deliv',
+        title: 'cd /home/ihainan/shared/Projects/AI/Corral-wb && exec ag',
+        cwd: '/home/ihainan/shared/Projects/AI/Corral-wb',
+      }),
+    ],
+    NOW,
+  )
+  assert.equal(projDirty.asks[0].title, 'Corral-wb')
+  assert.equal(projDirty.pendingDeliveries[0].title, 'Corral-wb')
+}
+
+// ============================================================================
+// 11. Abnormal outcomes prioritized ahead of normal 'done' in pendingDeliveries
+// ============================================================================
+{
+  const deliveries = [
+    makeDelivery({ id: 601, pane: 'p-done-new', outcome_kind: 'done', created_at: NOW - 1_000 }),
+    makeDelivery({ id: 602, pane: 'p-fail-old', outcome_kind: 'failed', created_at: NOW - 20_000 }),
+    makeDelivery({ id: 603, pane: 'p-rl-mid', outcome_kind: 'rate_limit', created_at: NOW - 10_000 }),
+    makeDelivery({ id: 604, pane: 'p-exit-older', outcome_kind: 'abnormal_exit', created_at: NOW - 30_000 }),
+    makeDelivery({ id: 605, pane: 'p-done-old', outcome_kind: 'done', created_at: NOW - 5_000 }),
+  ]
+  const proj = inbox.buildInboxV2Projection([], deliveries, NOW)
+  assert.deepEqual(
+    proj.pendingDeliveries.map((d) => d.id),
+    [603, 602, 604, 601, 605],
+    'abnormal outcomes (rate_limit/failed/abnormal_exit) must sort before done, newest first within each tier',
+  )
+}
+
+// ============================================================================
+// 12. groupPendingDeliveriesBySession: multi-turn collapse & cross-session isolation
+// ============================================================================
+{
+  const deliveries = [
+    makeDelivery({ id: 701, pane: 'p1', agent_session: 'ag-1', created_at: NOW - 1_000, outcome_kind: 'done' }),
+    makeDelivery({ id: 702, pane: 'p1', agent_session: 'ag-1', created_at: NOW - 10_000, outcome_kind: 'failed' }),
+    makeDelivery({ id: 703, pane: 'p1', agent_session: 'ag-1', created_at: NOW - 20_000, outcome_kind: 'done' }),
+    makeDelivery({ id: 704, pane: 'p2', agent_session: 'ag-2', created_at: NOW - 2_000, outcome_kind: 'done' }),
+    makeDelivery({ id: 705, pane: '', agent_session: '', instance_id: '', created_at: NOW - 3_000, outcome_kind: 'done' }),
+    makeDelivery({ id: 706, pane: '', agent_session: '', instance_id: '', created_at: NOW - 4_000, outcome_kind: 'done' }),
+  ]
+  const proj = inbox.buildInboxV2Projection([], deliveries, NOW)
+  const groups = inbox.groupPendingDeliveriesBySession(proj.pendingDeliveries)
+
+  // p1/ag-1 collapses into 1 group of 3 turns; p2/ag-2 is separate; empty-identity items stay separate
+  assert.equal(groups.length, 4, 'same session collapses while different sessions and empty identities stay separate')
+  const g1 = groups[0]
+  assert.equal(g1.lead.id, 702, 'abnormal turn leads the p1/ag-1 group')
+  assert.deepEqual(
+    g1.olderTurns.map((t) => t.id),
+    [701, 703],
+    'olderTurns are sorted newest first',
+  )
+  assert.equal(g1.actionableTurns.length, 3, 'actionableTurns collects all pending turns for batch complete')
+  assert.equal(g1.hasError, true)
+  const g2 = groups.find((g) => g.lead.id === 704)
+  assert.ok(g2)
+  assert.equal(g2.allTurns.length, 1)
+  assert.equal(g2.hasError, false)
+}
+
+// ============================================================================
+// 13. formatSnoozeUntil (same-day / tomorrow / multi-day) & formatInboxShortAgo
+// ============================================================================
+{
+  const base = new Date(2027, 4, 10, 14, 0, 0, 0).getTime() // 2027-05-10 14:00 local
+  const sameDay = new Date(2027, 4, 10, 16, 30, 0, 0).getTime()
+  const tomorrow = new Date(2027, 4, 11, 9, 0, 0, 0).getTime()
+  const threeDaysLater = new Date(2027, 4, 13, 8, 5, 0, 0).getTime()
+
+  assert.equal(inbox.formatSnoozeUntil(sameDay, base, 'zh-CN'), '16:30')
+  assert.equal(inbox.formatSnoozeUntil(sameDay, base, 'en'), '16:30')
+  assert.equal(inbox.formatSnoozeUntil(tomorrow, base, 'zh-CN'), '明天 09:00')
+  assert.equal(inbox.formatSnoozeUntil(tomorrow, base, 'en'), 'Tomorrow 09:00')
+  assert.equal(inbox.formatSnoozeUntil(threeDaysLater, base, 'zh-CN'), '05-13 08:05')
+  assert.equal(inbox.formatSnoozeUntil(threeDaysLater, base, 'en'), '05-13 08:05')
+
+  assert.equal(inbox.formatInboxShortAgo(base - 20_000, base, 'zh-CN'), '刚刚')
+  assert.equal(inbox.formatInboxShortAgo(base - 20_000, base, 'en'), 'now')
+  assert.equal(inbox.formatInboxShortAgo(base - 5 * 60_000, base, 'zh-CN'), '5 分钟')
+  assert.equal(inbox.formatInboxShortAgo(base - 5 * 60_000, base, 'en'), '5m')
+  assert.equal(inbox.formatInboxShortAgo(base - 3 * 3_600_000, base, 'zh-CN'), '3 小时')
+  assert.equal(inbox.formatInboxShortAgo(base - 3 * 3_600_000, base, 'en'), '3h')
+  assert.equal(inbox.formatInboxShortAgo(base - 2 * 86_400_000, base, 'zh-CN'), '2 天')
+  assert.equal(inbox.formatInboxShortAgo(base - 2 * 86_400_000, base, 'en'), '2d')
+}
+
+// ============================================================================
+// 14. Single-column Enter drill-down & Visible Queue Selection Consistency
+// ============================================================================
+{
+  const baseCtx = {
+    active: true,
+    modalOpen: false,
+    menuOpen: false,
+    inInput: false,
+    inTerminal: false,
+    inApprovalForm: false,
+    tab: 'pending',
+    selectedKind: 'delivery',
+    selectedPinnedCompleted: false,
+    selectedCanSnooze: true,
+    canUndo: false,
+  }
+  assert.deepEqual(
+    inbox.resolveInboxShortcut({ key: 'Enter' }, { ...baseCtx, canOpenDetail: false }),
+    { action: 'ignore' },
+    'Enter stays ignored in split layout or when canOpenDetail is false',
+  )
+  assert.deepEqual(
+    inbox.resolveInboxShortcut({ key: 'Enter' }, { ...baseCtx, canOpenDetail: true }),
+    { action: 'open_detail' },
+    'Enter opens detail in single-column list mode when an item is selected',
+  )
+  assert.deepEqual(
+    inbox.resolveInboxShortcut({ key: 'Enter' }, { ...baseCtx, canOpenDetail: true, selectedKind: null }),
+    { action: 'ignore' },
+    'Enter stays ignored when no item is selected',
+  )
+
+  // Visible queue selection consistency:
+  // If previously selected item A is filtered out (only B remains), split layout jumps to B;
+  // if filtered list is empty, split layout clears to null (never retains hidden A!).
+  assert.deepEqual(
+    inbox.resolveVisibleInboxSelection({
+      openedItemKey: 'deliv:A',
+      navigableKeys: ['deliv:B', 'deliv:C'],
+      isSplitLayout: true,
+    }),
+    { nextKey: 'deliv:B', closeDrill: false },
+  )
+  assert.deepEqual(
+    inbox.resolveVisibleInboxSelection({
+      openedItemKey: 'deliv:A',
+      navigableKeys: [],
+      isSplitLayout: true,
+    }),
+    { nextKey: null, closeDrill: false },
+  )
+  assert.deepEqual(
+    inbox.resolveVisibleInboxSelection({
+      openedItemKey: 'deliv:A',
+      navigableKeys: ['deliv:B'],
+      isSplitLayout: false,
+    }),
+    { nextKey: null, closeDrill: true },
+    'single-column mode clears selection and closes drill when opened item leaves visible queue',
+  )
+  assert.deepEqual(
+    inbox.resolveVisibleInboxSelection({
+      openedItemKey: 'deliv:B',
+      navigableKeys: ['deliv:B', 'deliv:C'],
+      isSplitLayout: false,
+    }),
+    { nextKey: 'deliv:B', closeDrill: false },
+  )
 }
 
 console.log('test-inbox-v2: all assertions passed')

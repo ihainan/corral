@@ -12666,6 +12666,13 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			s.waitAlerts.resetApprovalCount(tag)
 			s.waitAlerts.resetDoneCount(tag)
 		}
+		if (what == "send" || what == "send_now") && b.Pane != "" {
+			agSess := strings.TrimSpace(b.Session)
+			if front != nil && strings.TrimSpace(front.sid) != "" {
+				agSess = strings.TrimSpace(front.sid)
+			}
+			s.autoCompleteDeliveriesOnUserContinue(r.Context(), sess, b.Pane, agSess, false)
+		}
 		if what == "reply" && !b.Fill && semInstanceID != "" {
 			if corraldLogCursor != nil {
 				if semToolName == "" && corraldLogCursor.ToolName != "" {

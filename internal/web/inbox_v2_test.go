@@ -694,28 +694,28 @@ func TestInboxV2SnoozeRulesAndAutoWake(t *testing.T) {
 		t.Fatalf("expected p-rl to remain snoozed, got %+v", byID[rRL.ID])
 	}
 
-	// 4. New delivery on a snoozed pane wakes the earlier snoozed delivery automatically!
+	// 4. New delivery on a snoozed pane MUST NOT forcibly wake the earlier
+	//    user-snoozed delivery; it stays snoozed until expiry or live blocked.
 	rWakeByNew, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
 		HostID: hostID, ScopeKey: srvKey + "\x00p-rl", EventKey: "ev-rl-2", Status: "done", AllowBaselineCreate: true, NowMs: curNow.Add(time.Minute).UnixMilli(),
 		Delivery: store.InboxDelivery{Server: srvKey, Pane: "p-rl", OutcomeKind: store.InboxOutcomeDone},
 	})
-	if err != nil || !rWakeByNew.Created || !rWakeByNew.WokeSnoozed {
-		t.Fatalf("expected new delivery on snoozed pane to wake older snoozed delivery, got %+v err=%v", rWakeByNew, err)
+	if err != nil || !rWakeByNew.Created || rWakeByNew.WokeSnoozed {
+		t.Fatalf("expected new delivery on snoozed pane to be created without waking older snoozed delivery, got %+v err=%v", rWakeByNew, err)
 	}
 	byID2, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rRL.ID})
-	if byID2[rRL.ID].State != store.InboxDeliveryStatePending || byID2[rRL.ID].SnoozedUntil != 0 {
-		t.Fatalf("expected older snoozed delivery woken by new delivery, got %+v", byID2[rRL.ID])
+	if byID2[rRL.ID].State != store.InboxDeliveryStateSnoozed || byID2[rRL.ID].SnoozedUntil != until3d {
+		t.Fatalf("expected older snoozed delivery to stay snoozed until expiry, got %+v", byID2[rRL.ID])
+	}
+	_, countsBeforeExp, err := h.store.ListUserInboxDeliveries(ctx, uid, curNow.Add(2*time.Minute).UnixMilli(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if countsBeforeExp.PendingDeliveries != 3 || countsBeforeExp.SnoozedDeliveries != 1 {
+		t.Fatalf("expected pending=3 snoozed=1 before expiry, got counts=%+v", countsBeforeExp)
 	}
 
-	// Re-snooze rRL with new version to verify time-based expiry auto-wake on GET /api/inbox/state!
-	rReSnooze := alice.do("POST", "/api/inbox/deliveries/update", map[string]any{
-		"action":   "snooze",
-		"until_ms": until3d,
-		"items":    []map[string]any{{"id": rRL.ID, "expected_version": byID2[rRL.ID].Version}},
-	})
-	mustStatus(t, rReSnooze, http.StatusOK, "re-snooze rRL for expiry check")
-
-	// 5. Advancing clock past snoozed_until auto-wakes p-rl on GET /api/inbox/state!
+	// 5. Advancing clock 4 days past snoozed_until auto-wakes p-rl on GET /api/inbox/state!
 	curNow = curNow.Add(4 * 24 * time.Hour)
 	stResp := alice.do("GET", "/api/inbox/state", nil)
 	mustStatus(t, stResp, http.StatusOK, "GET /api/inbox/state after expiry")
@@ -723,6 +723,10 @@ func TestInboxV2SnoozeRulesAndAutoWake(t *testing.T) {
 	_ = json.Unmarshal([]byte(stResp.Body), &stBody)
 	if stBody.Counts.SnoozedDeliveries != 0 || stBody.Counts.PendingDeliveries != 4 {
 		t.Fatalf("expected expired snooze auto-woken to pending=4 snoozed=0, got counts=%+v", stBody.Counts)
+	}
+	byID3, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rRL.ID})
+	if byID3[rRL.ID].State != store.InboxDeliveryStatePending || byID3[rRL.ID].SnoozedUntil != 0 {
+		t.Fatalf("expected rRL woken to pending after expiry, got %+v", byID3[rRL.ID])
 	}
 }
 
@@ -1485,8 +1489,8 @@ func TestInboxV2AbnormalExitHeterogeneousServerKeyNextRoundNoMerge(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if counts.PendingDeliveries != 2 || counts.SnoozedDeliveries != 0 || len(list) != 2 {
-		t.Fatalf("expected brand-new pending abnormal_exit (waking older snoozed failure -> 2 pending), got counts=%+v list=%+v", counts, list)
+	if counts.PendingDeliveries != 1 || counts.SnoozedDeliveries != 1 || len(list) != 2 {
+		t.Fatalf("expected brand-new pending abnormal_exit while older snoozed failure stays snoozed (pending=1 snoozed=1), got counts=%+v list=%+v", counts, list)
 	}
 	foundNewExit := false
 	for _, d := range list {
@@ -1921,7 +1925,29 @@ func TestInboxV2FocusedPaneWorkingToIdleRecordsDeliveries(t *testing.T) {
 	pIdle2 := herdr.Pane{ID: "w1:p1", Agent: "agy", AgentStatus: herdr.StatusIdle, AgentSession: sessInfo, TerminalID: "term_fg", StateSeq: 12, Title: "Round 2"}
 	runStep(pIdle2, false, &herdr.Transition{Pane: pIdle2, From: herdr.StatusWorking, To: herdr.StatusIdle})
 
+	wantM1 := opaqueTurnMark("term_fg#10")
+	wantM2 := opaqueTurnMark("term_fg#12")
+	listMid, countsMid, err := h.store.ListUserInboxDeliveries(ctx, uid, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if countsMid.PendingDeliveries != 2 || len(listMid) != 2 {
+		t.Fatalf("expected 2 pending deliveries right after round 2, got counts=%+v list=%+v", countsMid, listMid)
+	}
+	byMarkMid := map[string]store.InboxDelivery{}
+	for _, d := range listMid {
+		byMarkMid[d.TurnMark] = d
+	}
+	if byMarkMid[wantM1].ID == 0 || byMarkMid[wantM1].ReadAt != 0 || byMarkMid[wantM1].State != store.InboxDeliveryStatePending {
+		t.Fatalf("expected unwatched round 1 pending & unread, got %+v", byMarkMid[wantM1])
+	}
+	if byMarkMid[wantM2].ID == 0 || byMarkMid[wantM2].ReadAt <= 0 || byMarkMid[wantM2].State != store.InboxDeliveryStatePending {
+		t.Fatalf("expected watched round 2 pending with read_at > 0 before next turn, got %+v", byMarkMid[wantM2])
+	}
+
 	// 4. Round 3: working -> idle with Interrupted=true -> MUST NOT create a 3rd delivery!
+	//    Entering working auto-completes the already-read watched round 2 (P1.3),
+	//    while leaving unread round 1 pending.
 	pWork3 := herdr.Pane{ID: "w1:p1", Agent: "agy", AgentStatus: herdr.StatusWorking, AgentSession: sessInfo, TerminalID: "term_fg", StateSeq: 13}
 	runStep(pWork3, false, &herdr.Transition{Pane: pWork3, From: herdr.StatusIdle, To: herdr.StatusWorking})
 	pInt3 := herdr.Pane{ID: "w1:p1", Agent: "agy", AgentStatus: herdr.StatusIdle, AgentSession: sessInfo, TerminalID: "term_fg", StateSeq: 14, Title: "Interrupted"}
@@ -1931,20 +1957,18 @@ func TestInboxV2FocusedPaneWorkingToIdleRecordsDeliveries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if counts.PendingDeliveries != 2 || len(list) != 2 {
-		t.Fatalf("expected exactly 2 pending deliveries for rounds 1 & 2, got counts=%+v list=%+v", counts, list)
+	if counts.PendingDeliveries != 1 || counts.RecentDone != 1 || len(list) != 2 {
+		t.Fatalf("expected 1 pending (unread round 1) and 1 done (watched round 2 auto-completed on round 3 working), got counts=%+v list=%+v", counts, list)
 	}
-	wantM1 := opaqueTurnMark("term_fg#10")
-	wantM2 := opaqueTurnMark("term_fg#12")
 	byMark := map[string]store.InboxDelivery{}
 	for _, d := range list {
 		byMark[d.TurnMark] = d
 	}
 	if byMark[wantM1].ID == 0 || byMark[wantM1].ReadAt != 0 || byMark[wantM1].State != store.InboxDeliveryStatePending {
-		t.Fatalf("expected unwatched round 1 pending & unread, got %+v", byMark[wantM1])
+		t.Fatalf("expected unwatched round 1 still pending & unread, got %+v", byMark[wantM1])
 	}
-	if byMark[wantM2].ID == 0 || byMark[wantM2].ReadAt <= 0 || byMark[wantM2].State != store.InboxDeliveryStatePending {
-		t.Fatalf("expected watched round 2 pending with read_at > 0, got %+v", byMark[wantM2])
+	if byMark[wantM2].ID == 0 || byMark[wantM2].ReadAt <= 0 || byMark[wantM2].State != store.InboxDeliveryStateDone {
+		t.Fatalf("expected watched round 2 auto-completed to done on next working turn, got %+v", byMark[wantM2])
 	}
 }
 
@@ -2027,4 +2051,288 @@ func TestInboxV2SummaryBackfillWithoutNotifyPrefsAndWatchedPane(t *testing.T) {
 	}
 	list, _, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 100)
 	t.Fatalf("timed out waiting for async summary backfill; got deliveries=%+v", list)
+}
+
+func TestInboxV2ShellLaunchTitleCleaningAndDynamicUpgrade(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	hostID := createTestHostForInboxV2(t, alice, "title-clean-box")
+	ctx := t.Context()
+
+	const herdrSrv = "herdr:/run/herdr/title.sock:default"
+	const projectCwd = "/home/ihainan/tmp/inboxv2_1798849481/Projects/Corral-Inbox-Core"
+	const launchCmd = "cd /home/ihainan/tmp/inboxv2_1798849481/Projects/Corral-Inbox-Core && exec ag"
+
+	// 1. inboxTitleForAgent strips shell launch commands and falls back to cwd basename,
+	//    while excluding pure home directories like /home/alice.
+	if got := inboxTitleForAgent(herdrAgent{Agent: "agy", Title: launchCmd, Cwd: projectCwd}, ""); got != "Corral-Inbox-Core" {
+		t.Fatalf("inboxTitleForAgent launch cmd fallback = %q, want Corral-Inbox-Core", got)
+	}
+	if got := inboxTitleForAgent(herdrAgent{Agent: "agy", Title: launchCmd, Cwd: "/home/alice"}, ""); got != "" {
+		t.Fatalf("inboxTitleForAgent pure home dir should return empty, got %q", got)
+	}
+	if got := inboxTitleForAgent(herdrAgent{Agent: "claude", Title: "Fix exec timeout in runner", Cwd: projectCwd}, ""); got != "Fix exec timeout in runner" {
+		t.Fatalf("inboxTitleForAgent must preserve normal semantic title, got %q", got)
+	}
+
+	// 2. Recording a delivery whose raw Title is a shell launch command persists
+	//    the clean cwd project fallback (never "cd ... && exec ag").
+	h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+		OwnerID: uid, HostID: hostID, Server: herdrSrv, SourceLabel: "herdr:default", SourceKind: "herdr",
+		AllowBaseline: true,
+		Workspaces: []herdrWorkspace{{
+			ID: "w1", Label: "",
+			Agents: []herdrAgent{{
+				PaneID: "p-title", Agent: "agy", Status: herdr.StatusDone,
+				Session: "s-title", Title: launchCmd, Cwd: projectCwd, Mark: "termT#1",
+			}},
+		}},
+	})
+	list1, _, err := h.store.ListUserInboxDeliveries(ctx, uid, 0, 100)
+	if err != nil || len(list1) != 1 {
+		t.Fatalf("expected 1 delivery, got list=%+v err=%v", list1, err)
+	}
+	if list1[0].Title != "Corral-Inbox-Core" {
+		t.Fatalf("expected clean cwd fallback title Corral-Inbox-Core, got %q", list1[0].Title)
+	}
+
+	// 3. Also verify recordExitedAgentInboxDelivery cleans launch command titles.
+	exitCode := 1
+	h.srv.recordExitedAgentInboxDelivery(store.ExitedAgent{
+		OwnerID: uid, HostID: hostID, InstanceID: "inst-launch-exit",
+		Backend: "herdr", ServerKey: herdrSrv, MuxSession: "default",
+		PaneID: "p-exit-title", Agent: "agy", Title: launchCmd, Cwd: projectCwd,
+		ExitCode: &exitCode, ExitAbnormal: true, FailKind: "exit_code",
+	})
+	listExit, _, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 100)
+	var foundExit store.InboxDelivery
+	for _, d := range listExit {
+		if d.InstanceID == "inst-launch-exit" {
+			foundExit = d
+		}
+	}
+	if foundExit.Title != "Corral-Inbox-Core" {
+		t.Fatalf("exited agent launch cmd title must fall back to Corral-Inbox-Core, got %q", foundExit.Title)
+	}
+
+	// 4. When agyTitler resolves a shorter semantic ThreadTitle later on a non-delivery
+	//    idle poll, UpgradePendingDeliveryTitle upgrades the delivery title regardless of length!
+	ws, _, err := dialEventsWS(t, h, alice, h.ts.URL)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer ws.Close(websocket.StatusNormalClosure, "")
+
+	h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+		OwnerID: uid, HostID: hostID, Server: herdrSrv, SourceLabel: "herdr:default", SourceKind: "herdr",
+		AllowBaseline: true,
+		Workspaces: []herdrWorkspace{{
+			ID: "w1", Label: "",
+			Agents: []herdrAgent{{
+				PaneID: "p-title", Agent: "agy", Status: herdr.StatusIdle,
+				Session: "s-title", Title: launchCmd, ThreadTitle: "修复登录 403", Cwd: projectCwd, Mark: "termT#1",
+			}},
+		}},
+	})
+	readWSInboxEvent(t, ws, "delivery_recorded")
+
+	byID, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{list1[0].ID})
+	if byID[list1[0].ID].Title != "修复登录 403" {
+		t.Fatalf("expected dynamic ThreadTitle upgrade to \"修复登录 403\", got %q", byID[list1[0].ID].Title)
+	}
+}
+
+func TestInboxV2AutoCompletePendingDeliveriesOnContinue(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	hostID := createTestHostForInboxV2(t, alice, "auto-done-box")
+	ctx := t.Context()
+
+	const sockPath = "/run/herdr/cont.sock"
+	sess := term.NewObservedSession(term.ObservedSessionSpec{
+		OwnerID: uid, HostID: hostID, HostName: "auto-done-box",
+		Persistence: store.PersistHerdr, MuxSession: "default", HerdrSession: "default",
+		HerdrSocketPath: sockPath, SourceLabel: "herdr:default",
+		IdentityTuple: term.ObservedIdentity{
+			HostID: hostID, MuxKind: store.PersistHerdr, SocketPath: sockPath, SessionID: "default", SessionName: "default",
+		},
+	})
+	srvKey := sess.Info().InboxServerKey
+	nowMs := h.store.Now().UnixMilli()
+
+	// Seed 4 pending deliveries on pane p1:
+	//  - dRead: session s1, done, read_at > 0 -> SHOULD auto-complete on working (requireRead=true)
+	//  - dUnread: session s1, done, read_at == 0 -> MUST stay pending on working (requireRead=true)
+	//  - dCrash: session s1, abnormal_exit, read_at > 0 -> MUST NEVER auto-complete
+	//  - dOtherSess: session s2, done, read_at > 0 -> MUST NOT be touched by s1
+	mk := func(ev, agSess, outcome string, read bool) int64 {
+		r, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+			HostID: hostID, ScopeKey: srvKey + "\x00p1:" + ev, EventKey: ev,
+			Status: "done", AllowBaselineCreate: true, NowMs: nowMs,
+			Delivery: store.InboxDelivery{
+				Server: srvKey, Pane: "p1", AgentSession: agSess,
+				OutcomeKind: outcome, Title: ev, CreatedAt: nowMs,
+			},
+		})
+		if err != nil || !r.Created {
+			t.Fatalf("seed %s: %+v %v", ev, r, err)
+		}
+		if read {
+			if _, err := h.store.UpdateUserInboxDeliveries(ctx, uid, "mark_read",
+				[]store.InboxDeliveryUpdateItem{{ID: r.ID, ExpectedVersion: 1}}, 0, nowMs+100); err != nil {
+				t.Fatalf("mark_read %s: %v", ev, err)
+			}
+		}
+		return r.ID
+	}
+	idRead := mk("ev-cont-read", "s1", store.InboxOutcomeDone, true)
+	idUnread := mk("ev-cont-unread", "s1", store.InboxOutcomeDone, false)
+	idCrash := mk("ev-cont-crash", "s1", store.InboxOutcomeAbnormalExit, true)
+	idOther := mk("ev-cont-other", "s2", store.InboxOutcomeDone, true)
+
+	// 1. External/CLI working turn on session s1 (requireRead=true):
+	//    auto-completes ONLY idRead; keeps idUnread, idCrash, and idOther pending!
+	h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+		OwnerID: uid, HostID: hostID, Server: srvKey, SourceLabel: "herdr:default", SourceKind: "herdr",
+		AllowBaseline: true, NowMs: nowMs + 1000,
+		Workspaces: []herdrWorkspace{{
+			ID: "w1", Label: "repo",
+			Agents: []herdrAgent{{PaneID: "p1", Agent: "claude", Status: herdr.StatusWorking, Session: "s1"}},
+		}},
+	})
+	got1, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{idRead, idUnread, idCrash, idOther})
+	if got1[idRead].State != store.InboxDeliveryStateDone || got1[idRead].DoneAt <= 0 {
+		t.Fatalf("read pending delivery must auto-complete on working, got %+v", got1[idRead])
+	}
+	if got1[idUnread].State != store.InboxDeliveryStatePending {
+		t.Fatalf("unread pending delivery must stay pending on working (requireRead=true), got %+v", got1[idUnread])
+	}
+	if got1[idCrash].State != store.InboxDeliveryStatePending {
+		t.Fatalf("abnormal_exit delivery must never auto-complete, got %+v", got1[idCrash])
+	}
+	if got1[idOther].State != store.InboxDeliveryStatePending {
+		t.Fatalf("other session delivery must not be affected, got %+v", got1[idOther])
+	}
+
+	// 2. Direct user send in Corral UI (requireRead=false):
+	//    immediately auto-completes unread idUnread of session s1 + broadcasts WS event,
+	//    while still preserving abnormal_exit idCrash and other session idOther!
+	ws, _, err := dialEventsWS(t, h, alice, h.ts.URL)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer ws.Close(websocket.StatusNormalClosure, "")
+
+	n := h.srv.autoCompleteDeliveriesOnUserContinue(ctx, sess, "p1", "s1", false)
+	if n != 1 {
+		t.Fatalf("expected autoCompleteDeliveriesOnUserContinue to complete 1 row (idUnread), got %d", n)
+	}
+	readWSInboxEvent(t, ws, "auto_done_on_continue")
+
+	got2, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{idUnread, idCrash, idOther})
+	if got2[idUnread].State != store.InboxDeliveryStateDone || got2[idUnread].ReadAt <= 0 || got2[idUnread].DoneAt <= 0 {
+		t.Fatalf("direct user continue must complete unread pending delivery and set read_at, got %+v", got2[idUnread])
+	}
+	if got2[idCrash].State != store.InboxDeliveryStatePending {
+		t.Fatalf("direct user continue must keep abnormal_exit pending, got %+v", got2[idCrash])
+	}
+	if got2[idOther].State != store.InboxDeliveryStatePending {
+		t.Fatalf("direct user continue must not affect other session, got %+v", got2[idOther])
+	}
+}
+
+func TestInboxV2SummaryBackfillSkipsCacheWhenTurnAdvanced(t *testing.T) {
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	hostID := createTestHostForInboxV2(t, alice, "bf-guard-box")
+	ctx := t.Context()
+
+	origDelay := inboxSummaryBackfillDelay
+	inboxSummaryBackfillDelay = 15 * time.Millisecond
+	t.Cleanup(func() { inboxSummaryBackfillDelay = origDelay })
+
+	const sockPath = "/run/herdr/bf-guard.sock"
+	sess := term.NewObservedSession(term.ObservedSessionSpec{
+		OwnerID: uid, HostID: hostID, HostName: "bf-guard-box",
+		Persistence: store.PersistHerdr, MuxSession: "default", HerdrSession: "default",
+		HerdrSocketPath: sockPath, SourceLabel: "herdr:default",
+		IdentityTuple: term.ObservedIdentity{
+			HostID: hostID, MuxKind: store.PersistHerdr, SocketPath: sockPath, SessionID: "default", SessionName: "default",
+		},
+	})
+	srvKey := sess.Info().InboxServerKey
+
+	seedCache := func(pane, sid, replyText string) {
+		parser := convo.New("claude")
+		parser.Feed([]byte(fmt.Sprintf(`{"type":"assistant","timestamp":"2027-01-01T17:00:00Z","message":{"role":"assistant","content":[{"type":"text","text":%q}]}}`+"\n", replyText)))
+		st := h.srv.convos.get(convoStateKey(sess, pane))
+		st.mu.Lock()
+		st.agent = "claude"
+		st.sid = sid
+		st.parser = parser
+		st.mu.Unlock()
+		st.done()
+	}
+
+	// Case A: pane transitions to working within the 15ms backfill delay -> MUST NOT bleed cached text!
+	markA := opaqueTurnMark("termA#1")
+	rA, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srvKey + "\x00p-work", EventKey: "ev-bf-work", Status: "done", AllowBaselineCreate: true,
+		Delivery: store.InboxDelivery{Server: srvKey, Pane: "p-work", TurnMark: markA, AgentSession: "sA", OutcomeKind: store.InboxOutcomeDone},
+	})
+	if err != nil || !rA.Created {
+		t.Fatalf("seed rA: %+v %v", rA, err)
+	}
+	rawWork, _ := json.Marshal(herdrSummary{
+		T: "herdr", Session: "default",
+		Workspaces: []herdrWorkspace{{
+			ID: "w1", Agents: []herdrAgent{{PaneID: "p-work", Agent: "claude", Status: herdr.StatusWorking, Session: "sA", Round: 2}},
+		}},
+	})
+	sess.PublishMeta(rawWork)
+	seedCache("p-work", "sA", "Round 2 in-progress reply that must NOT leak to round 1")
+	h.srv.scheduleInboxDeliverySummaryBackfill(sess, herdrAgent{
+		PaneID: "p-work", Agent: "claude", Status: herdr.StatusDone, Session: "sA", Round: 1, Mark: "termA#1", TurnMark: markA,
+	}, markA)
+
+	// Case B: pane already finished a newer turn (different TurnMark + Round) -> MUST NOT bleed round 2 reply into round 1!
+	markB1 := opaqueTurnMark("termB#1")
+	markB2 := opaqueTurnMark("termB#2")
+	rB, err := h.store.RecordInboxDelivery(ctx, uid, store.InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srvKey + "\x00p-mark", EventKey: "ev-bf-mark", Status: "done", AllowBaselineCreate: true,
+		Delivery: store.InboxDelivery{Server: srvKey, Pane: "p-mark", TurnMark: markB1, AgentSession: "sB", OutcomeKind: store.InboxOutcomeDone},
+	})
+	if err != nil || !rB.Created {
+		t.Fatalf("seed rB: %+v %v", rB, err)
+	}
+	rawNewMark, _ := json.Marshal(herdrSummary{
+		T: "herdr", Session: "default",
+		Workspaces: []herdrWorkspace{{
+			ID: "w1", Agents: []herdrAgent{
+				{PaneID: "p-work", Agent: "claude", Status: herdr.StatusWorking, Session: "sA", Round: 2},
+				{PaneID: "p-mark", Agent: "claude", Status: herdr.StatusDone, Session: "sB", Round: 2, TurnMark: markB2},
+			},
+		}},
+	})
+	sess.PublishMeta(rawNewMark)
+	seedCache("p-mark", "sB", "Round 2 final reply that must NOT overwrite round 1")
+	h.srv.scheduleInboxDeliverySummaryBackfill(sess, herdrAgent{
+		PaneID: "p-mark", Agent: "claude", Status: herdr.StatusDone, Session: "sB", Round: 1, Mark: "termB#1", TurnMark: markB1,
+	}, markB1)
+
+	time.Sleep(100 * time.Millisecond)
+
+	byID, err := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rA.ID, rB.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if byID[rA.ID].Summary != "" {
+		t.Fatalf("working pane MUST NOT bleed cached summary into previous round, got %q", byID[rA.ID].Summary)
+	}
+	if byID[rB.ID].Summary != "" {
+		t.Fatalf("advanced mark/round pane MUST NOT bleed round 2 cached summary into round 1, got %q", byID[rB.ID].Summary)
+	}
 }

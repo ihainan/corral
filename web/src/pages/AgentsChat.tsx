@@ -1,7 +1,7 @@
 import { useTaskAsked } from '../terminal/bgTaskOpen'
 import { memo, useCallback, useContext, Activity, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, Check, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, ExternalLink, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, RotateCcw, RotateCw, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Trash2, Unlink } from 'lucide-react'
+import { ArrowDown, ArrowLeft, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, Check, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, ExternalLink, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, RotateCcw, RotateCw, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Trash2, Unlink, X } from 'lucide-react'
 import { isBusyErrorCode, isPaneOwnershipErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
 import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKeys'
@@ -23,6 +23,7 @@ import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRe
 import { estimateSize, useConnect } from '../connect'
 import { isObservedSession, observedSourceLabel } from '../terminal/observerDeltaLogic'
 import type { InboxLiveBinding } from '../terminal/InboxDetailPane'
+import type { InboxOpenWorkbenchMeta } from '../terminal/InboxWorkspaceView'
 import { HostProjectTree } from '../terminal/HostProjectTree'
 import {
   DEFAULT_SNOOZE_MS,
@@ -31,10 +32,12 @@ import {
   lookupInboxPersistedState,
   resolveInboxDeepLink,
   type InboxAgentInput,
+  type InboxFilterKind,
   type InboxQueueItem,
+  type InboxTabKind,
 } from '../terminal/inboxPolicy'
 import type { HostTreeAgentInput } from '../terminal/hostTreePolicy'
-import { refreshInboxState, snoozeInboxAgent, useInboxStore } from '../terminal/inboxStore'
+import { refreshInboxState, snoozeInboxAgent, updateInboxDeliveries, useInboxStore } from '../terminal/inboxStore'
 import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptyState, pickHerdrReadyHosts, pickInstallHerdrTarget, pickPlainSessionHostIds, plainOnlyNeedsMuxInstall } from '../terminal/accessHint'
 import { filterWorkbenchSessions } from './m1HostAccessLogic'
 import { classifyMissingAgentView } from '../terminal/agentMissingState'
@@ -4636,6 +4639,38 @@ export function AgentsChat({
   const inboxPersisted = inboxSnap.states
   const [inboxClockMs, setInboxClockMs] = useState(() => Date.now())
   const [openedInboxItemKey, setOpenedInboxItemKey] = useState<string | null>(null)
+  const [inboxTab, setInboxTab] = useState<InboxTabKind>('pending')
+  const [inboxFilter, setInboxFilter] = useState<InboxFilterKind>('all')
+  const [inboxQuery, setInboxQuery] = useState('')
+  const [inboxSnoozedOpen, setInboxSnoozedOpen] = useState(false)
+  const inboxScrollTopRef = useRef(0)
+  const [inboxReturnOrigin, setInboxReturnOrigin] = useState<{
+    targetKey: string
+    deliveryIds: number[]
+    nextItemKey: string | null
+  } | null>(null)
+  const [inboxReturnBusy, setInboxReturnBusy] = useState(false)
+
+  useEffect(() => {
+    setInboxTab('pending')
+    setInboxFilter('all')
+    setInboxQuery('')
+    setInboxSnoozedOpen(false)
+    inboxScrollTopRef.current = 0
+    setInboxReturnOrigin(null)
+    setOpenedInboxItemKey(null)
+  }, [user])
+
+  useEffect(() => {
+    if (inboxActive) setInboxReturnOrigin(null)
+  }, [inboxActive])
+
+  const handleInboxScrollTopChange = useCallback((top: number) => {
+    inboxScrollTopRef.current = top
+  }, [])
+  const handleRetryInboxLoad = useCallback(() => {
+    void refreshInboxState()
+  }, [])
 
   const entryByKey = useMemo(() => {
     const map = new Map<string, Entry>()
@@ -4967,7 +5002,7 @@ export function AgentsChat({
   )
 
   const handleOpenInboxInWorkbench = useCallback(
-    (item: InboxQueueItem, explicitTargetKey?: string) => {
+    (item: InboxQueueItem, explicitTargetKey?: string, meta?: InboxOpenWorkbenchMeta) => {
       const targetKey =
         explicitTargetKey ??
         (item.kind === 'ask' ? item.askTargets[0]?.key ?? item.key : item.liveMatch.liveKey ?? undefined)
@@ -4987,7 +5022,18 @@ export function AgentsChat({
               (e) => e.s.id === binding.session.id && (e.pane ?? e.row?.a.pane_id ?? '') === (binding.pane ?? ''),
             )
           : undefined)
+      const originDeliveryIds =
+        meta?.pendingDeliveryIds ??
+        (item.kind === 'delivery' && !item.isLocalTransient && item.id > 0 && !item.pinnedCompleted && item.state === 'pending'
+          ? [item.id]
+          : [])
+      const nextOriginKey = meta?.nextItemKey ?? null
       if (resolvedEntry) {
+        setInboxReturnOrigin({
+          targetKey: resolvedEntry.key,
+          deliveryIds: originDeliveryIds,
+          nextItemKey: nextOriginKey,
+        })
         choose(resolvedEntry, 'tab')
         if (stack) {
           setMobileInboxDetail(false)
@@ -4998,6 +5044,11 @@ export function AgentsChat({
         return
       }
       if (binding) {
+        setInboxReturnOrigin({
+          targetKey: targetKey ?? `${binding.session.id}:${binding.pane ?? ''}`,
+          deliveryIds: originDeliveryIds,
+          nextItemKey: nextOriginKey,
+        })
         const addr = buildAgentAddress({ s: binding.session.id, pane: binding.pane, session: binding.session })
         if (stack) {
           setMobileInboxDetail(false)
@@ -5011,10 +5062,104 @@ export function AgentsChat({
     [resolveInboxLiveBinding, entryByKey, displayEntries, stack, toast],
   )
 
+  const inboxReturnPendingItems = useMemo(() => {
+    if (!inboxReturnOrigin || inboxReturnOrigin.deliveryIds.length === 0) return []
+    const idSet = new Set(inboxReturnOrigin.deliveryIds)
+    return inboxV2.pendingDeliveries
+      .filter((d) => !d.pinnedCompleted && d.state === 'pending' && d.id > 0 && idSet.has(d.id))
+      .map((d) => ({ id: d.id, expected_version: d.version }))
+  }, [inboxReturnOrigin, inboxV2.pendingDeliveries])
+
+  const handleReturnToInbox = useCallback(() => {
+    setInboxReturnOrigin(null)
+    if (stack) {
+      setMobileView('inbox')
+      setScreen('list')
+    } else {
+      navigate('/inbox')
+    }
+  }, [stack, setMobileView])
+
+  const handleReturnDoneAndNext = useCallback(() => {
+    if (!inboxReturnOrigin || inboxReturnPendingItems.length === 0 || inboxReturnBusy) return
+    const origin = inboxReturnOrigin
+    setInboxReturnBusy(true)
+    void updateInboxDeliveries({
+      action: 'mark_done',
+      items: inboxReturnPendingItems,
+    })
+      .then(
+        (res) => {
+          readSessionsNow()
+          if (res.skipped_conflict.length > 0 && res.updated.length === 0) {
+            toast(t('inbox.updateConflict'), true)
+            void refreshInboxState()
+          } else if (res.updated.length > 0) {
+            toast(
+              res.updated.length > 1
+                ? t('inbox.markedGroupDoneToast', { n: res.updated.length })
+                : t('inbox.markedDoneOne'),
+            )
+          }
+          setOpenedInboxItemKey(origin.nextItemKey)
+          setInboxReturnOrigin(null)
+          if (stack) {
+            setMobileView('inbox')
+            setScreen('list')
+          } else {
+            navigate('/inbox')
+          }
+        },
+        (err) => toast(errorText(err), true),
+      )
+      .finally(() => setInboxReturnBusy(false))
+  }, [inboxReturnOrigin, inboxReturnPendingItems, inboxReturnBusy, stack, setMobileView, toast])
+
+  const inboxReturnBar =
+    inboxReturnOrigin && workbenchActive ? (
+      <div className="wb-inbox-return-bar" role="region" aria-label={t('inbox.returnToInbox')}>
+        <button
+          type="button"
+          className="wb-inbox-return-back"
+          onClick={handleReturnToInbox}
+        >
+          <ArrowLeft size={14} aria-hidden="true" />
+          <span>
+            {inboxV2.pendingTotal > 0
+              ? t('inbox.returnToInboxRemaining', { n: inboxV2.pendingTotal })
+              : t('inbox.returnToInbox')}
+          </span>
+        </button>
+        <div className="wb-inbox-return-acts">
+          {inboxReturnPendingItems.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary wb-inbox-return-done"
+              disabled={inboxReturnBusy}
+              onClick={handleReturnDoneAndNext}
+            >
+              <Check size={13} aria-hidden="true" />
+              <span>{t('inbox.doneAndNext')}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="icon-btn wb-inbox-return-close"
+            aria-label={t('common.close')}
+            title={t('common.close')}
+            onClick={() => setInboxReturnOrigin(null)}
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    ) : null
+
   const handleSelectTreeKey = useCallback(
     (key: string, how?: 'tab' | 'split' | 'pin') => {
       const e = entryByKey.get(key)
       if (!e) return
+      setInboxReturnOrigin((prev) => (prev && prev.targetKey !== key ? null : prev))
       chooseFromListRef.current(e, how)
       if (stack) setScreen('chat')
       setWbSideDrawerOpen(false)
@@ -5134,6 +5279,19 @@ export function AgentsChat({
             active={inboxActive}
             isPhone={true}
             singleHostMode={treeTotalHostCount <= 1}
+            loaded={inboxSnap.loaded}
+            loadError={inboxSnap.loadError}
+            onRetryLoad={handleRetryInboxLoad}
+            tab={inboxTab}
+            onTabChange={setInboxTab}
+            filter={inboxFilter}
+            onFilterChange={setInboxFilter}
+            query={inboxQuery}
+            onQueryChange={setInboxQuery}
+            snoozedOpen={inboxSnoozedOpen}
+            onSnoozedOpenChange={setInboxSnoozedOpen}
+            initialScrollTop={inboxScrollTopRef.current}
+            onScrollTopChange={handleInboxScrollTopChange}
             openedItemKey={openedInboxItemKey}
             onChangeOpenedItemKey={setOpenedInboxItemKey}
             onPhoneDetailChange={setMobileInboxDetail}
@@ -5150,6 +5308,14 @@ export function AgentsChat({
     mobileView,
     inboxV2,
     inboxActive,
+    inboxSnap.loaded,
+    inboxSnap.loadError,
+    handleRetryInboxLoad,
+    inboxTab,
+    inboxFilter,
+    inboxQuery,
+    inboxSnoozedOpen,
+    handleInboxScrollTopChange,
     treeTotalHostCount,
     openedInboxItemKey,
     resolveInboxLiveBinding,
@@ -7042,6 +7208,7 @@ export function AgentsChat({
               </>
             )}
             <div className="wb-agent-main">
+              {inboxReturnBar}
               {banners}
               {!isZeroHostColdStart && !fallbackSideShown && corraldHintBanner && <div className="convo-corrald-hint-top">{corraldHintBanner}</div>}
               {groupsContent}
@@ -7063,6 +7230,19 @@ export function AgentsChat({
                   active={inboxActive}
                   isPhone={false}
                   singleHostMode={treeTotalHostCount <= 1}
+                  loaded={inboxSnap.loaded}
+                  loadError={inboxSnap.loadError}
+                  onRetryLoad={handleRetryInboxLoad}
+                  tab={inboxTab}
+                  onTabChange={setInboxTab}
+                  filter={inboxFilter}
+                  onFilterChange={setInboxFilter}
+                  query={inboxQuery}
+                  onQueryChange={setInboxQuery}
+                  snoozedOpen={inboxSnoozedOpen}
+                  onSnoozedOpenChange={setInboxSnoozedOpen}
+                  initialScrollTop={inboxScrollTopRef.current}
+                  onScrollTopChange={handleInboxScrollTopChange}
                   openedItemKey={openedInboxItemKey}
                   onChangeOpenedItemKey={setOpenedInboxItemKey}
                   resolveLiveBinding={resolveInboxLiveBinding}
@@ -7076,6 +7256,7 @@ export function AgentsChat({
       ) : stack ? (
         <>
           {phoneHeaderBar}
+          {screen === 'chat' && inboxReturnBar}
           {banners}
           <div className="term-body">{phoneBody}</div>
           {shouldShowMobileNewAgentFab({
@@ -7126,12 +7307,8 @@ export function AgentsChat({
         >
           {surface === 'inbox' ? (
             <>
-              <StatusItem className="wb-status-session is-inbox-ready" mark={failed ? 'trouble' : 'on'} title={t('inbox.statusReady')}>
-                <span className="wb-status-session-main">
-                  {inboxV2.pendingTotal > 0
-                    ? t('inbox.statusPendingSummary', { n: inboxV2.pendingTotal })
-                    : t('inbox.statusReady')}
-                </span>
+              <StatusItem className="wb-status-session is-inbox-ready" mark={failed ? 'trouble' : 'on'} title={t('inbox.statusShortcutHint')}>
+                <span className="wb-status-session-main">{t('inbox.statusShortcutHint')}</span>
               </StatusItem>
               <GlobalQuotaOverviewChip />
             </>

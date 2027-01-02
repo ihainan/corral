@@ -1,6 +1,7 @@
 package convo
 
 import (
+	"path"
 	"regexp"
 	"strings"
 	"unicode"
@@ -32,8 +33,14 @@ var (
 	reTitleOptionEN  = regexp.MustCompile(`(?i)^(?:option|choice|plan|pick|choose|select)\s*[A-Za-z0-9]+$`)
 	reTitleSingleOpt = regexp.MustCompile(`^(?:[A-Fa-f]|[Yy]|[Nn]|[0-9]{1,2})$`)
 
-	reTitleLaunchCmd = regexp.MustCompile(`(?i)^(?:(?:agy|antigravity|claude|codex|opencode|devin|pi)(?:\s+-\S+(?:\s+[^-\s]\S*)?)*|aswap\s+run\b.*)$`)
-	reTitleShellPath = regexp.MustCompile(`^(?:-)?(?:/[^\s]+/)?(?:sh|bash|zsh|fish|dash|ash|csh|tcsh|ksh|nu|nushell|pwsh|tmux|herdr|login|sudo|su|ssh)$`)
+	reTitleLaunchCmd   = regexp.MustCompile(`(?i)^(?:(?:agy|antigravity|claude|codex|opencode|devin|pi)(?:\s+-\S+(?:\s+[^-\s]\S*)?)*|aswap\s+run\b.*)$`)
+	reTitleShellPath   = regexp.MustCompile(`^(?:-)?(?:/[^\s]+/)?(?:sh|bash|zsh|fish|dash|ash|csh|tcsh|ksh|nu|nushell|pwsh|tmux|herdr|login|sudo|su|ssh)$`)
+	reTitleCDChain     = regexp.MustCompile(`^\s*cd\s+(?:'[^']+'|"[^"]+"|\S+)\s*(?:&&|;)\s*.*`)
+	reTitleExecChain   = regexp.MustCompile(`&&\s*(?:env\s+|(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)*)*exec\s+\S+`)
+	reTitleLeadingExec = regexp.MustCompile(`^\s*exec\s+(?:(?:/\S+/)?(?:agy|antigravity|claude|codex|opencode|devin|pi|sh|bash|zsh|dash|fish|ksh|aswap)|ag|clau\w*|cod\w*|openc\w*|dev\w*)(?:\s|$)`)
+	reTitleShellDashC  = regexp.MustCompile(`^\s*(?:/\S+/)?(?:sh|bash|zsh|dash|fish|ksh)\s+-[A-Za-z]*c(?:\s|$)`)
+	reTitleEnvLaunch   = regexp.MustCompile(`^\s*(?:env\s+(?:-(?:i|u\s+\S+)\s+)*)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)+(?:exec\s+)?(?:/\S+/)?(?:agy|antigravity|claude|codex|opencode|devin|pi|sh|bash|zsh|ag|clau\w*|cod\w*|openc\w*|dev\w*)(?:\s|$)`)
+	reTitleBareEnvExec = regexp.MustCompile(`^\s*env\s+(?:-(?:i|u\s+\S+)\s+)*(?:exec\s+)?(?:/\S+/)?(?:agy|antigravity|claude|codex|opencode|devin|pi|sh|bash|zsh|ag|clau\w*|cod\w*|openc\w*|dev\w*)(?:\s|$)`)
 )
 
 // CleanPromptTitle turns a raw user prompt into a clean single-line session
@@ -416,6 +423,54 @@ func stripLeadingSpinners(s string) string {
 	})
 }
 
+// IsShellLaunchTitle reports whether s looks like a terminal shell launch
+// command (such as "cd /work/app && exec ag", "PATH=... exec claude",
+// "bash -lc '...'", "exec agy", or bare agent/shell commands) rather than a
+// semantic task or conversation title.
+func IsShellLaunchTitle(s string) bool {
+	t := stripLeadingSpinners(s)
+	t = strings.Join(strings.FieldsFunc(t, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}), " ")
+	if t == "" {
+		return false
+	}
+	if reTitleShellPath.MatchString(strings.ToLower(t)) || reTitleLaunchCmd.MatchString(t) {
+		return true
+	}
+	return reTitleCDChain.MatchString(t) ||
+		reTitleExecChain.MatchString(t) ||
+		reTitleLeadingExec.MatchString(t) ||
+		reTitleShellDashC.MatchString(t) ||
+		reTitleEnvLaunch.MatchString(t) ||
+		reTitleBareEnvExec.MatchString(t)
+}
+
+// FallbackTitleFromCwd returns the final directory name of cwd suitable as a
+// clean project-name fallback title, excluding empty paths, "/", ".", "..",
+// "~", and bare home directories such as "/home/<user>", "/Users/<user>", or
+// "/root".
+func FallbackTitleFromCwd(cwd string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(cwd), "/")
+	if trimmed == "" || trimmed == "." || trimmed == ".." || trimmed == "~" {
+		return ""
+	}
+	if trimmed == "/root" || trimmed == "/home" || trimmed == "/Users" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "/home/") || strings.HasPrefix(trimmed, "/Users/") {
+		parts := strings.Split(strings.TrimPrefix(trimmed, "/"), "/")
+		if len(parts) <= 2 {
+			return ""
+		}
+	}
+	base := path.Base(trimmed)
+	if base == "" || base == "/" || base == "." || base == ".." || base == "~" {
+		return ""
+	}
+	return base
+}
+
 // CleanTerminalAgentTitle cleans an agent pane's terminal OSC title by
 // stripping leading spinners/icons and agent brand prefixes (such as
 // "Antigravity CLI · ", "OC | ", "Claude Code - ", "Codex · ").
@@ -451,10 +506,7 @@ func CleanTerminalAgentTitle(agent, raw string) (cleaned string, bare bool) {
 	if t == "" {
 		return "", true
 	}
-	if reTitleShellPath.MatchString(strings.ToLower(t)) {
-		return "", true
-	}
-	if reTitleLaunchCmd.MatchString(t) {
+	if IsShellLaunchTitle(t) {
 		return "", true
 	}
 	if reTitlePurePath.MatchString(t) || t == "~" {

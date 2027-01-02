@@ -4684,7 +4684,7 @@ export function ConversationView({
           auth={convo.bind?.auth}
           agentKind={convo.bind?.agent ?? agent?.program}
           compactPre={convo.entries.findLast((e) => e.role === 'note' && (e.parts[0]?.event?.kind === 'compact' || e.parts[0]?.event?.kind === 'idle_compact') && (e.parts[0]?.event?.pre ?? 0) > 0)?.parts[0]?.event?.pre}
-          onSide={sideBind && !head ? () => setBtwShown(sideIdent) : undefined} // (on the workbench: in the header's menu)
+          onSide={!readOnly && sideBind && !head ? () => setBtwShown(sideIdent) : undefined} // (on the workbench: in the header's menu; never in read-only Inbox preview)
           openRunsRequest={effectiveRunsReq}
         />
     ) : null

@@ -32,6 +32,46 @@ const BRAND_PREFIX_PATTERNS: readonly RegExp[] = [
 const LAUNCH_CMD_RE =
   /^(?:(?:claude|codex|opencode|gemini|agy|antigravity|devin|pi)(?:\s+(?:resume|continue|run|-\S+)(?:\s+\S+)*)?|aswap\s+run(?:\s+\S+)*)$/i
 
+const SHELL_CD_WRAPPER_RE = /^\s*cd\s+(?:['"][^'"]+['"]|\S+)\s*(?:&&|;)/
+const SHELL_CHAIN_EXEC_RE = /&&\s*(?:env\s+|(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)*exec\s+\S+/
+const SHELL_EXEC_AGENT_RE =
+  /^\s*exec\s+(?:(?:\/\S+\/)?(?:agy|antigravity|claude|codex|opencode|devin|pi)|ag|clau\w*|cod\w*|openc\w*|dev\w*)(?:\s|$)/i
+const SHELL_DASH_C_RE = /^\s*(?:\/\S+\/)?(?:sh|bash|zsh|dash|fish|ksh)\s+-[A-Za-z]*c(?:\s|$)/i
+const HOME_ROOT_DIR_RE = /^\/(?:home|Users)\/[^/]+$/i
+
+function extractProjectDirName(cwd: string | undefined | null): string {
+  const trimmed = (cwd ?? '').trim().replace(/\/+$/, '')
+  if (!trimmed || trimmed === '/' || trimmed === '~' || HOME_ROOT_DIR_RE.test(trimmed)) {
+    return ''
+  }
+  const parts = trimmed.split('/').filter(Boolean)
+  const last = parts[parts.length - 1] ?? ''
+  if (!last || last === '~') return ''
+  return last
+}
+
+export function isShellLaunchCommandTitle(raw: string | undefined | null): boolean {
+  const s = (raw ?? '').trim()
+  if (!s) return false
+  return (
+    SHELL_CD_WRAPPER_RE.test(s) ||
+    SHELL_CHAIN_EXEC_RE.test(s) ||
+    SHELL_EXEC_AGENT_RE.test(s) ||
+    SHELL_DASH_C_RE.test(s)
+  )
+}
+
+export function sanitizeAgentDisplayTitle(
+  rawTitle: string | undefined | null,
+  cwd?: string | null,
+): string {
+  const trimmed = (rawTitle ?? '').replace(/\s+/g, ' ').trim()
+  if (!trimmed || isShellLaunchCommandTitle(trimmed)) {
+    return extractProjectDirName(cwd)
+  }
+  return trimmed
+}
+
 const FALLBACK_DIR_AGENT_RE =
   /^.+ · (?:Claude Code|Codex|OpenCode|Antigravity|Devin|pi)$/
 

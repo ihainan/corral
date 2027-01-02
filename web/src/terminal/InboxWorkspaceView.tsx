@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   Check,
   CheckCheck,
   ChevronDown,
@@ -18,13 +19,12 @@ import {
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, errorText } from '../api'
 import { Menu, MenuLayer, useToast, type MenuItem } from '../components/ui'
-import { t } from '../i18n'
+import { getLang, t, type I18nKey } from '../i18n'
 import { modalShown } from '../shown'
 import { local } from '../storage'
 import { AgentIcon } from './agentIcons'
 import { matchQuery, readSessionsNow } from './agents'
 import { useCachedSubscriptions } from './Conversation'
-import { formatTreeShortAgo } from './hostTreePolicy'
 import { InboxDetailPane, type InboxLiveBinding } from './InboxDetailPane'
 import {
   INBOX_UNDO_TTL_MS,
@@ -32,13 +32,18 @@ import {
   clampInboxListWidth,
   computeSnoozePresets,
   createShiftGuardState,
-  formatLocalHHMM,
+  formatInboxShortAgo,
+  formatSnoozeUntil,
+  groupPendingDeliveriesBySession,
   recordRowPositions,
   resolveInboxShortcut,
+  resolveVisibleInboxSelection,
   shouldBlockShiftedClick,
   type GitLandedBadge,
   type InboxAskItem,
   type InboxDeliveryItem,
+  type InboxDeliveryOutcomeKind,
+  type InboxDeliverySessionGroup,
   type InboxDeliveryUpdatedEntry,
   type InboxFilterKind,
   type InboxQueueItem,
@@ -53,13 +58,31 @@ import type { SubscriptionItem } from './subscriptions'
 
 const LIST_WIDTH_KEY = 'corral.inboxListWidth'
 const DEFAULT_LIST_WIDTH = 360
-const SPLIT_MIN_WIDTH = 860
+const SPLIT_MIN_WIDTH = 760
+
+export interface InboxOpenWorkbenchMeta {
+  pendingDeliveryIds: number[]
+  nextItemKey: string | null
+}
 
 export interface InboxWorkspaceViewProps {
   projection: InboxV2Projection
   active: boolean
   isPhone?: boolean
   singleHostMode?: boolean
+  loaded?: boolean
+  loadError?: string | null
+  onRetryLoad?: () => void
+  tab?: InboxTabKind
+  onTabChange?: (tab: InboxTabKind) => void
+  filter?: InboxFilterKind
+  onFilterChange?: (filter: InboxFilterKind) => void
+  query?: string
+  onQueryChange?: (query: string) => void
+  snoozedOpen?: boolean
+  onSnoozedOpenChange?: (open: boolean) => void
+  initialScrollTop?: number
+  onScrollTopChange?: (scrollTop: number) => void
   openedItemKey: string | null
   onChangeOpenedItemKey: (key: string | null) => void
   onPhoneDetailChange?: (inDetail: boolean) => void
@@ -71,7 +94,11 @@ export interface InboxWorkspaceViewProps {
     sessionId?: string
     instanceId?: string
   }) => InboxLiveBinding | null
-  onOpenInWorkbench: (item: InboxQueueItem, explicitTargetKey?: string) => void
+  onOpenInWorkbench: (
+    item: InboxQueueItem,
+    explicitTargetKey?: string,
+    meta?: InboxOpenWorkbenchMeta,
+  ) => void
   onAskResolved?: (resolvedKey: string) => void
 }
 
@@ -167,10 +194,23 @@ function renderGitLandedShort(badge: GitLandedBadge): string {
   return t('gitLanded.landed', { base: badge.baseBranch })
 }
 
-function formatPresetLabel(preset: InboxSnoozePreset): string {
+function outcomeTagMeta(kind: InboxDeliveryOutcomeKind): { labelKey: I18nKey; tone: 'warn' | 'danger' } | null {
+  switch (kind) {
+    case 'rate_limit':
+      return { labelKey: 'inbox.outcome.rateLimit', tone: 'warn' }
+    case 'failed':
+      return { labelKey: 'inbox.outcome.failed', tone: 'danger' }
+    case 'abnormal_exit':
+      return { labelKey: 'inbox.outcome.abnormalExit', tone: 'danger' }
+    default:
+      return null
+  }
+}
+
+function formatPresetLabel(preset: InboxSnoozePreset, nowMs: number, lang: string): string {
   switch (preset.id) {
     case 'quota_reset':
-      return t('inbox.snooze.quotaReset', { time: preset.timeLabel ?? formatLocalHHMM(preset.untilMs) })
+      return t('inbox.snooze.quotaReset', { time: formatSnoozeUntil(preset.untilMs, nowMs, lang) })
     case '30m':
       return t('inbox.snooze.30m')
     case '2h':
@@ -197,6 +237,19 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
   active,
   isPhone = false,
   singleHostMode = false,
+  loaded = true,
+  loadError = null,
+  onRetryLoad,
+  tab: controlledTab,
+  onTabChange,
+  filter: controlledFilter,
+  onFilterChange,
+  query: controlledQuery,
+  onQueryChange,
+  snoozedOpen: controlledSnoozedOpen,
+  onSnoozedOpenChange,
+  initialScrollTop = 0,
+  onScrollTopChange,
   openedItemKey,
   onChangeOpenedItemKey,
   onPhoneDetailChange,
@@ -206,11 +259,48 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
 }: InboxWorkspaceViewProps) {
   const toast = useToast()
   const subs = useCachedSubscriptions(active)
+  const lang = getLang()
 
-  const [tab, setTab] = useState<InboxTabKind>('pending')
-  const [filter, setFilter] = useState<InboxFilterKind>('all')
-  const [query, setQuery] = useState('')
-  const [snoozedOpen, setSnoozedOpen] = useState(false)
+  const [localTab, setLocalTab] = useState<InboxTabKind>('pending')
+  const [localFilter, setLocalFilter] = useState<InboxFilterKind>('all')
+  const [localQuery, setLocalQuery] = useState('')
+  const [localSnoozedOpen, setLocalSnoozedOpen] = useState(false)
+
+  const tab = controlledTab ?? localTab
+  const setTab = useCallback(
+    (next: InboxTabKind) => {
+      setLocalTab(next)
+      onTabChange?.(next)
+    },
+    [onTabChange],
+  )
+  const filter = controlledFilter ?? localFilter
+  const setFilter = useCallback(
+    (next: InboxFilterKind) => {
+      setLocalFilter(next)
+      onFilterChange?.(next)
+    },
+    [onFilterChange],
+  )
+  const query = controlledQuery ?? localQuery
+  const setQuery = useCallback(
+    (next: string) => {
+      setLocalQuery(next)
+      onQueryChange?.(next)
+    },
+    [onQueryChange],
+  )
+  const snoozedOpen = controlledSnoozedOpen ?? localSnoozedOpen
+  const setSnoozedOpen = useCallback(
+    (next: boolean | ((v: boolean) => boolean)) => {
+      const resolved = typeof next === 'function' ? next(controlledSnoozedOpen ?? localSnoozedOpen) : next
+      setLocalSnoozedOpen(resolved)
+      onSnoozedOpenChange?.(resolved)
+    },
+    [controlledSnoozedOpen, localSnoozedOpen, onSnoozedOpenChange],
+  )
+
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set())
   const [drillOpen, setDrillOpen] = useState(false)
   const [selectedAskTargetKey, setSelectedAskTargetKey] = useState<string | null>(null)
   const [busyKeys, setBusyKeys] = useState<Set<string>>(() => new Set())
@@ -223,7 +313,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
 
   const rootRef = useRef<HTMLDivElement>(null)
   const listScrollRef = useRef<HTMLDivElement>(null)
-  const listScrollTopRef = useRef(0)
+  const listScrollTopRef = useRef(initialScrollTop)
   const searchInputRef = useRef<HTMLInputElement>(null)
   const cardElsRef = useRef<Map<string, HTMLElement>>(new Map())
   const shiftGuardRef = useRef<ShiftGuardState>(createShiftGuardState())
@@ -265,12 +355,14 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
     }
   }, [isPhone, drillOpen, onPhoneDetailChange])
 
-  // Restore scroll position when returning from single-column / phone detail back to list.
+  // Restore scroll position on mount, route return, or single-column/phone detail return.
   useLayoutEffect(() => {
-    if (!showDetailOnly && listScrollRef.current && listScrollTopRef.current > 0) {
-      listScrollRef.current.scrollTop = listScrollTopRef.current
+    if (!active || showDetailOnly) return
+    const targetTop = listScrollTopRef.current > 0 ? listScrollTopRef.current : initialScrollTop
+    if (listScrollRef.current && targetTop > 0) {
+      listScrollRef.current.scrollTop = targetTop
     }
-  }, [showDetailOnly])
+  }, [active, showDetailOnly, initialScrollTop])
 
   // Refresh relative times every 30s while active.
   useEffect(() => {
@@ -346,58 +438,83 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
     return projection.recentDeliveries.filter(matchesSearch)
   }, [tab, projection.recentDeliveries, matchesSearch])
 
-  const visibleItems = useMemo((): InboxQueueItem[] => {
-    if (tab === 'recent') return filteredRecentDeliveries
-    const out: InboxQueueItem[] = [...filteredAsks, ...filteredPendingDeliveries]
-    if (snoozedOpen) out.push(...filteredSnoozedDeliveries)
-    return out
-  }, [tab, filteredAsks, filteredPendingDeliveries, filteredSnoozedDeliveries, filteredRecentDeliveries, snoozedOpen])
-
-  const actionablePendingDeliveries = useMemo(
-    () => filteredPendingDeliveries.filter((d) => !d.pinnedCompleted && d.state === 'pending'),
+  const pendingDeliveryGroups = useMemo(
+    () => groupPendingDeliveriesBySession(filteredPendingDeliveries),
     [filteredPendingDeliveries],
   )
 
-  // P1-10: Respect active tab precedence so `recentDeliveries` NEVER overwrites
-  // a `pinnedCompleted: true` delivery locked in place under `pending`.
-  const allItemsByKey = useMemo(() => {
-    const map = new Map<string, InboxQueueItem>()
-    const addIfAbsent = (it: InboxQueueItem) => {
-      if (!map.has(it.itemKey)) map.set(it.itemKey, it)
-    }
-    if (tab === 'recent') {
-      for (const d of projection.recentDeliveries) addIfAbsent(d)
-      for (const a of projection.asks) addIfAbsent(a)
-      for (const d of projection.pendingDeliveries) addIfAbsent(d)
-      for (const d of projection.snoozedDeliveries) addIfAbsent(d)
-    } else {
-      for (const a of projection.asks) addIfAbsent(a)
-      for (const d of projection.pendingDeliveries) addIfAbsent(d)
-      for (const d of projection.snoozedDeliveries) addIfAbsent(d)
-      for (const d of projection.recentDeliveries) addIfAbsent(d)
+  const groupByItemKey = useMemo(() => {
+    const map = new Map<string, InboxDeliverySessionGroup>()
+    for (const g of pendingDeliveryGroups) {
+      for (const turn of g.allTurns) {
+        map.set(turn.itemKey, g)
+      }
     }
     return map
-  }, [projection, tab])
+  }, [pendingDeliveryGroups])
 
-  // Auto-select first visible item on desktop split when nothing is selected or selected item disappeared.
+  // Real visible navigable queue for the active tab, filter, search, and expanded groups.
+  const navigableItems = useMemo((): InboxQueueItem[] => {
+    if (tab === 'recent') return filteredRecentDeliveries
+    const out: InboxQueueItem[] = [...filteredAsks]
+    for (const g of pendingDeliveryGroups) {
+      out.push(g.lead)
+      if (expandedGroups.has(g.groupKey)) {
+        out.push(...g.olderTurns)
+      }
+    }
+    if (snoozedOpen) out.push(...filteredSnoozedDeliveries)
+    return out
+  }, [
+    tab,
+    filteredAsks,
+    pendingDeliveryGroups,
+    expandedGroups,
+    filteredSnoozedDeliveries,
+    filteredRecentDeliveries,
+    snoozedOpen,
+  ])
+
+  const navigableByKey = useMemo(() => {
+    const map = new Map<string, InboxQueueItem>()
+    for (const it of navigableItems) {
+      if (!map.has(it.itemKey)) map.set(it.itemKey, it)
+    }
+    return map
+  }, [navigableItems])
+
+  const navigableKeys = useMemo(() => navigableItems.map((it) => it.itemKey), [navigableItems])
+
+  // Safe batch complete strictly targets normal completed ('done') results only,
+  // never sweeping failed / abnormal_exit / rate_limit items away silently.
+  const safeCompletableDeliveries = useMemo(
+    () =>
+      filteredPendingDeliveries.filter(
+        (d) => !d.pinnedCompleted && d.state === 'pending' && d.outcomeKind === 'done',
+      ),
+    [filteredPendingDeliveries],
+  )
+
+  // Strict consistency: selected item MUST belong to the currently visible navigable queue.
   useEffect(() => {
     if (!active) return
-    if (openedItemKey && allItemsByKey.has(openedItemKey)) return
-    if (isSplitLayout) {
-      const next = visibleItems[0]?.itemKey ?? null
-      if (next !== openedItemKey) {
-        setSelectSeq((n) => n + 1)
-        onChangeOpenedItemKey(next)
-      }
-    } else if (openedItemKey && !allItemsByKey.has(openedItemKey)) {
-      onChangeOpenedItemKey(null)
+    const dec = resolveVisibleInboxSelection({
+      openedItemKey,
+      navigableKeys,
+      isSplitLayout,
+    })
+    if (dec.nextKey !== openedItemKey) {
+      setSelectSeq((n) => n + 1)
+      onChangeOpenedItemKey(dec.nextKey)
+    }
+    if (dec.closeDrill) {
       setDrillOpen(false)
     }
-  }, [active, openedItemKey, allItemsByKey, isSplitLayout, visibleItems, onChangeOpenedItemKey])
+  }, [active, openedItemKey, navigableKeys, isSplitLayout, onChangeOpenedItemKey])
 
-  const selectedItem = openedItemKey ? allItemsByKey.get(openedItemKey) ?? null : null
-  const allItemsByKeyRef = useRef(allItemsByKey)
-  allItemsByKeyRef.current = allItemsByKey
+  const selectedItem = openedItemKey ? navigableByKey.get(openedItemKey) ?? null : null
+  const navigableByKeyRef = useRef(navigableByKey)
+  navigableByKeyRef.current = navigableByKey
   // P1-R2-04: Suppress automatic mark_read for unread deliveries restored via Undo
   // during the restored selection cycle so Undo preserves read_at === 0.
   const suppressAutoReadIdsRef = useRef<Set<number>>(new Set())
@@ -429,9 +546,16 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
     const out: ShiftGuardRowSnapshot[] = []
     let idx = 0
     for (const a of filteredAsks) out.push({ key: a.itemKey, index: idx++, section: 'ask' })
-    for (const d of filteredPendingDeliveries) out.push({ key: d.itemKey, index: idx++, section: 'outcome' })
+    for (const g of pendingDeliveryGroups) {
+      out.push({ key: g.lead.itemKey, index: idx++, section: 'outcome' })
+      if (expandedGroups.has(g.groupKey)) {
+        for (const tItem of g.olderTurns) {
+          out.push({ key: tItem.itemKey, index: idx++, section: 'outcome' })
+        }
+      }
+    }
     return out
-  }, [filteredAsks, filteredPendingDeliveries])
+  }, [filteredAsks, pendingDeliveryGroups, expandedGroups])
 
   useLayoutEffect(() => {
     const now = Date.now()
@@ -458,11 +582,28 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
     else cardElsRef.current.delete(key)
   }, [])
 
-  const setItemBusy = useCallback((key: string, on: boolean) => {
+  const setItemsBusy = useCallback((keys: readonly string[], on: boolean) => {
     setBusyKeys((prev) => {
       const next = new Set(prev)
-      if (on) next.add(key)
-      else next.delete(key)
+      for (const k of keys) {
+        if (on) next.add(k)
+        else next.delete(k)
+      }
+      return next
+    })
+  }, [])
+
+  const setItemBusy = useCallback(
+    (key: string, on: boolean) => setItemsBusy([key], on),
+    [setItemsBusy],
+  )
+
+  const toggleGroupExpanded = useCallback((groupKey: string) => {
+    voluntaryMutationRef.current = true
+    setExpandedGroups((prev) => {
+      const next = new Set(prev)
+      if (next.has(groupKey)) next.delete(groupKey)
+      else next.add(groupKey)
       return next
     })
   }, [])
@@ -470,7 +611,9 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
   const selectItem = useCallback(
     (item: InboxQueueItem, explicitAskTarget?: string) => {
       if (listScrollRef.current && !showDetailOnly) {
-        listScrollTopRef.current = listScrollRef.current.scrollTop
+        const top = listScrollRef.current.scrollTop
+        listScrollTopRef.current = top
+        onScrollTopChange?.(top)
       }
       voluntaryMutationRef.current = true
       if (item.kind === 'delivery' && item.id > 0) {
@@ -481,7 +624,29 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
       setSelectedAskTargetKey(explicitAskTarget ?? (item.kind === 'ask' ? item.askTargets[0]?.key ?? item.key : null))
       if (!isSplitLayout) setDrillOpen(true)
     },
-    [isSplitLayout, onChangeOpenedItemKey, showDetailOnly],
+    [isSplitLayout, onChangeOpenedItemKey, onScrollTopChange, showDetailOnly],
+  )
+
+  const handleSelectGroupTurn = useCallback(
+    (turnKey: string) => {
+      const group = groupByItemKey.get(turnKey)
+      if (!group) return
+      const target = group.allTurns.find((tItem) => tItem.itemKey === turnKey)
+      if (!target) return
+      voluntaryMutationRef.current = true
+      if (group.olderTurns.some((tItem) => tItem.itemKey === turnKey)) {
+        setExpandedGroups((prev) => {
+          if (prev.has(group.groupKey)) return prev
+          const next = new Set(prev)
+          next.add(group.groupKey)
+          return next
+        })
+      }
+      if (target.id > 0) suppressAutoReadIdsRef.current.delete(target.id)
+      setSelectSeq((n) => n + 1)
+      onChangeOpenedItemKey(target.itemKey)
+    },
+    [groupByItemKey, onChangeOpenedItemKey],
   )
 
   const handleBackToQueue = useCallback(() => {
@@ -539,7 +704,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
         const prevKey = batch.prevOpenedItemKey
         if (prevKey && prevKey !== restoredKey) {
           // Keep/restore the card that was selected before the undone action; do not steal focus.
-          if (selectedKeyRef.current !== prevKey && allItemsByKeyRef.current.has(prevKey)) {
+          if (selectedKeyRef.current !== prevKey && navigableByKeyRef.current.has(prevKey)) {
             onChangeOpenedItemKey(prevKey)
           }
         } else if (selectedKeyRef.current !== restoredKey) {
@@ -582,21 +747,20 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
   )
 
   const advanceAfterResolving = useCallback(
-    (resolvedItemKey: string, currentList: readonly InboxQueueItem[]) => {
+    (resolvedKeysInput: string | readonly string[], currentList: readonly InboxQueueItem[]) => {
+      const resolvedKeys = typeof resolvedKeysInput === 'string' ? [resolvedKeysInput] : resolvedKeysInput
+      const resolvedSet = new Set(resolvedKeys)
       // Only auto-advance if the user has NOT already moved focus elsewhere.
-      if (selectedKeyRef.current !== resolvedItemKey) return
-      if (!isSplitLayout) {
-        setDrillOpen(false)
-        onChangeOpenedItemKey(null)
-        return
-      }
-      const idx = currentList.findIndex((x) => x.itemKey === resolvedItemKey)
-      const remaining = currentList.filter((x) => x.itemKey !== resolvedItemKey)
+      if (!selectedKeyRef.current || !resolvedSet.has(selectedKeyRef.current)) return
+      const idx = currentList.findIndex((x) => x.itemKey === selectedKeyRef.current)
+      const remaining = currentList.filter((x) => !resolvedSet.has(x.itemKey))
       if (remaining.length === 0) {
         onChangeOpenedItemKey(null)
+        if (!isSplitLayout) setDrillOpen(false)
         return
       }
       const next = idx >= 0 && idx < remaining.length ? remaining[idx] : remaining[remaining.length - 1]
+      setSelectSeq((n) => n + 1)
       onChangeOpenedItemKey(next.itemKey)
     },
     [isSplitLayout, onChangeOpenedItemKey],
@@ -647,13 +811,23 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
   )
 
   const handleMarkDone = useCallback(
-    (item: InboxDeliveryItem) => {
+    (item: InboxDeliveryItem, singleOnly = false) => {
       if (item.pinnedCompleted || item.state === 'done') return
       voluntaryMutationRef.current = true
       const prevOpened = selectedKeyRef.current
-      const snapVisible = visibleItems
-      setItemBusy(item.itemKey, true)
-      if (item.isLocalTransient || item.id <= 0) {
+      const snapVisible = navigableItems
+      const group = groupByItemKey.get(item.itemKey)
+      const targets =
+        !singleOnly && group && group.lead.itemKey === item.itemKey && group.actionableTurns.length > 1
+          ? group.actionableTurns
+          : [item]
+      const targetKeys = targets.map((d) => d.itemKey)
+      setItemsBusy(targetKeys, true)
+
+      const serverItems = targets.filter((d) => !d.isLocalTransient && d.id > 0)
+      const localItems = targets.filter((d) => d.isLocalTransient || d.id <= 0)
+
+      if (serverItems.length === 0 && localItems.length === 1 && localItems[0] === item) {
         void markInboxOutcomesRead([
           {
             host_id: item.hostId,
@@ -669,56 +843,98 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
           .then(
             () => {
               readSessionsNow()
-              advanceAfterResolving(item.itemKey, snapVisible)
+              advanceAfterResolving(targetKeys, snapVisible)
               toast(t('inbox.markedDoneOne'))
             },
             (err) => toast(errorText(err), true),
           )
-          .finally(() => setItemBusy(item.itemKey, false))
+          .finally(() => setItemsBusy(targetKeys, false))
         return
       }
-      void updateInboxDeliveries({
-        action: 'mark_done',
-        items: [{ id: item.id, expected_version: item.version }],
-      })
+
+      const tasks: Promise<{ updated: InboxDeliveryUpdatedEntry[]; conflict: number }>[] = []
+      if (serverItems.length > 0) {
+        tasks.push(
+          updateInboxDeliveries({
+            action: 'mark_done',
+            items: serverItems.map((d) => ({ id: d.id, expected_version: d.version })),
+          }).then((res) => ({
+            updated: res.updated,
+            conflict: res.skipped_conflict.length,
+          })),
+        )
+      }
+      if (localItems.length > 0) {
+        tasks.push(
+          markInboxOutcomesRead(
+            localItems.map((d) => ({
+              host_id: d.hostId,
+              server: d.server,
+              pane: d.pane,
+              session: d.agentSession,
+              session_id: d.sessionId,
+              round: d.round,
+              mark: d.turnMark || d.mark,
+              read_cursor: d.readCursor,
+            })),
+          ).then(() => ({ updated: [], conflict: 0 })),
+        )
+      }
+
+      void Promise.all(tasks)
         .then(
-          (res) => {
-            if (res.skipped_conflict.length > 0) {
+          (results) => {
+            const allUpdated = results.flatMap((r) => r.updated)
+            const totalConflict = results.reduce((sum, r) => sum + r.conflict, 0)
+            const totalDone = allUpdated.length + localItems.length
+            if (totalDone === 0 && totalConflict > 0) {
               toast(t('inbox.updateConflict'), true)
               void refreshInboxState()
               return
             }
-            if (res.updated.length > 0) {
+            if (totalDone > 0) {
               readSessionsNow()
-              advanceAfterResolving(item.itemKey, snapVisible)
-              registerUndoToast('mark_done', res.updated, t('inbox.markedDoneOne'), prevOpened)
+              advanceAfterResolving(targetKeys, snapVisible)
+              const msg =
+                totalConflict > 0
+                  ? t('inbox.markedAllDonePartialToast', { n: totalDone, skipped: totalConflict })
+                  : totalDone > 1
+                    ? t('inbox.markedGroupDoneToast', { n: totalDone })
+                    : t('inbox.markedDoneOne')
+              if (totalConflict > 0) void refreshInboxState()
+              if (allUpdated.length > 0) {
+                registerUndoToast('mark_done', allUpdated, msg, prevOpened)
+              } else {
+                toast(msg)
+              }
             }
           },
           (err) => toast(errorText(err), true),
         )
-        .finally(() => setItemBusy(item.itemKey, false))
+        .finally(() => setItemsBusy(targetKeys, false))
     },
-    [visibleItems, setItemBusy, advanceAfterResolving, registerUndoToast, toast],
+    [navigableItems, groupByItemKey, setItemsBusy, advanceAfterResolving, registerUndoToast, toast],
   )
 
   const handleMarkAllVisibleDone = useCallback(() => {
-    const targets = actionablePendingDeliveries
+    const targets = safeCompletableDeliveries
     if (targets.length === 0 || markingAll) return
     voluntaryMutationRef.current = true
     const prevOpened = selectedKeyRef.current
     setMarkingAll(true)
     const serverItems = targets.filter((d) => !d.isLocalTransient && d.id > 0)
     const localItems = targets.filter((d) => d.isLocalTransient || d.id <= 0)
-    const selectedWillClear = openedItemKey !== null && targets.some((d) => d.itemKey === openedItemKey)
-    const remainingAfter = visibleItems.filter((x) => !targets.some((d) => d.itemKey === x.itemKey))
+    const targetKeySet = new Set(targets.map((d) => d.itemKey))
+    const selectedWillClear = openedItemKey !== null && targetKeySet.has(openedItemKey)
+    const remainingAfter = navigableItems.filter((x) => !targetKeySet.has(x.itemKey))
 
-    const tasks: Promise<InboxDeliveryUpdatedEntry[]>[] = []
+    const tasks: Promise<{ updated: InboxDeliveryUpdatedEntry[]; conflict: number }>[] = []
     if (serverItems.length > 0) {
       tasks.push(
         updateInboxDeliveries({
           action: 'mark_done',
           items: serverItems.map((d) => ({ id: d.id, expected_version: d.version })),
-        }).then((res) => res.updated),
+        }).then((res) => ({ updated: res.updated, conflict: res.skipped_conflict.length })),
       )
     }
     if (localItems.length > 0) {
@@ -734,14 +950,15 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
             mark: d.turnMark || d.mark,
             read_cursor: d.readCursor,
           })),
-        ).then(() => []),
+        ).then(() => ({ updated: [], conflict: 0 })),
       )
     }
 
     void Promise.all(tasks)
       .then(
         (results) => {
-          const allUpdated = results.flat()
+          const allUpdated = results.flatMap((r) => r.updated)
+          const totalConflict = results.reduce((sum, r) => sum + r.conflict, 0)
           const totalDone = allUpdated.length + localItems.length
           readSessionsNow()
           if (selectedWillClear && selectedKeyRef.current === openedItemKey) {
@@ -752,20 +969,29 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
               onChangeOpenedItemKey(null)
             }
           }
+          if (totalConflict > 0) void refreshInboxState()
+          if (totalDone === 0 && totalConflict > 0) {
+            toast(t('inbox.updateConflict'), true)
+            return
+          }
+          const msg =
+            totalConflict > 0
+              ? t('inbox.markedAllDonePartialToast', { n: totalDone, skipped: totalConflict })
+              : t('inbox.markedAllDoneToast', { n: totalDone })
           if (allUpdated.length > 0) {
-            registerUndoToast('mark_done', allUpdated, t('inbox.markedAllDoneToast', { n: totalDone }), prevOpened)
+            registerUndoToast('mark_done', allUpdated, msg, prevOpened)
           } else if (totalDone > 0) {
-            toast(t('inbox.markedAllDoneToast', { n: totalDone }))
+            toast(msg)
           }
         },
         (err) => toast(errorText(err), true),
       )
       .finally(() => setMarkingAll(false))
   }, [
-    actionablePendingDeliveries,
+    safeCompletableDeliveries,
     markingAll,
     openedItemKey,
-    visibleItems,
+    navigableItems,
     isSplitLayout,
     onChangeOpenedItemKey,
     registerUndoToast,
@@ -777,7 +1003,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
       if (item.id <= 0 || !item.canSnooze) return
       voluntaryMutationRef.current = true
       const prevOpened = selectedKeyRef.current
-      const snapVisible = visibleItems
+      const snapVisible = navigableItems
       setItemBusy(item.itemKey, true)
       void updateInboxDeliveries({
         action: 'snooze',
@@ -800,7 +1026,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
               registerUndoToast(
                 'snooze',
                 res.updated,
-                t('inbox.snoozedUntilToast', { time: formatLocalHHMM(preset.untilMs) }),
+                t('inbox.snoozedUntilToast', { time: formatSnoozeUntil(preset.untilMs, Date.now(), lang) }),
                 prevOpened,
               )
             }
@@ -815,7 +1041,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
         )
         .finally(() => setItemBusy(item.itemKey, false))
     },
-    [visibleItems, setItemBusy, advanceAfterResolving, registerUndoToast, toast],
+    [navigableItems, setItemBusy, advanceAfterResolving, registerUndoToast, toast, lang],
   )
 
   const handleUnsnooze = useCallback(
@@ -849,7 +1075,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
     (item: InboxDeliveryItem) => {
       if (item.id <= 0) return
       voluntaryMutationRef.current = true
-      const snapVisible = visibleItems
+      const snapVisible = navigableItems
       setItemBusy(item.itemKey, true)
       void updateInboxDeliveries({
         action: 'reopen',
@@ -873,13 +1099,12 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
         )
         .finally(() => setItemBusy(item.itemKey, false))
     },
-    [visibleItems, tab, setItemBusy, advanceAfterResolving, toast],
+    [navigableItems, tab, setItemBusy, advanceAfterResolving, toast],
   )
 
   const handleAskResolvedLocal = useCallback(
     (resolvedTargetKey: string) => {
       onAskResolved?.(resolvedTargetKey)
-      // If current ask item has another unresolved target in the same group, switch to it first.
       if (selectedItem?.kind === 'ask' && selectedItem.askTargets.length > 1) {
         const nextSibling = selectedItem.askTargets.find((tgt) => tgt.key !== resolvedTargetKey)
         if (nextSibling) {
@@ -888,13 +1113,47 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
         }
       }
       if (selectedItem?.kind === 'ask') {
-        advanceAfterResolving(selectedItem.itemKey, visibleItems)
+        advanceAfterResolving(selectedItem.itemKey, navigableItems)
       }
     },
-    [onAskResolved, selectedItem, advanceAfterResolving, visibleItems],
+    [onAskResolved, selectedItem, advanceAfterResolving, navigableItems],
   )
 
-  // Safe inbox keyboard navigation & triage shortcuts.
+  const openInWorkbenchWithMeta = useCallback(
+    (item: InboxQueueItem, explicitTargetKey?: string) => {
+      const group = item.kind === 'delivery' ? groupByItemKey.get(item.itemKey) : undefined
+      const isGroupLead = Boolean(group && group.lead.itemKey === item.itemKey)
+      const pendingDeliveryIds =
+        item.kind === 'delivery'
+          ? (isGroupLead && group
+              ? group.actionableTurns
+              : !item.pinnedCompleted && item.state === 'pending'
+                ? [item]
+                : []
+            )
+              .filter((d) => !d.isLocalTransient && d.id > 0)
+              .map((d) => d.id)
+          : []
+      const skipSet = new Set<string>(
+        isGroupLead && group ? group.allTurns.map((tItem) => tItem.itemKey) : [item.itemKey],
+      )
+      const curIdx = navigableItems.findIndex((x) => x.itemKey === item.itemKey)
+      const remaining = navigableItems.filter((x) => !skipSet.has(x.itemKey))
+      const nextCandidate =
+        remaining.length === 0
+          ? null
+          : curIdx >= 0 && curIdx < remaining.length
+            ? remaining[curIdx].itemKey
+            : remaining[remaining.length - 1].itemKey
+      onOpenInWorkbench(item, explicitTargetKey, {
+        pendingDeliveryIds,
+        nextItemKey: nextCandidate,
+      })
+    },
+    [groupByItemKey, navigableItems, onOpenInWorkbench],
+  )
+
+  // Safe inbox keyboard navigation & triage shortcuts (strictly bound to navigableItems).
   useEffect(() => {
     if (!active || isPhone) return
     const onKeyDown = (e: KeyboardEvent) => {
@@ -905,6 +1164,10 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
       const inApprovalForm = Boolean(targetEl?.closest('.convo-ask, .convo-ask-stack, .reply-dialog'))
       const inTerminal = Boolean(targetEl?.closest('.xterm'))
       const inInput = isEditableEventTarget(e.target)
+      const inInteractiveControl = Boolean(
+        targetEl?.closest('button, a, [role="menuitem"]') &&
+          !targetEl.closest('.inbox-card-main, .inbox-snoozed-main, .inbox-subturn-main'),
+      )
 
       const act = resolveInboxShortcut(e, {
         active,
@@ -917,6 +1180,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
         selectedKind: selectedItem ? selectedItem.kind : null,
         selectedPinnedCompleted: selectedItem?.kind === 'delivery' ? selectedItem.pinnedCompleted : false,
         selectedCanSnooze: selectedItem?.kind === 'delivery' ? selectedItem.canSnooze && selectedItem.id > 0 : false,
+        canOpenDetail: !isSplitLayout && !showDetailOnly && Boolean(selectedItem) && !inInteractiveControl,
         canUndo: Boolean(undoBatchRef.current && Date.now() <= undoBatchRef.current.expiresAt),
       })
       if (act.action === 'ignore') return
@@ -926,15 +1190,15 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
 
       switch (act.action) {
         case 'move': {
-          if (visibleItems.length === 0) return
-          const curIdx = selectedItem ? visibleItems.findIndex((x) => x.itemKey === selectedItem.itemKey) : -1
+          if (navigableItems.length === 0) return
+          const curIdx = selectedItem ? navigableItems.findIndex((x) => x.itemKey === selectedItem.itemKey) : -1
           const nextIdx =
             curIdx < 0
               ? act.delta > 0
                 ? 0
-                : visibleItems.length - 1
-              : Math.max(0, Math.min(visibleItems.length - 1, curIdx + act.delta))
-          const nextItem = visibleItems[nextIdx]
+                : navigableItems.length - 1
+              : Math.max(0, Math.min(navigableItems.length - 1, curIdx + act.delta))
+          const nextItem = navigableItems[nextIdx]
           if (nextItem) {
             if (nextItem.kind === 'delivery' && nextItem.id > 0) {
               suppressAutoReadIdsRef.current.delete(nextItem.id)
@@ -942,10 +1206,24 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
             setSelectSeq((n) => n + 1)
             onChangeOpenedItemKey(nextItem.itemKey)
             setSelectedAskTargetKey(nextItem.kind === 'ask' ? nextItem.askTargets[0]?.key ?? nextItem.key : null)
-            cardElsRef.current.get(nextItem.itemKey)?.scrollIntoView({ block: 'nearest' })
+            const cardEl = cardElsRef.current.get(nextItem.itemKey)
+            if (cardEl) {
+              cardEl.scrollIntoView({ block: 'nearest' })
+              if (document.activeElement !== searchInputRef.current) {
+                const focusTarget =
+                  cardEl.querySelector<HTMLElement>('.inbox-card-main, .inbox-snoozed-main, .inbox-subturn-main') ??
+                  cardEl
+                focusTarget.focus({ preventScroll: true })
+              }
+            }
           }
           break
         }
+        case 'open_detail':
+          if (selectedItem && !isSplitLayout && !showDetailOnly) {
+            selectItem(selectedItem)
+          }
+          break
         case 'mark_done':
           if (selectedItem?.kind === 'delivery') handleMarkDone(selectedItem)
           break
@@ -960,7 +1238,10 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
           break
         case 'open_workbench':
           if (selectedItem) {
-            onOpenInWorkbench(selectedItem, selectedItem.kind === 'ask' ? selectedAskTargetKey ?? undefined : undefined)
+            openInWorkbenchWithMeta(
+              selectedItem,
+              selectedItem.kind === 'ask' ? selectedAskTargetKey ?? undefined : undefined,
+            )
           }
           break
         case 'focus_search':
@@ -989,23 +1270,45 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
   }, [
     active,
     isPhone,
+    isSplitLayout,
     tab,
     selectedItem,
-    visibleItems,
+    navigableItems,
     query,
     showDetailOnly,
     selectedAskTargetKey,
     onChangeOpenedItemKey,
+    selectItem,
     handleMarkDone,
     handleToggleRead,
     handleReopen,
-    onOpenInWorkbench,
+    openInWorkbenchWithMeta,
     executeUndo,
+    setQuery,
   ])
+
+  const hasLiveSessionFor = useCallback(
+    (item: InboxQueueItem): boolean => {
+      if (item.kind === 'ask') return true
+      if (item.liveMatch.liveKey) return true
+      return Boolean(
+        resolveLiveBinding({
+          key: item.liveMatch.liveKey ?? undefined,
+          hostId: item.hostId,
+          server: item.server,
+          pane: item.liveMatch.livePane || item.pane,
+          sessionId: item.liveMatch.liveSessionId || item.sessionId,
+          instanceId: item.instanceId || undefined,
+        }),
+      )
+    },
+    [resolveLiveBinding],
+  )
 
   const buildCardMenuItems = useCallback(
     (item: InboxQueueItem): (MenuItem | null)[] => {
       const out: (MenuItem | null)[] = []
+      const now = Date.now()
       if (item.kind === 'delivery') {
         if (item.id > 0 && !item.pinnedCompleted && item.state !== 'done') {
           out.push({
@@ -1015,11 +1318,11 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
           })
         }
         if (item.id > 0 && item.canSnooze && !item.pinnedCompleted) {
-          const qReset = resolveQuotaResetMs(item, subs, Date.now())
-          const presets = computeSnoozePresets(Date.now(), { quotaResetMs: qReset })
+          const qReset = resolveQuotaResetMs(item, subs, now)
+          const presets = computeSnoozePresets(now, { quotaResetMs: qReset })
           presets.forEach((preset, idx) => {
             out.push({
-              label: `${t('inbox.snooze.prefix')}${formatPresetLabel(preset)}`,
+              label: `${t('inbox.snooze.prefix')}${formatPresetLabel(preset, now, lang)}`,
               icon: <Clock size={14} aria-hidden="true" />,
               separator: idx === 0 && out.length > 0,
               onSelect: () => handleSnooze(item, preset),
@@ -1041,26 +1344,28 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
           })
         }
       }
-      out.push({
-        label:
-          item.kind === 'delivery' && !item.liveMatch.isLive
-            ? t('inbox.viewCurrentSession')
-            : t('inbox.openInWorkbench'),
-        icon: <ExternalLink size={14} aria-hidden="true" />,
-        separator: out.length > 0,
-        onSelect: () => onOpenInWorkbench(item),
-      })
+      if (hasLiveSessionFor(item)) {
+        out.push({
+          label:
+            item.kind === 'delivery' && !item.liveMatch.isLive
+              ? t('inbox.viewCurrentSession')
+              : t('inbox.openInWorkbench'),
+          icon: <ExternalLink size={14} aria-hidden="true" />,
+          separator: out.length > 0,
+          onSelect: () => openInWorkbenchWithMeta(item),
+        })
+      }
       return out
     },
-    [subs, handleToggleRead, handleSnooze, handleUnsnooze, handleReopen, onOpenInWorkbench],
+    [subs, lang, hasLiveSessionFor, handleToggleRead, handleSnooze, handleUnsnooze, handleReopen, openInWorkbenchWithMeta],
   )
 
-  const renderCard = (item: InboxQueueItem) => {
+  const renderCard = (item: InboxQueueItem, group?: InboxDeliverySessionGroup) => {
     const isSelected = openedItemKey === item.itemKey
     const isBusy = busyKeys.has(item.itemKey)
     const isAsk = item.kind === 'ask'
     const deliv = item.kind === 'delivery' ? item : null
-    const isUnread = isAsk || Boolean(deliv?.unread)
+    const isUnread = isAsk || Boolean(deliv && deliv.unread && !deliv.pinnedCompleted && deliv.state !== 'done')
     const dirShort = formatShortDir(item.cwd)
     const showHost = !singleHostMode && !!item.hostName
     const locParts = [
@@ -1074,23 +1379,21 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
         ? deliv.doneAt
         : deliv?.createdAt ?? 0
 
-    const dotTone = isAsk
-      ? 'is-ask'
-      : deliv?.pinnedCompleted || deliv?.state === 'done'
-        ? 'is-muted'
-        : deliv?.outcomeKind === 'rate_limit'
-          ? 'is-warn'
-          : deliv?.outcomeKind === 'failed' || deliv?.outcomeKind === 'abnormal_exit'
-            ? 'is-danger'
-            : 'is-done'
-
+    // Dot semantics: ONLY indicates live ask (amber breathing) or unread delivery (primary accent).
+    // Read / done / pinned deliveries never display a lingering green dot.
+    const dotClass = isAsk ? 'is-ask' : isUnread ? 'is-unread' : 'is-hidden'
+    const outcomeTag = deliv ? outcomeTagMeta(deliv.outcomeKind) : null
     const hasDiff = deliv && (deliv.linesAdded !== null || deliv.linesRemoved !== null)
+    const hasGroupTurns = Boolean(group && group.allTurns.length > 1)
+    const isGroupExpanded = Boolean(group && expandedGroups.has(group.groupKey))
+    const menuItemsList = buildCardMenuItems(item).filter(Boolean)
 
     return (
       <div
         key={item.itemKey}
         ref={(el) => bindCardEl(item.itemKey, el)}
         role="listitem"
+        tabIndex={-1}
         data-inbox-item-key={item.itemKey}
         className={
           'inbox-card' +
@@ -1121,13 +1424,16 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
               selectItem(item)
             }}
           >
-            {/* Tier 1: semantic dot + agent icon + title + inline tags */}
+            {/* Tier 1: semantic unread/ask dot + agent icon + title + inline tags */}
             <span className="inbox-card-top">
-              <span className={'inbox-card-dot ' + dotTone} aria-hidden="true" />
+              <span className={'inbox-card-dot ' + dotClass} aria-hidden="true" />
               <span className="inbox-card-ico">
                 <AgentIcon program={item.program} size={14} bare />
               </span>
               <span className="inbox-card-title">{item.title}</span>
+              {outcomeTag && (
+                <span className={'inbox-tag is-' + outcomeTag.tone}>{t(outcomeTag.labelKey)}</span>
+              )}
               {isAsk && (item as InboxAskItem).isOrphanChild && (
                 <span className="inbox-tag is-child">{t('inbox.orphanChildTag')}</span>
               )}
@@ -1182,7 +1488,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
 
           {/* Fixed trailing slot: static relative time; hover/focus/touch shows unoccluded quick actions */}
           <span className="inbox-card-trail" onClick={(e) => e.stopPropagation()}>
-            {ts > 0 && <span className="inbox-card-time">{formatTreeShortAgo(ts, nowMs)}</span>}
+            {ts > 0 && <span className="inbox-card-time">{formatInboxShortAgo(ts, nowMs, lang)}</span>}
             {deliv && deliv.state === 'pending' && !deliv.pinnedCompleted && (
               <button
                 type="button"
@@ -1214,36 +1520,135 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
                 <RotateCcw size={13} aria-hidden="true" />
               </button>
             )}
-            <span className="inbox-card-menu">
-              <Menu
-                label={t('common.more')}
-                heading={item.title}
-                items={() => buildCardMenuItems(item)}
-                button={(open, toggle) => (
-                  <button
-                    type="button"
-                    className="inbox-card-menu-btn"
-                    aria-label={t('common.more')}
-                    aria-expanded={open}
-                    aria-haspopup="menu"
-                    onClick={toggle}
-                  >
-                    <MoreHorizontal size={14} aria-hidden="true" />
-                  </button>
-                )}
-              />
-            </span>
+            {menuItemsList.length > 0 && (
+              <span className="inbox-card-menu">
+                <Menu
+                  label={t('common.more')}
+                  heading={item.title}
+                  items={() => buildCardMenuItems(item)}
+                  button={(open, toggle) => (
+                    <button
+                      type="button"
+                      className="inbox-card-menu-btn"
+                      aria-label={t('common.more')}
+                      aria-expanded={open}
+                      aria-haspopup="menu"
+                      onClick={toggle}
+                    >
+                      <MoreHorizontal size={14} aria-hidden="true" />
+                    </button>
+                  )}
+                />
+              </span>
+            )}
           </span>
         </div>
+
+        {/* Multi-turn session group collapsible pill */}
+        {hasGroupTurns && group && (
+          <div className="inbox-card-turns-bar">
+            <button
+              type="button"
+              className={'inbox-turn-pill' + (isGroupExpanded ? ' is-open' : '')}
+              aria-expanded={isGroupExpanded}
+              aria-label={t('inbox.groupTurnsExpandAria', { n: group.allTurns.length })}
+              onClick={(e) => {
+                e.stopPropagation()
+                toggleGroupExpanded(group.groupKey)
+              }}
+            >
+              {isGroupExpanded ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
+              <span>{t('inbox.groupTurnsPill', { n: group.allTurns.length })}</span>
+            </button>
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  const renderSubTurnRow = (turn: InboxDeliveryItem) => {
+    const isSelected = openedItemKey === turn.itemKey
+    const isBusy = busyKeys.has(turn.itemKey)
+    const isUnread = Boolean(turn.unread && !turn.pinnedCompleted && turn.state !== 'done')
+    const outcomeTag = outcomeTagMeta(turn.outcomeKind)
+
+    return (
+      <div
+        key={turn.itemKey}
+        ref={(el) => bindCardEl(turn.itemKey, el)}
+        role="listitem"
+        tabIndex={-1}
+        data-inbox-item-key={turn.itemKey}
+        className={
+          'inbox-subturn' +
+          (isSelected ? ' is-selected' : '') +
+          (isUnread ? ' is-unread' : ' is-read')
+        }
+        aria-current={isSelected ? 'true' : undefined}
+      >
+        <button
+          type="button"
+          className="inbox-subturn-main"
+          onClick={() => {
+            if (shouldBlockShiftedClick(shiftGuardRef.current, turn.itemKey, Date.now())) return
+            selectItem(turn)
+          }}
+        >
+          <span
+            className={'inbox-card-dot ' + (isUnread ? 'is-unread' : 'is-hidden')}
+            aria-hidden="true"
+          />
+          {outcomeTag && (
+            <span className={'inbox-tag is-' + outcomeTag.tone}>{t(outcomeTag.labelKey)}</span>
+          )}
+          <span className="inbox-subturn-summary">{turn.summary}</span>
+        </button>
+        <span className="inbox-subturn-trail">
+          {turn.createdAt > 0 && (
+            <span className="inbox-card-time">{formatInboxShortAgo(turn.createdAt, nowMs, lang)}</span>
+          )}
+          {turn.state === 'pending' && !turn.pinnedCompleted && (
+            <button
+              type="button"
+              className="inbox-card-act-btn"
+              disabled={isBusy}
+              aria-label={t('inbox.action.markDone')}
+              title={t('inbox.action.markDone')}
+              onClick={(e) => {
+                e.stopPropagation()
+                if (shouldBlockShiftedClick(shiftGuardRef.current, turn.itemKey, Date.now())) return
+                handleMarkDone(turn, true)
+              }}
+            >
+              <Check size={12} aria-hidden="true" />
+            </button>
+          )}
+        </span>
       </div>
     )
   }
 
   const selectedDelivery = selectedItem?.kind === 'delivery' ? selectedItem : null
+  const selectedGroup = selectedDelivery ? groupByItemKey.get(selectedDelivery.itemKey) : undefined
   const selectedQuotaResetMs = useMemo(
     () => resolveQuotaResetMs(selectedDelivery, subs, nowMs),
     [selectedDelivery, subs, nowMs],
   )
+
+  const selectedNavIdx = useMemo(
+    () => (selectedItem ? navigableItems.findIndex((x) => x.itemKey === selectedItem.itemKey) : -1),
+    [selectedItem, navigableItems],
+  )
+  const canPrevDetail = selectedNavIdx > 0
+  const canNextDetail = selectedNavIdx >= 0 && selectedNavIdx < navigableItems.length - 1
+  const handlePrevDetail = useCallback(() => {
+    if (selectedNavIdx > 0) selectItem(navigableItems[selectedNavIdx - 1])
+  }, [selectedNavIdx, navigableItems, selectItem])
+  const handleNextDetail = useCallback(() => {
+    if (selectedNavIdx >= 0 && selectedNavIdx < navigableItems.length - 1) {
+      selectItem(navigableItems[selectedNavIdx + 1])
+    }
+  }, [selectedNavIdx, navigableItems, selectItem])
 
   const pendingEmpty = filteredAsks.length === 0 && filteredPendingDeliveries.length === 0
   const recentEmpty = filteredRecentDeliveries.length === 0
@@ -1252,13 +1657,29 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
     ? t('inbox.searchPlaceholder').replace(/\s*[（(]\s*\/\s*[)）]\s*$/, '')
     : t('inbox.searchPlaceholder')
 
+  const showInitialSyncState = !loaded && pendingEmpty && recentEmpty && !hasSearchOrFilter
+
+  const batchCompleteBtn =
+    tab === 'pending' && safeCompletableDeliveries.length > 0 ? (
+      <button
+        type="button"
+        className="inbox-ws-clear-btn"
+        disabled={markingAll}
+        title={t('inbox.markAllResultsDoneTip', { n: safeCompletableDeliveries.length })}
+        onClick={handleMarkAllVisibleDone}
+      >
+        <CheckCheck size={13} aria-hidden="true" />
+        <span>{t('inbox.markAllResultsDone', { n: safeCompletableDeliveries.length })}</span>
+      </button>
+    ) : null
+
   const listPane = (
     <div
       className="inbox-ws-list"
       style={isSplitLayout ? { width: `${clampedListW}px` } : undefined}
       data-testid="inbox-v2-list"
     >
-      {/* Tier 1 (38px): [ Pending (N) | Recent ] + Complete all results */}
+      {/* Tier 1 (38px): [ Pending (N) | Recent ] + Desktop safe batch complete */}
       <div className="inbox-ws-head">
         <div className="inbox-ws-seg" role="tablist" aria-label={t('inbox.tabsAria')}>
           <button
@@ -1285,18 +1706,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
             <span>{t('inbox.tab.recent')}</span>
           </button>
         </div>
-        {tab === 'pending' && (
-          <button
-            type="button"
-            className="inbox-ws-clear-btn"
-            disabled={markingAll || actionablePendingDeliveries.length === 0}
-            title={t('inbox.markAllResultsDoneTip', { n: actionablePendingDeliveries.length })}
-            onClick={handleMarkAllVisibleDone}
-          >
-            <CheckCheck size={13} aria-hidden="true" />
-            <span>{t('inbox.markAllResultsDone')}</span>
-          </button>
-        )}
+        {!isPhone && batchCompleteBtn}
       </div>
 
       {/* Tier 2 (34px): Search ('/') + Status filter select */}
@@ -1343,8 +1753,42 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
       </div>
 
       {/* Queue Scroll Region */}
-      <div className="inbox-ws-scroll" ref={listScrollRef} tabIndex={-1}>
-        {tab === 'pending' ? (
+      <div
+        className="inbox-ws-scroll"
+        ref={listScrollRef}
+        tabIndex={-1}
+        onScroll={(e) => {
+          const top = e.currentTarget.scrollTop
+          listScrollTopRef.current = top
+          onScrollTopChange?.(top)
+        }}
+      >
+        {showInitialSyncState ? (
+          loadError ? (
+            <div className="inbox-ws-empty" role="alert">
+              <AlertTriangle size={22} strokeWidth={1.6} aria-hidden="true" className="inbox-ws-empty-ico is-error" />
+              <div className="inbox-ws-empty-title">{t('inbox.syncErrorTitle')}</div>
+              <p className="inbox-ws-empty-body">{t('inbox.syncErrorBody')}</p>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  if (onRetryLoad) onRetryLoad()
+                  else void refreshInboxState()
+                }}
+              >
+                <RotateCcw size={13} aria-hidden="true" />
+                <span>{t('common.retry')}</span>
+              </button>
+            </div>
+          ) : (
+            <div className="inbox-ws-empty" role="status">
+              <Inbox size={22} strokeWidth={1.5} aria-hidden="true" className="inbox-ws-empty-ico" />
+              <div className="inbox-ws-empty-title">{t('inbox.syncingTitle')}</div>
+              <p className="inbox-ws-empty-body">{t('inbox.syncingBody')}</p>
+            </div>
+          )
+        ) : tab === 'pending' ? (
           pendingEmpty ? (
             <div className="inbox-ws-empty">
               <Inbox size={22} strokeWidth={1.5} aria-hidden="true" className="inbox-ws-empty-ico" />
@@ -1365,11 +1809,11 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
                     </span>
                   </header>
                   <div className="inbox-cards" role="list">
-                    {filteredAsks.map(renderCard)}
+                    {filteredAsks.map((a) => renderCard(a))}
                   </div>
                 </section>
               )}
-              {filteredPendingDeliveries.length > 0 && (
+              {pendingDeliveryGroups.length > 0 && (
                 <section
                   className="inbox-sec"
                   aria-label={t('inbox.section.deliveries', { n: filteredPendingDeliveries.length })}
@@ -1378,9 +1822,22 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
                     <span className="inbox-sec-title">
                       {t('inbox.section.deliveries', { n: filteredPendingDeliveries.length })}
                     </span>
+                    {isPhone && batchCompleteBtn}
                   </header>
                   <div className="inbox-cards" role="list">
-                    {filteredPendingDeliveries.map(renderCard)}
+                    {pendingDeliveryGroups.map((group) => {
+                      const isExpanded = expandedGroups.has(group.groupKey)
+                      return (
+                        <div key={group.groupKey} className="inbox-group-wrap">
+                          {renderCard(group.lead, group)}
+                          {isExpanded && group.olderTurns.length > 0 && (
+                            <div className="inbox-subturns" role="list">
+                              {group.olderTurns.map(renderSubTurnRow)}
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })}
                   </div>
                 </section>
               )}
@@ -1397,9 +1854,12 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
             </p>
           </div>
         ) : (
-          <div className="inbox-cards" role="list">
-            {filteredRecentDeliveries.map(renderCard)}
-          </div>
+          <>
+            <div className="inbox-cards" role="list">
+              {filteredRecentDeliveries.map((d) => renderCard(d))}
+            </div>
+            <div className="inbox-recent-hint">{t('inbox.recentRetentionHint')}</div>
+          </>
         )}
 
         {/* Collapsible Snoozed footer bar in Pending tab */}
@@ -1423,7 +1883,10 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
                   return (
                     <div
                       key={item.itemKey}
+                      ref={(el) => bindCardEl(item.itemKey, el)}
                       role="listitem"
+                      tabIndex={-1}
+                      data-inbox-item-key={item.itemKey}
                       className={'inbox-snoozed-row' + (isSelected ? ' is-selected' : '')}
                     >
                       <button
@@ -1434,7 +1897,7 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
                         <AgentIcon program={item.program} size={13} bare />
                         <span className="inbox-snoozed-name">{item.title}</span>
                         <span className="inbox-snoozed-wake">
-                          {t('inbox.snoozedWakeAt', { time: formatLocalHHMM(item.snoozedUntil) })}
+                          {t('inbox.snoozedWakeAt', { time: formatSnoozeUntil(item.snoozedUntil, nowMs, lang) })}
                         </span>
                       </button>
                       <button
@@ -1461,12 +1924,20 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
       <InboxDetailPane
         item={selectedItem}
         active={active && (isSplitLayout || drillOpen)}
+        isPhone={isPhone}
         selectSeq={selectSeq}
         showBack={!isSplitLayout}
         backLabel={isPhone ? t('inbox.backToInbox') : t('inbox.backToQueue')}
         onBack={handleBackToQueue}
         selectedAskTargetKey={selectedAskTargetKey}
         onSelectAskTargetKey={setSelectedAskTargetKey}
+        groupTurns={selectedGroup && selectedGroup.allTurns.length > 1 ? selectedGroup.allTurns : undefined}
+        onSelectTurn={handleSelectGroupTurn}
+        canPrev={canPrevDetail}
+        canNext={canNextDetail}
+        onPrev={handlePrevDetail}
+        onNext={handleNextDetail}
+        nowMs={nowMs}
         resolveLiveBinding={resolveLiveBinding}
         busy={selectedItem ? busyKeys.has(selectedItem.itemKey) : false}
         quotaResetMs={selectedQuotaResetMs}
@@ -1477,11 +1948,11 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
         snoozeMenuTriggerSeq={snoozeTriggerSeq}
         onAutoMarkRead={handleAutoMarkRead}
         onToggleRead={handleToggleRead}
-        onMarkDone={handleMarkDone}
+        onMarkDone={(d) => handleMarkDone(d)}
         onReopen={handleReopen}
         onSnooze={handleSnooze}
         onUnsnooze={handleUnsnooze}
-        onOpenInWorkbench={onOpenInWorkbench}
+        onOpenInWorkbench={openInWorkbenchWithMeta}
         onAskResolved={handleAskResolvedLocal}
       />
     </div>

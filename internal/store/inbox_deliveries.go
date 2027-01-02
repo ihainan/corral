@@ -5,8 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path"
 	"strconv"
 	"strings"
+
+	"github.com/ihainan/corral/internal/convo"
 )
 
 const (
@@ -202,6 +205,25 @@ func isActiveWatermarkStatus(status string) bool {
 	return status == "working" || status == "blocked" || status == "waiting"
 }
 
+func isFallbackOrShellTitle(title, cwd string) bool {
+	t := strings.TrimSpace(title)
+	if t == "" {
+		return true
+	}
+	if convo.IsShellLaunchTitle(t) {
+		return true
+	}
+	if _, bare := convo.CleanTerminalAgentTitle("", t); bare {
+		return true
+	}
+	if trimmedCwd := strings.TrimRight(strings.TrimSpace(cwd), "/"); trimmedCwd != "" && trimmedCwd != "." && trimmedCwd != ".." && trimmedCwd != "~" {
+		if base := path.Base(trimmedCwd); base != "" && base != "/" && base != "." && base != ".." && base != "~" && t == base {
+			return true
+		}
+	}
+	return false
+}
+
 func mergeNonDestructiveDelivery(cur InboxDelivery, in InboxDelivery) (InboxDelivery, bool) {
 	next := cur
 	changed := false
@@ -234,9 +256,26 @@ func mergeNonDestructiveDelivery(cur InboxDelivery, in InboxDelivery) (InboxDeli
 		next.Branch = in.Branch
 		changed = true
 	}
-	if in.Title != "" && (next.Title == "" || len(in.Title) > len(next.Title)) {
-		next.Title = in.Title
-		changed = true
+	inTitle := strings.TrimSpace(in.Title)
+	nextTitle := strings.TrimSpace(next.Title)
+	if inTitle != "" && !convo.IsShellLaunchTitle(inTitle) {
+		switch {
+		case nextTitle == "" || convo.IsShellLaunchTitle(nextTitle):
+			next.Title = inTitle
+			changed = true
+		default:
+			curFallback := isFallbackOrShellTitle(nextTitle, next.Cwd)
+			inFallback := isFallbackOrShellTitle(inTitle, next.Cwd)
+			if curFallback && !inFallback {
+				next.Title = inTitle
+				changed = true
+			} else if !curFallback && inFallback {
+				// Never downgrade a semantic title to a fallback/generic/directory title.
+			} else if len(inTitle) > len(nextTitle) {
+				next.Title = inTitle
+				changed = true
+			}
+		}
 	}
 	if in.Summary != "" && (next.Summary == "" || len(in.Summary) > len(next.Summary)) {
 		next.Summary = in.Summary
@@ -404,8 +443,8 @@ func (s *Store) ObserveInboxScopeStatus(ctx context.Context, ownerID, hostID int
 // RecordInboxDelivery idempotently records or non-destructively enriches a
 // per-turn inbox delivery while enforcing persistent seen-event ledger
 // deduplication (so pruned done deliveries are never resurrected even when
-// multiple deliveries share the same scope_key) and auto-waking any older
-// snoozed delivery on the same pane when a new delivery arrives.
+// multiple deliveries share the same scope_key). Earlier snoozed deliveries
+// on the same pane remain snoozed until expiry or a live blocked state.
 func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in InboxDeliveryRecordInput) (InboxDeliveryRecordResult, error) {
 	var res InboxDeliveryRecordResult
 	if ownerID <= 0 || in.HostID <= 0 || in.ScopeKey == "" {
@@ -418,6 +457,10 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 	d := in.Delivery
 	d.HostID = in.HostID
 	d.OutcomeKind = normalizeOutcomeKind(d.OutcomeKind)
+	d.Title = strings.TrimSpace(d.Title)
+	if convo.IsShellLaunchTitle(d.Title) {
+		d.Title = convo.FallbackTitleFromCwd(d.Cwd)
+	}
 	if d.CreatedAt <= 0 {
 		d.CreatedAt = nowMs
 	}
@@ -710,29 +753,154 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 		return res, err
 	}
 
-	// Wake any earlier snoozed deliveries on the same pane when a new turn finishes.
-	if d.Pane != "" && d.Server != "" {
-		wRes, werr := tx.ExecContext(ctx,
-			`UPDATE inbox_deliveries
-			 SET state = 'pending', snoozed_until = 0, version = version + 1
-			 WHERE owner_id = ? AND host_id = ? AND server = ? AND pane = ?
-			   AND state = 'snoozed' AND id != ?`,
-			ownerID, in.HostID, d.Server, d.Pane, newID,
-		)
-		if werr != nil {
-			return res, werr
-		}
-		if n, _ := wRes.RowsAffected(); n > 0 {
-			res.WokeSnoozed = true
-		}
-	}
-
 	if err := tx.Commit(); err != nil {
 		return res, err
 	}
 	res.ID = newID
 	res.Created = true
 	return res, nil
+}
+
+// UpgradePendingDeliveryTitle upgrades pending or snoozed delivery titles on
+// (ownerID, hostID, server, pane) matching agentSession when the current title
+// is empty, a shell launch command, a generic filler, or a bare cwd directory
+// fallback. Returns the number of rows upgraded.
+func (s *Store) UpgradePendingDeliveryTitle(
+	ctx context.Context,
+	ownerID, hostID int64,
+	server, pane, agentSession, cleanTitle string,
+) (int64, error) {
+	server = strings.TrimSpace(server)
+	pane = strings.TrimSpace(pane)
+	agentSession = strings.TrimSpace(agentSession)
+	cleanTitle = strings.TrimSpace(cleanTitle)
+	if ownerID <= 0 || hostID <= 0 || server == "" || pane == "" || cleanTitle == "" {
+		return 0, nil
+	}
+	if convo.IsShellLaunchTitle(cleanTitle) {
+		return 0, nil
+	}
+	if _, bare := convo.CleanTerminalAgentTitle("", cleanTitle); bare {
+		return 0, nil
+	}
+
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, title, cwd
+		 FROM inbox_deliveries
+		 WHERE owner_id = ? AND host_id = ? AND server = ? AND pane = ?
+		   AND state IN ('pending', 'snoozed')
+		   AND (? = '' OR agent_session = '' OR agent_session = ?)`,
+		ownerID, hostID, server, pane, agentSession, agentSession,
+	)
+	if err != nil {
+		return 0, err
+	}
+	type candidate struct {
+		id    int64
+		title string
+	}
+	var toUpgrade []candidate
+	for rows.Next() {
+		var id int64
+		var curTitle, curCwd string
+		if serr := rows.Scan(&id, &curTitle, &curCwd); serr != nil {
+			rows.Close()
+			return 0, serr
+		}
+		if strings.TrimSpace(curTitle) == cleanTitle {
+			continue
+		}
+		if isFallbackOrShellTitle(curTitle, curCwd) && !isFallbackOrShellTitle(cleanTitle, curCwd) {
+			toUpgrade = append(toUpgrade, candidate{id: id, title: curTitle})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+
+	if len(toUpgrade) == 0 {
+		return 0, nil
+	}
+
+	var upgraded int64
+	for _, c := range toUpgrade {
+		uRes, uerr := s.db.ExecContext(ctx,
+			`UPDATE inbox_deliveries
+			 SET title = ?
+			 WHERE id = ? AND owner_id = ? AND state IN ('pending', 'snoozed') AND title = ?`,
+			cleanTitle, c.id, ownerID, c.title,
+		)
+		if uerr != nil {
+			return upgraded, uerr
+		}
+		if n, _ := uRes.RowsAffected(); n > 0 {
+			upgraded += n
+		}
+	}
+	return upgraded, nil
+}
+
+// AutoCompletePendingDeliveriesOnContinue automatically marks pending non-crash
+// deliveries for (ownerID, hostID, server, pane) as done when the user
+// continues the conversation (either directly via Corral send with
+// requireRead=false, or after reading a delivery and starting a new working
+// turn externally with requireRead=true). Abnormal-exit rows are never
+// auto-completed.
+func (s *Store) AutoCompletePendingDeliveriesOnContinue(
+	ctx context.Context,
+	ownerID, hostID int64,
+	server, pane, agentSession string,
+	requireRead bool,
+	nowMs int64,
+) (int64, error) {
+	server = strings.TrimSpace(server)
+	pane = strings.TrimSpace(pane)
+	agentSession = strings.TrimSpace(agentSession)
+	if ownerID <= 0 || hostID <= 0 || server == "" || pane == "" {
+		return 0, nil
+	}
+	if nowMs <= 0 {
+		nowMs = s.now().UnixMilli()
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	query := `UPDATE inbox_deliveries
+		 SET state = 'done', done_at = ?, snoozed_until = 0,
+		     read_at = CASE WHEN read_at = 0 THEN ? ELSE read_at END,
+		     version = version + 1
+		 WHERE owner_id = ? AND host_id = ? AND server = ? AND pane = ?
+		   AND state = 'pending'
+		   AND outcome_kind != 'abnormal_exit'`
+	args := []any{nowMs, nowMs, ownerID, hostID, server, pane}
+	if agentSession != "" {
+		query += ` AND (agent_session = '' OR agent_session = ?)`
+		args = append(args, agentSession)
+	}
+	if requireRead {
+		query += ` AND read_at > 0`
+	}
+
+	res, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		if _, err := pruneUserInboxDeliveriesTx(ctx, tx, ownerID, nowMs); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // WakeSnoozedInboxDeliveries wakes any snoozed deliveries for a pane (e.g. when

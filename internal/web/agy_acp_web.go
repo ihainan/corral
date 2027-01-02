@@ -1893,6 +1893,7 @@ func (s *Server) convoPressAgyACP(w http.ResponseWriter, r *http.Request, what s
 			writeError(w, http.StatusBadGateway, "host_error", "could not send message to Antigravity ACP")
 			return
 		}
+		s.autoCompleteDeliveriesOnUserContinue(ctx, sess, persistACP, acpSID, false)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":      res.OK,
 			"turn_id": res.TurnID,

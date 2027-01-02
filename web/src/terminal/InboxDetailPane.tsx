@@ -4,6 +4,8 @@ import {
   ArrowLeft,
   Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   ExternalLink,
   FolderOpen,
@@ -20,7 +22,7 @@ import {
 } from 'lucide-react'
 import type { HerdrAgent, SessionInfo } from '../api'
 import { Menu, useToast, type MenuItem } from '../components/ui'
-import { relTime, t, type I18nKey } from '../i18n'
+import { getLang, relTime, t, type I18nKey } from '../i18n'
 import { AgentIcon } from './agentIcons'
 import { answeredHerdr, expectSession, paneWaits, readSessionsNow, type AgentRow } from './agents'
 import {
@@ -31,7 +33,8 @@ import {
 import { useConversation, type ConvoPermissionRequest } from './conversation'
 import {
   computeSnoozePresets,
-  formatLocalHHMM,
+  formatInboxShortAgo,
+  formatSnoozeUntil,
   type InboxAskItem,
   type InboxDeliveryItem,
   type InboxDeliveryOutcomeKind,
@@ -63,12 +66,20 @@ export interface InboxLiveBinding {
 export interface InboxDetailPaneProps {
   item: InboxQueueItem | null
   active: boolean
+  isPhone?: boolean
   selectSeq?: number
   showBack?: boolean
   backLabel?: string
   onBack?: () => void
   selectedAskTargetKey?: string | null
   onSelectAskTargetKey?: (key: string) => void
+  groupTurns?: readonly InboxDeliveryItem[]
+  onSelectTurn?: (itemKey: string) => void
+  canPrev?: boolean
+  canNext?: boolean
+  onPrev?: () => void
+  onNext?: () => void
+  nowMs?: number
   resolveLiveBinding: (opts: {
     key?: string
     hostId: number
@@ -131,10 +142,10 @@ function formatShortDir(cwd: string): string {
   return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`
 }
 
-function formatPresetLabel(preset: InboxSnoozePreset): string {
+function formatPresetLabel(preset: InboxSnoozePreset, nowMs: number, lang: string): string {
   switch (preset.id) {
     case 'quota_reset':
-      return t('inbox.snooze.quotaReset', { time: preset.timeLabel ?? formatLocalHHMM(preset.untilMs) })
+      return t('inbox.snooze.quotaReset', { time: formatSnoozeUntil(preset.untilMs, nowMs, lang) })
     case '30m':
       return t('inbox.snooze.30m')
     case '2h':
@@ -441,12 +452,8 @@ const InboxDetailLiveBody = memo(function InboxDetailLiveBody({
 
 const InboxDetailSnapshotBody = memo(function InboxDetailSnapshotBody({
   item,
-  hasLiveSession,
-  onOpenInWorkbench,
 }: {
   item: InboxDeliveryItem
-  hasLiveSession: boolean
-  onOpenInWorkbench: () => void
 }) {
   const badge = outcomeBadgeMeta(item.outcomeKind)
   const reasonNoteKey: I18nKey =
@@ -535,15 +542,6 @@ const InboxDetailSnapshotBody = memo(function InboxDetailSnapshotBody({
             </div>
           )}
         </dl>
-
-        {hasLiveSession && (
-          <div className="inbox-snapshot-acts">
-            <button type="button" className="btn btn-primary" onClick={onOpenInWorkbench}>
-              <ExternalLink size={14} aria-hidden="true" />
-              <span>{t('inbox.viewCurrentSession')}</span>
-            </button>
-          </div>
-        )}
       </div>
     </div>
   )
@@ -552,12 +550,20 @@ const InboxDetailSnapshotBody = memo(function InboxDetailSnapshotBody({
 export const InboxDetailPane = memo(function InboxDetailPane({
   item,
   active,
+  isPhone = false,
   selectSeq = 0,
   showBack = false,
   backLabel,
   onBack,
   selectedAskTargetKey,
   onSelectAskTargetKey,
+  groupTurns,
+  onSelectTurn,
+  canPrev = false,
+  canNext = false,
+  onPrev,
+  onNext,
+  nowMs,
   resolveLiveBinding,
   busy = false,
   quotaResetMs,
@@ -674,6 +680,9 @@ export const InboxDetailPane = memo(function InboxDetailPane({
   const isAsk = item.kind === 'ask'
   const delivery = item.kind === 'delivery' ? item : null
   const askItem = item.kind === 'ask' ? (item as InboxAskItem) : null
+  const lang = getLang()
+  const effNow = nowMs ?? Date.now()
+  const deliveryOutcomeBadge = delivery && delivery.outcomeKind !== 'done' ? outcomeBadgeMeta(delivery.outcomeKind) : null
   const dirShort = formatShortDir(item.cwd)
   const locParts = [
     item.hostName,
@@ -684,9 +693,10 @@ export const InboxDetailPane = memo(function InboxDetailPane({
 
   const snoozeItems = (): MenuItem[] => {
     if (!delivery) return []
-    const nowPresets = computeSnoozePresets(Date.now(), { quotaResetMs })
+    const now = Date.now()
+    const nowPresets = computeSnoozePresets(now, { quotaResetMs })
     return nowPresets.map((preset) => ({
-      label: formatPresetLabel(preset),
+      label: formatPresetLabel(preset, now, lang),
       icon: <Clock size={14} aria-hidden="true" />,
       onSelect: () => onSnooze(delivery, preset),
     }))
@@ -729,7 +739,7 @@ export const InboxDetailPane = memo(function InboxDetailPane({
   const moreList = moreItems().filter(Boolean)
 
   return (
-    <section className="inbox-detail" aria-label={t('inbox.detail.aria')}>
+    <section className={'inbox-detail' + (isPhone ? ' is-phone' : '')} aria-label={t('inbox.detail.aria')}>
       <header className="inbox-detail-head">
         <div className="inbox-detail-head-main">
           {showBack && onBack && (
@@ -752,6 +762,11 @@ export const InboxDetailPane = memo(function InboxDetailPane({
               <h2 className="inbox-detail-title" title={item.title}>
                 {item.title}
               </h2>
+              {deliveryOutcomeBadge && (
+                <span className={'inbox-tag is-' + deliveryOutcomeBadge.tone}>
+                  {t(deliveryOutcomeBadge.labelKey)}
+                </span>
+              )}
               {isAsk && askItem?.isOrphanChild && (
                 <span className="inbox-tag is-child">{t('inbox.orphanChildTag')}</span>
               )}
@@ -760,7 +775,7 @@ export const InboxDetailPane = memo(function InboxDetailPane({
               )}
               {delivery && !delivery.pinnedCompleted && delivery.state === 'snoozed' && delivery.snoozedUntil > 0 && (
                 <span className="inbox-tag is-muted">
-                  {t('inbox.snoozedUntil', { time: formatLocalHHMM(delivery.snoozedUntil) })}
+                  {t('inbox.snoozedUntil', { time: formatSnoozeUntil(delivery.snoozedUntil, effNow, lang) })}
                 </span>
               )}
             </div>
@@ -773,7 +788,7 @@ export const InboxDetailPane = memo(function InboxDetailPane({
         </div>
 
         <div className="inbox-detail-acts">
-          {delivery && delivery.state === 'pending' && !delivery.pinnedCompleted && (
+          {!isPhone && delivery && delivery.state === 'pending' && !delivery.pinnedCompleted && (
             <button
               type="button"
               className="btn btn-sm btn-primary inbox-detail-done-btn"
@@ -785,7 +800,7 @@ export const InboxDetailPane = memo(function InboxDetailPane({
               <span>{t('inbox.action.markDone')}</span>
             </button>
           )}
-          {delivery && delivery.state === 'snoozed' && (
+          {!isPhone && delivery && delivery.state === 'snoozed' && (
             <button
               type="button"
               className="btn btn-sm inbox-detail-act-btn"
@@ -796,7 +811,7 @@ export const InboxDetailPane = memo(function InboxDetailPane({
               <span>{t('inbox.action.unsnooze')}</span>
             </button>
           )}
-          {delivery && (delivery.state === 'done' || delivery.pinnedCompleted) && (
+          {!isPhone && delivery && (delivery.state === 'done' || delivery.pinnedCompleted) && (
             <button
               type="button"
               className="btn btn-sm inbox-detail-act-btn"
@@ -808,7 +823,7 @@ export const InboxDetailPane = memo(function InboxDetailPane({
               <span>{t('inbox.action.reopen')}</span>
             </button>
           )}
-          {delivery && delivery.id > 0 && delivery.canSnooze && !delivery.pinnedCompleted && snoozePresets.length > 0 && (
+          {!isPhone && delivery && delivery.id > 0 && delivery.canSnooze && !delivery.pinnedCompleted && snoozePresets.length > 0 && (
             <Menu
               label={t('inbox.snooze.menuLabel')}
               heading={t('inbox.snooze.menuLabel')}
@@ -830,7 +845,7 @@ export const InboxDetailPane = memo(function InboxDetailPane({
               )}
             />
           )}
-          {(liveBinding || isAsk) && (
+          {!isPhone && (liveBinding || isAsk) && (
             <button
               type="button"
               className="btn btn-sm btn-ghost inbox-detail-open-btn"
@@ -863,6 +878,41 @@ export const InboxDetailPane = memo(function InboxDetailPane({
           )}
         </div>
       </header>
+
+      {delivery && groupTurns && groupTurns.length > 1 && onSelectTurn && (
+        <div
+          className="inbox-detail-turns"
+          role="tablist"
+          aria-label={t('inbox.groupTurnsPill', { n: groupTurns.length })}
+        >
+          {groupTurns.map((turn, idx) => {
+            const on = turn.itemKey === delivery.itemKey
+            const label =
+              idx === 0
+                ? t('inbox.turnLatest')
+                : t('inbox.turnEarlier', { time: formatInboxShortAgo(turn.createdAt, effNow, lang) })
+            const turnTone =
+              turn.outcomeKind === 'rate_limit'
+                ? 'is-warn'
+                : turn.outcomeKind === 'failed' || turn.outcomeKind === 'abnormal_exit'
+                  ? 'is-danger'
+                  : ''
+            return (
+              <button
+                key={turn.itemKey}
+                type="button"
+                role="tab"
+                aria-selected={on}
+                className={'inbox-detail-turn-btn' + (on ? ' is-on' : '')}
+                onClick={() => onSelectTurn(turn.itemKey)}
+              >
+                {turnTone && <span className={'inbox-detail-turn-dot ' + turnTone} aria-hidden="true" />}
+                <span>{label}</span>
+              </button>
+            )
+          })}
+        </div>
+      )}
 
       {askItem && askItem.askTargets.length > 1 && (
         <div
@@ -903,11 +953,7 @@ export const InboxDetailPane = memo(function InboxDetailPane({
             onAskResolved={onAskResolved}
           />
         ) : delivery ? (
-          <InboxDetailSnapshotBody
-            item={delivery}
-            hasLiveSession={!!liveBinding}
-            onOpenInWorkbench={() => onOpenInWorkbench(item)}
-          />
+          <InboxDetailSnapshotBody item={delivery} />
         ) : (
           <div className="inbox-detail-term-fallback" role="region">
             <div className="inbox-detail-term-fallback-head">
@@ -928,6 +974,99 @@ export const InboxDetailPane = memo(function InboxDetailPane({
           </div>
         )}
       </div>
+
+      {isPhone && (
+        <footer className="inbox-detail-mobile-bar" aria-label={t('inbox.detail.aria')}>
+          <div className="inbox-detail-mobile-nav">
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost inbox-detail-mobile-nav-btn"
+              disabled={!canPrev}
+              aria-label={t('inbox.mobile.prevItem')}
+              title={t('inbox.mobile.prevItem')}
+              onClick={onPrev}
+            >
+              <ChevronLeft size={16} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost inbox-detail-mobile-nav-btn"
+              disabled={!canNext}
+              aria-label={t('inbox.mobile.nextItem')}
+              title={t('inbox.mobile.nextItem')}
+              onClick={onNext}
+            >
+              <ChevronRight size={16} aria-hidden="true" />
+            </button>
+          </div>
+          <div className="inbox-detail-mobile-acts">
+            {delivery && delivery.state === 'pending' && !delivery.pinnedCompleted && (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary inbox-detail-mobile-done"
+                disabled={busy}
+                onClick={() => onMarkDone(delivery)}
+              >
+                <Check size={14} aria-hidden="true" />
+                <span>{t('inbox.action.markDone')}</span>
+              </button>
+            )}
+            {delivery && delivery.state === 'snoozed' && (
+              <button
+                type="button"
+                className="btn btn-sm inbox-detail-mobile-btn"
+                disabled={busy}
+                onClick={() => onUnsnooze(delivery)}
+              >
+                <RotateCcw size={13} aria-hidden="true" />
+                <span>{t('inbox.action.unsnooze')}</span>
+              </button>
+            )}
+            {delivery && (delivery.state === 'done' || delivery.pinnedCompleted) && (
+              <button
+                type="button"
+                className="btn btn-sm inbox-detail-mobile-btn"
+                disabled={busy}
+                onClick={() => onReopen(delivery)}
+              >
+                <RotateCcw size={13} aria-hidden="true" />
+                <span>{t('inbox.action.reopen')}</span>
+              </button>
+            )}
+            {delivery && delivery.id > 0 && delivery.canSnooze && !delivery.pinnedCompleted && snoozePresets.length > 0 && (
+              <Menu
+                label={t('inbox.snooze.menuLabel')}
+                heading={t('inbox.snooze.menuLabel')}
+                items={snoozeItems}
+                button={(open, toggle) => (
+                  <button
+                    ref={snoozeBtnRef}
+                    type="button"
+                    className="btn btn-sm inbox-detail-mobile-btn"
+                    disabled={busy}
+                    aria-expanded={open}
+                    aria-haspopup="menu"
+                    onClick={toggle}
+                  >
+                    <Clock size={13} aria-hidden="true" />
+                    <span>{t('inbox.mobile.snoozeShort')}</span>
+                  </button>
+                )}
+              />
+            )}
+            {(liveBinding || isAsk) && (
+              <button
+                type="button"
+                className="btn btn-sm inbox-detail-mobile-btn"
+                onClick={() => onOpenInWorkbench(item, effectiveAskTarget?.key)}
+              >
+                <ExternalLink size={13} aria-hidden="true" />
+                <span>{t('inbox.mobile.workbenchShort')}</span>
+              </button>
+            )}
+          </div>
+        </footer>
+      )}
     </section>
   )
 })

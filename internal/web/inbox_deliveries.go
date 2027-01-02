@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -201,13 +202,35 @@ func hasLivingInboxParent(ag herdrAgent, agentsByPane map[string]herdrAgent) boo
 	return false
 }
 
-func inboxTitleForAgent(ag herdrAgent, wsLabel string) string {
-	for _, cand := range []string{ag.ThreadTitle, ag.Title, ag.Label, ag.Name, wsLabel} {
-		if t := strings.TrimSpace(cand); t != "" {
-			return truncate(t, 120)
+func cwdBaseName(cwd string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(cwd), "/")
+	if trimmed == "" || trimmed == "." || trimmed == ".." || trimmed == "~" {
+		return ""
+	}
+	base := path.Base(trimmed)
+	if base == "" || base == "/" || base == "." || base == ".." || base == "~" {
+		return ""
+	}
+	return base
+}
+
+func cleanInboxTitleCandidates(agent, cwd string, candidates ...string) string {
+	for _, cand := range candidates {
+		if strings.TrimSpace(cand) == "" {
+			continue
+		}
+		if cleaned, isBare := convo.CleanTerminalAgentTitle(agent, cand); !isBare && cleaned != "" {
+			return truncate(cleaned, 120)
 		}
 	}
+	if dir := convo.FallbackTitleFromCwd(cwd); dir != "" {
+		return truncate(dir, 120)
+	}
 	return ""
+}
+
+func inboxTitleForAgent(ag herdrAgent, wsLabel string) string {
+	return cleanInboxTitleCandidates(ag.Agent, ag.Cwd, ag.ThreadTitle, ag.Title, ag.Label, ag.Name, wsLabel)
 }
 
 func inboxBranchForAgent(ag herdrAgent, gitLandedByCwd map[string]*GitLandedInfo) string {
@@ -474,6 +497,25 @@ func (s *Server) recordInboxDeliveriesFromWorkspaces(in inboxDeliveryWorkspaceIn
 				turnMark = opaqueTurnMark(turnMark)
 			}
 
+			tryUpgradeThreadTitle := func() {
+				if ag.Exited || ag.PaneID == "" || strings.TrimSpace(ag.ThreadTitle) == "" {
+					return
+				}
+				cleaned, isBare := convo.CleanTerminalAgentTitle(ag.Agent, ag.ThreadTitle)
+				if isBare || cleaned == "" {
+					return
+				}
+				if base := cwdBaseName(ag.Cwd); base != "" && cleaned == base {
+					return
+				}
+				if n, uerr := s.store.UpgradePendingDeliveryTitle(
+					ctx, in.OwnerID, in.HostID, server, ag.PaneID, strings.TrimSpace(ag.Session), truncate(cleaned, 120),
+				); uerr == nil && n > 0 {
+					anyBroadcast = true
+					broadcastPane = ag.PaneID
+				}
+			}
+
 			if !isDelivery {
 				wm, hadWM, _ := s.store.ObserveInboxScopeStatus(ctx, in.OwnerID, in.HostID, scopeKey, wmStatus, nowMs)
 				if !ag.Exited && ag.PaneID != "" {
@@ -482,6 +524,15 @@ func (s *Server) recordInboxDeliveriesFromWorkspaces(in inboxDeliveryWorkspaceIn
 					} else if hadWM && wm.Seq > 0 && !isActiveInboxStatus(wmStatus) {
 						resolvedMarks[ag.PaneID] = "seq:" + strconv.FormatInt(wm.Seq, 10)
 					}
+					if wmStatus == herdr.StatusWorking {
+						if n, aerr := s.store.AutoCompletePendingDeliveriesOnContinue(
+							ctx, in.OwnerID, in.HostID, server, ag.PaneID, strings.TrimSpace(ag.Session), true, nowMs,
+						); aerr == nil && n > 0 {
+							anyBroadcast = true
+							broadcastPane = ag.PaneID
+						}
+					}
+					tryUpgradeThreadTitle()
 				}
 				continue
 			}
@@ -561,6 +612,7 @@ func (s *Server) recordInboxDeliveriesFromWorkspaces(in inboxDeliveryWorkspaceIn
 				anyBroadcast = true
 				broadcastPane = ag.PaneID
 			}
+			tryUpgradeThreadTitle()
 			if err == nil && res.Created && summary == "" && !ag.Exited && in.OnCreatedWithoutSummary != nil {
 				in.OnCreatedWithoutSummary(ag, resolvedMark)
 			}
@@ -693,6 +745,47 @@ func (s *Server) collectCachedConvoSummaries(sess *term.Session, workspaces []he
 	return out
 }
 
+// livePaneTurnAdvanced reports whether sess's latest published Meta snapshot
+// shows that ag.PaneID has moved on to an active turn or a different
+// round/mark/session than when the delivery was recorded.
+func livePaneTurnAdvanced(sess *term.Session, ag herdrAgent, resolvedTurnMark string) bool {
+	if sess == nil || ag.PaneID == "" {
+		return false
+	}
+	raw := sess.Meta()
+	if len(raw) == 0 {
+		return false
+	}
+	var env inboxMetaEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil || env.Lost {
+		return false
+	}
+	origMark := opaqueTurnMark(firstNonEmptyStr(ag.Mark, ag.TurnMark, resolvedTurnMark))
+	for _, ws := range env.Workspaces {
+		for _, liveAg := range ws.Agents {
+			if liveAg.PaneID != ag.PaneID || liveAg.Exited {
+				continue
+			}
+			st := strings.TrimSpace(liveAg.Status)
+			if st == herdr.StatusWorking || st == herdr.StatusBlocked || st == "waiting" {
+				return true
+			}
+			if ag.Round > 0 && liveAg.Round > 0 && liveAg.Round != ag.Round {
+				return true
+			}
+			liveMark := opaqueTurnMark(firstNonEmptyStr(liveAg.Mark, liveAg.TurnMark))
+			if origMark != "" && liveMark != "" && liveMark != origMark {
+				return true
+			}
+			if ag.Session != "" && liveAg.Session != "" && strings.TrimSpace(liveAg.Session) != strings.TrimSpace(ag.Session) {
+				return true
+			}
+			return false
+		}
+	}
+	return false
+}
+
 // scheduleInboxDeliverySummaryBackfill runs a lightweight post-INSERT async
 // backfill when a new delivery row was created with an empty summary (independent
 // of push notification preferences and paneWatched). Bounded by sess.Finished().
@@ -715,7 +808,11 @@ func (s *Server) scheduleInboxDeliverySummaryBackfill(sess *term.Session, ag her
 		if !sessRunning(sess) {
 			return
 		}
-		said, _ := s.latestCachedConvoSummaryAndBranch(sess, ag.PaneID)
+		turnAdvanced := livePaneTurnAdvanced(sess, ag, resolvedTurnMark)
+		var said string
+		if !turnAdvanced {
+			said, _ = s.latestCachedConvoSummaryAndBranch(sess, ag.PaneID)
+		}
 		if said == "" {
 			hp := herdr.Pane{
 				ID:          ag.PaneID,
@@ -728,21 +825,31 @@ func (s *Server) scheduleInboxDeliverySummaryBackfill(sess *term.Session, ag her
 			if ag.Session != "" {
 				hp.AgentSession = &herdr.AgentSessionInfo{Value: ag.Session}
 			}
-			if p := s.herdrSocks.bgOf(sess.ID); p != nil {
-				if t := p.said(ag.PaneID, ag.Round); strings.TrimSpace(t) != "" {
-					said = t
+			if !turnAdvanced || ag.Round > 0 {
+				if p := s.herdrSocks.bgOf(sess.ID); p != nil {
+					if t := p.said(ag.PaneID, ag.Round); strings.TrimSpace(t) != "" {
+						said = t
+					}
 				}
 			}
 			if said == "" && sess.Client() != nil {
 				switch {
 				case isAgyAgent(ag.Agent):
-					said = s.agyTurnOutcomeForPane(sess, hp).said
+					if !turnAdvanced {
+						said = s.agyTurnOutcomeForPane(sess, hp).said
+					}
 				case isCodexAgent(ag.Agent):
-					said = s.codexTurnOutcomeForPane(sess, hp, ag.Round).said
+					if !turnAdvanced || ag.Round > 0 {
+						said = s.codexTurnOutcomeForPane(sess, hp, ag.Round).said
+					}
 				case isDevinAgent(ag.Agent):
-					said = s.devinTurnOutcomeForPane(sess, hp, ag.Round).said
+					if !turnAdvanced || ag.Round > 0 {
+						said = s.devinTurnOutcomeForPane(sess, hp, ag.Round).said
+					}
 				case isClaudeAgent(ag.Agent) && sess.CurrentPersistence() == store.PersistTmux:
-					said = s.claudeTmuxTurnOutcomeForPane(sess, hp, ag.Round, false).said
+					if !turnAdvanced || ag.Round > 0 {
+						said = s.claudeTmuxTurnOutcomeForPane(sess, hp, ag.Round, false).said
+					}
 				}
 			}
 		}
@@ -791,7 +898,7 @@ func (s *Server) recordExitedAgentInboxDelivery(rec store.ExitedAgent) {
 	}
 	summary := sanitizeInboxSummary(strings.Join(summaryParts, " · "))
 
-	title := firstNonEmptyStr(rec.ThreadTitle, rec.Title, rec.WorkspaceLabel)
+	title := cleanInboxTitleCandidates(rec.Agent, rec.Cwd, rec.ThreadTitle, rec.Title, rec.WorkspaceLabel)
 	createdAt := rec.ExitedAt
 	if createdAt <= 0 {
 		createdAt = s.store.Now().UnixMilli()
@@ -818,7 +925,7 @@ func (s *Server) recordExitedAgentInboxDelivery(rec store.ExitedAgent) {
 			InstanceID:   rec.InstanceID,
 			AgentKind:    canonicalAgentKind(rec.Agent),
 			SourceLabel:  sourceLabel,
-			Title:        truncate(title, 120),
+			Title:        title,
 			Cwd:          strings.TrimSpace(rec.Cwd),
 			Summary:      summary,
 			OutcomeKind:  outcomeKind,
@@ -884,6 +991,47 @@ func (s *Server) syncInboxDeliveryUnreadFromExited(ctx context.Context, ownerID 
 	if err == nil && n > 0 && s.events != nil {
 		s.events.BroadcastInboxStateChanged(ownerID, "mark_unread", rec.HostID, rec.PaneID)
 	}
+}
+
+// autoCompleteDeliveriesOnUserContinue marks pending non-crash deliveries on
+// (sess, pane, agentSession) as done when the user continues the conversation.
+// When requireRead is false (direct Corral send), all pending non-crash
+// deliveries for the session are auto-completed; when requireRead is true,
+// only previously read deliveries (read_at > 0) are auto-completed.
+func (s *Server) autoCompleteDeliveriesOnUserContinue(ctx context.Context, sess *term.Session, pane, agentSession string, requireRead bool) int64 {
+	if s == nil || s.store == nil || sess == nil || sess.OwnerID <= 0 || sess.HostID <= 0 {
+		return 0
+	}
+	pane = strings.TrimSpace(pane)
+	if pane == "" {
+		return 0
+	}
+	info := sess.Info()
+	server := strings.TrimSpace(info.InboxServerKey)
+	if server == "" {
+		server = canonicalInboxServerForInfo(info, inboxMetaEnvelope{})
+	}
+	if server == "" {
+		return 0
+	}
+	sid := strings.TrimSpace(agentSession)
+	if isInitialNoSession(sid) {
+		sid = ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	nowMs := s.store.Now().UnixMilli()
+	n, err := s.store.AutoCompletePendingDeliveriesOnContinue(tctx, sess.OwnerID, sess.HostID, server, pane, sid, requireRead, nowMs)
+	if err == nil && n > 0 && s.events != nil {
+		s.events.BroadcastInboxStateChanged(sess.OwnerID, "auto_done_on_continue", sess.HostID, pane)
+	}
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 // enrichInboxDeliverySummaryFromTurn opportunistically enriches an existing

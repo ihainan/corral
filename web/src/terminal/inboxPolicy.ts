@@ -1,5 +1,5 @@
 import type { GitLandedInfo } from '../api'
-import { sanitizeDisplaySnippet } from './displaySanitizer'
+import { sanitizeAgentDisplayTitle, sanitizeDisplaySnippet } from './displaySanitizer'
 import type { MuxKind } from './sessionName'
 
 // Pure Inbox v2 policy module (zero runtime imports other than displaySanitizer;
@@ -924,7 +924,7 @@ export function buildInboxV2Projection(
       const lead = sortedChildren[0]
       aggregatedChild = {
         key: lead.key,
-        title: lead.title,
+        title: sanitizeAgentDisplayTitle(lead.title, lead.cwd) || lead.pane || '',
         pane: lead.pane,
         sessionId: lead.sessionId,
         commandOrQuestionSummary: buildAskSummary(lead, translate),
@@ -932,12 +932,13 @@ export function buildInboxV2Projection(
         count: sortedChildren.length,
       }
     }
+    const cleanTitle = sanitizeAgentDisplayTitle(it.title, it.cwd) || it.pane || ''
     const askTargets: InboxAskTarget[] = []
     if (parentHardAsk) {
       askTargets.push({
         key: it.key,
         role: isOrphanChild ? 'child' : 'parent',
-        title: it.title,
+        title: cleanTitle,
         summary: buildAskSummary(it, translate),
         waitKind: it.waitKind,
         pane: it.pane,
@@ -948,7 +949,7 @@ export function buildInboxV2Projection(
       askTargets.push({
         key: child.key,
         role: 'child',
-        title: child.title,
+        title: sanitizeAgentDisplayTitle(child.title, child.cwd) || child.pane || '',
         summary: buildAskSummary(child, translate),
         waitKind: child.waitKind,
         pane: child.pane,
@@ -978,7 +979,7 @@ export function buildInboxV2Projection(
       sourceLabel: defaultSourceLabel(it),
       cwd: it.cwd ?? '',
       branch,
-      title: it.title,
+      title: cleanTitle,
       where: it.where,
       program: it.program,
       mux: it.mux,
@@ -1040,6 +1041,11 @@ export function buildInboxV2Projection(
     const branch = (d.branch || live?.worktreeInfo?.branch || live?.gitLanded?.branch || live?.branch || '').trim()
     const src = (d.source_label || (live ? defaultSourceLabel(live) : '') || d.server || '').trim()
     const gitLanded = liveMatch.isLive ? live?.gitLanded : undefined
+    const effCwd = d.cwd || live?.cwd || ''
+    const cleanTitle =
+      sanitizeAgentDisplayTitle(d.title, effCwd) ||
+      sanitizeAgentDisplayTitle(live?.title, effCwd) ||
+      d.pane
     return {
       kind: 'delivery',
       itemKey: `deliv:${d.id}`,
@@ -1058,8 +1064,8 @@ export function buildInboxV2Projection(
       instanceId: d.instance_id,
       program: d.agent_kind || live?.program,
       sourceLabel: src,
-      title: d.title || live?.title || d.pane,
-      cwd: d.cwd || live?.cwd || '',
+      title: cleanTitle,
+      cwd: effCwd,
       branch,
       summary,
       outcomeKind,
@@ -1151,7 +1157,7 @@ export function buildInboxV2Projection(
       instanceId: it.instanceId ?? '',
       program: it.program,
       sourceLabel: src,
-      title: it.title,
+      title: sanitizeAgentDisplayTitle(it.title, it.cwd) || it.pane || '',
       cwd: it.cwd ?? '',
       branch,
       summary,
@@ -1178,6 +1184,9 @@ export function buildInboxV2Projection(
   }
 
   pendingDeliveries.sort((a, b) => {
+    const ra = a.outcomeKind === 'done' ? 1 : 0
+    const rb = b.outcomeKind === 'done' ? 1 : 0
+    if (ra !== rb) return ra - rb
     if (a.createdAt !== b.createdAt) return b.createdAt - a.createdAt
     if (a.id !== b.id) return b.id - a.id
     return a.itemKey.localeCompare(b.itemKey)
@@ -1257,34 +1266,37 @@ export function buildInboxProjection(
     let aggregatedChild: AggregatedChildAsk | undefined
     if (sortedChildren.length > 0) {
       const lead = sortedChildren[0]
+      const leadCleanTitle = sanitizeAgentDisplayTitle(lead.title, lead.cwd) || lead.pane || ''
       aggregatedChild = {
         key: lead.key,
-        title: lead.title,
+        title: leadCleanTitle,
         pane: lead.pane,
         sessionId: lead.sessionId,
-        commandOrQuestionSummary: buildAskSummary(lead) || lead.title,
+        commandOrQuestionSummary: buildAskSummary(lead) || leadCleanTitle,
         waitKind: lead.waitKind,
         count: sortedChildren.length,
       }
     }
+    const cleanTitle = sanitizeAgentDisplayTitle(it.title, it.cwd) || it.pane || ''
     const askTargets: InboxAskTarget[] = []
     if (parentHardAsk) {
       askTargets.push({
         key: it.key,
         role: isOrphanChild ? 'child' : 'parent',
-        title: it.title,
-        summary: buildAskSummary(it) || it.title,
+        title: cleanTitle,
+        summary: buildAskSummary(it) || cleanTitle,
         waitKind: it.waitKind,
         pane: it.pane,
         sessionId: it.sessionId,
       })
     }
     for (const child of sortedChildren) {
+      const childTitle = sanitizeAgentDisplayTitle(child.title, child.cwd) || child.pane || ''
       askTargets.push({
         key: child.key,
         role: 'child',
-        title: child.title,
-        summary: buildAskSummary(child) || child.title,
+        title: childTitle,
+        summary: buildAskSummary(child) || childTitle,
         waitKind: child.waitKind,
         pane: child.pane,
         sessionId: child.sessionId,
@@ -1310,7 +1322,7 @@ export function buildInboxProjection(
       agentSession: it.agentSession ?? '',
       sourceLabel: defaultSourceLabel(it),
       cwd: it.cwd ?? '',
-      title: it.title,
+      title: cleanTitle,
       where: it.where,
       program: it.program,
       mux: it.mux,
@@ -1367,7 +1379,7 @@ export function buildInboxProjection(
         agentSession: it.agentSession ?? '',
         sourceLabel: defaultSourceLabel(it),
         cwd: it.cwd ?? '',
-        title: it.title,
+        title: sanitizeAgentDisplayTitle(it.title, it.cwd) || it.pane || '',
         where: it.where,
         program: it.program,
         mux: it.mux,
@@ -1424,6 +1436,77 @@ export function buildInboxProjection(
   }
 }
 
+export interface InboxDeliverySessionGroup {
+  groupKey: string
+  lead: InboxDeliveryItem
+  olderTurns: InboxDeliveryItem[]
+  allTurns: InboxDeliveryItem[]
+  actionableTurns: InboxDeliveryItem[]
+  hasError: boolean
+}
+
+export function groupPendingDeliveriesBySession(
+  items: readonly InboxDeliveryItem[],
+): InboxDeliverySessionGroup[] {
+  const buckets = new Map<string, InboxDeliveryItem[]>()
+  const order: string[] = []
+  for (const d of items) {
+    let key: string
+    if (d.pinnedCompleted) {
+      key = `pinned:${d.itemKey}`
+    } else if (!d.pane && !d.agentSession && !d.instanceId) {
+      key = `single:${d.itemKey}`
+    } else {
+      key = `${d.hostId}\0${d.server}\0${d.pane}\0${d.agentSession || d.instanceId || ''}`
+    }
+    let list = buckets.get(key)
+    if (!list) {
+      list = []
+      buckets.set(key, list)
+      order.push(key)
+    }
+    list.push(d)
+  }
+
+  const out: InboxDeliverySessionGroup[] = []
+  for (const groupKey of order) {
+    const list = buckets.get(groupKey)!
+    const lead = list[0]
+    const olderTurns = list.slice(1).sort((a, b) => {
+      if (a.createdAt !== b.createdAt) return b.createdAt - a.createdAt
+      if (a.id !== b.id) return b.id - a.id
+      return a.itemKey.localeCompare(b.itemKey)
+    })
+    const allTurns = [lead, ...olderTurns]
+    const actionableTurns = allTurns.filter((t) => !t.pinnedCompleted && t.state === 'pending')
+    const hasError = allTurns.some((t) => t.outcomeKind !== 'done')
+    out.push({
+      groupKey,
+      lead,
+      olderTurns,
+      allTurns,
+      actionableTurns,
+      hasError,
+    })
+  }
+  return out
+}
+
+export function resolveVisibleInboxSelection(opts: {
+  openedItemKey: string | null
+  navigableKeys: readonly string[]
+  isSplitLayout: boolean
+}): { nextKey: string | null; closeDrill: boolean } {
+  const { openedItemKey, navigableKeys, isSplitLayout } = opts
+  if (openedItemKey && navigableKeys.includes(openedItemKey)) {
+    return { nextKey: openedItemKey, closeDrill: false }
+  }
+  if (isSplitLayout) {
+    return { nextKey: navigableKeys[0] ?? null, closeDrill: false }
+  }
+  return { nextKey: null, closeDrill: true }
+}
+
 // ---------------------------------------------------------------------------
 // Snooze Presets, Resizable Split Clamp, Keyboard Guard & Deep-Link Matrix
 // ---------------------------------------------------------------------------
@@ -1438,6 +1521,61 @@ export interface InboxSnoozePreset {
 export function formatLocalHHMM(ms: number): string {
   const d = new Date(ms)
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+export function formatSnoozeUntil(
+  untilMs: number,
+  nowMs = Date.now(),
+  lang = 'zh',
+): string {
+  if (!untilMs || !Number.isFinite(untilMs)) return ''
+  const u = new Date(untilMs)
+  const n = new Date(nowMs)
+  const hhmm = formatLocalHHMM(untilMs)
+  if (
+    u.getFullYear() === n.getFullYear() &&
+    u.getMonth() === n.getMonth() &&
+    u.getDate() === n.getDate()
+  ) {
+    return hhmm
+  }
+  const tomorrow = new Date(n.getFullYear(), n.getMonth(), n.getDate() + 1)
+  if (
+    u.getFullYear() === tomorrow.getFullYear() &&
+    u.getMonth() === tomorrow.getMonth() &&
+    u.getDate() === tomorrow.getDate()
+  ) {
+    return lang.toLowerCase().startsWith('zh') ? `明天 ${hhmm}` : `Tomorrow ${hhmm}`
+  }
+  const mm = String(u.getMonth() + 1).padStart(2, '0')
+  const dd = String(u.getDate()).padStart(2, '0')
+  return `${mm}-${dd} ${hhmm}`
+}
+
+export function formatInboxShortAgo(
+  ts: number | undefined,
+  nowMs: number,
+  lang = 'zh',
+): string {
+  if (!ts || ts <= 0 || !Number.isFinite(ts)) return ''
+  const ms = ts < 1e11 ? ts * 1000 : ts
+  const diff = Math.max(0, nowMs - ms)
+  const isZh = lang.toLowerCase().startsWith('zh')
+  if (diff < 60_000) return isZh ? '刚刚' : 'now'
+  if (diff < 3_600_000) {
+    const m = Math.floor(diff / 60_000)
+    return isZh ? `${m} 分钟` : `${m}m`
+  }
+  if (diff < 86_400_000) {
+    const h = Math.floor(diff / 3_600_000)
+    return isZh ? `${h} 小时` : `${h}h`
+  }
+  if (diff < 30 * 86_400_000) {
+    const d = Math.floor(diff / 86_400_000)
+    return isZh ? `${d} 天` : `${d}d`
+  }
+  const mo = Math.floor(diff / (30 * 86_400_000))
+  return isZh ? `${mo} 个月` : `${mo}mo`
 }
 
 export function computeSnoozePresets(
@@ -1508,6 +1646,7 @@ export interface InboxShortcutContext {
   selectedKind: 'ask' | 'delivery' | null
   selectedPinnedCompleted?: boolean
   selectedCanSnooze?: boolean
+  canOpenDetail?: boolean
   canUndo: boolean
 }
 
@@ -1519,6 +1658,7 @@ export type InboxShortcutAction =
   | { action: 'open_snooze' }
   | { action: 'reopen' }
   | { action: 'open_workbench' }
+  | { action: 'open_detail' }
   | { action: 'focus_search' }
   | { action: 'escape' }
   | { action: 'undo' }
@@ -1549,8 +1689,13 @@ export function resolveInboxShortcut(
   // Never hijack any other Ctrl/Meta/Alt shortcuts (e.g. Ctrl+Shift+I, Ctrl+F).
   if (e.ctrlKey || e.metaKey || e.altKey) return { action: 'ignore' }
 
-  // Explicitly forbidden keys: Backspace, Enter, digits 0-9.
-  if (k === 'Backspace' || k === 'Enter' || /^[0-9]$/.test(k)) {
+  // Single-column list drill-down on Enter (only when explicitly enabled by caller).
+  if (k === 'Enter') {
+    return ctx.canOpenDetail && ctx.selectedKind ? { action: 'open_detail' } : { action: 'ignore' }
+  }
+
+  // Explicitly forbidden keys: Backspace, digits 0-9.
+  if (k === 'Backspace' || /^[0-9]$/.test(k)) {
     return { action: 'ignore' }
   }
 

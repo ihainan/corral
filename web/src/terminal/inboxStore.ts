@@ -82,6 +82,7 @@ export interface InboxStoreSnapshot {
   deliveries: readonly InboxDeliveryRecord[]
   counts: InboxCounts
   loaded: boolean
+  loadError: string | null
   now: number
 }
 
@@ -96,12 +97,14 @@ let deliveriesList: InboxDeliveryRecord[] = []
 let countsState: InboxCounts = { ...EMPTY_COUNTS }
 let serverNowMs = 0
 let loaded = false
+let loadError: string | null = null
 let stateVer = 0
 let snapshotCache: InboxStoreSnapshot = {
   states: stateMap,
   deliveries: deliveriesList,
   counts: countsState,
   loaded,
+  loadError,
   now: serverNowMs,
 }
 
@@ -120,6 +123,7 @@ function emit() {
     deliveries: deliveriesList,
     counts: countsState,
     loaded,
+    loadError,
     now: serverNowMs,
   }
   for (const fn of listeners) fn()
@@ -191,6 +195,7 @@ function resetStoreState() {
   countsState = { ...EMPTY_COUNTS }
   serverNowMs = 0
   loaded = false
+  loadError = null
   emit()
 }
 
@@ -220,9 +225,13 @@ export function refreshInboxState(): Promise<void> {
           serverNowMs = nowMs
           countsState = deriveCounts(deliveriesList, res?.counts, nowMs)
           loaded = true
+          loadError = null
           emit()
-        } catch {
-          // Preserve previous snapshot on transient network error.
+        } catch (err) {
+          if (authGen() !== gen) return
+          // Preserve previous snapshot on transient network error, but record loadError honestly.
+          loadError = err instanceof Error && err.message ? err.message : 'sync_failed'
+          emit()
         }
       } while (dirtyWhileLoading)
     } finally {
@@ -445,6 +454,8 @@ export function useInboxStore(active = true): InboxStoreSnapshot {
   }, [active])
   return snap
 }
+
+export const useInboxStoreSnapshot = useInboxStore
 
 export function useInboxPersistedStates(active = true): ReadonlyMap<string, InboxPersistedState> {
   const map = useSyncExternalStore(subscribe, getStatesSnapshot, getStatesSnapshot)

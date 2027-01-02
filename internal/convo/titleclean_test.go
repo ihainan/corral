@@ -216,12 +216,95 @@ func TestCleanTerminalAgentTitle(t *testing.T) {
 		{"codex", "Codex · Fix Migration", "Fix Migration", false},
 		{"agy", "zsh", "", true},
 		{"agy", "/bin/bash", "", true},
+		{"agy", "cd /home/ihainan/tmp/inboxv2_1798849481/Projects/Corral-Inbox-Core && exec ag", "", true},
+		{"claude", "cd '/work/app' && PATH=/usr/local/bin exec claude", "", true},
+		{"codex", "bash -lc 'exec codex'", "", true},
+		{"claude", "Fix exec timeout in runner", "Fix exec timeout in runner", false},
+		{"claude", "排查 cd 目录跳转问题", "排查 cd 目录跳转问题", false},
+		{"claude", "Update bash -c quoting in test", "Update bash -c quoting in test", false},
 		{"claude", "Corral Dev", "Corral Dev", false},
 	}
 	for _, tc := range cases {
 		got, bare := CleanTerminalAgentTitle(tc.agent, tc.raw)
 		if got != tc.want || bare != tc.bare {
 			t.Errorf("CleanTerminalAgentTitle(%q, %q) = (%q, %v), want (%q, %v)", tc.agent, tc.raw, got, bare, tc.want, tc.bare)
+		}
+	}
+}
+
+func TestIsShellLaunchTitle(t *testing.T) {
+	positives := []string{
+		"cd /home/ihainan/tmp/inboxv2_1798849481/Projects/Corral-Inbox-Core && exec ag",
+		"cd '/work/my app' && PATH=/usr/local/bin exec claude",
+		`cd "/work/app"; exec codex --model o3`,
+		"foo && env FOO=1 exec ag",
+		"exec ag",
+		"exec /usr/local/bin/agy --yolo",
+		"exec claude",
+		"exec clau",
+		"exec codex",
+		"exec openc",
+		"exec devin",
+		"sh -c 'exec agy'",
+		"/bin/bash -lc 'claude'",
+		"zsh -lc 'codex'",
+		"env FOO=1 BAR='a b' exec claude",
+		"PATH=/opt/bin:/usr/bin claude",
+		"env -u HERDR_ENV exec ag",
+		"env exec agy",
+		"agy --resume",
+		"/bin/zsh",
+	}
+	for _, s := range positives {
+		if !IsShellLaunchTitle(s) {
+			t.Errorf("IsShellLaunchTitle(%q) = false, want true", s)
+		}
+	}
+
+	negatives := []string{
+		"",
+		"   ",
+		"Fix exec timeout in runner",
+		"排查 cd 目录跳转问题",
+		"Update bash -c quoting in test",
+		"env setup for staging",
+		"修复登录 403",
+		"Refactor multi-host connection pool",
+		"Corral Dev",
+		"exec plan review for migration",
+	}
+	for _, s := range negatives {
+		if IsShellLaunchTitle(s) {
+			t.Errorf("IsShellLaunchTitle(%q) = true, want false", s)
+		}
+	}
+}
+
+func TestFallbackTitleFromCwd(t *testing.T) {
+	cases := []struct {
+		cwd  string
+		want string
+	}{
+		{"/home/ihainan/tmp/inboxv2_1798849481/Projects/Corral-Inbox-Core", "Corral-Inbox-Core"},
+		{"/home/ihainan/Projects/corral/", "corral"},
+		{"/Users/alice/code/my-app", "my-app"},
+		{"/var/workspace/demo", "demo"},
+		{"/", ""},
+		{".", ""},
+		{"..", ""},
+		{"~", ""},
+		{"", ""},
+		{"/root", ""},
+		{"/root/", ""},
+		{"/home", ""},
+		{"/home/alice", ""},
+		{"/home/alice/", ""},
+		{"/Users/bob", ""},
+		{"/Users/bob/", ""},
+	}
+	for _, tc := range cases {
+		if got := FallbackTitleFromCwd(tc.cwd); got != tc.want {
+			t.Errorf("FallbackTitleFromCwd(%q) = %q, want %q", tc.cwd, got, tc.want)
 		}
 	}
 }
