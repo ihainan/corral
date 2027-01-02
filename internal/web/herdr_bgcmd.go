@@ -351,6 +351,10 @@ type cmdProber struct {
 	// bgIDs: of the sessions at work, which of their commands running the
 	// last look found their log says they set going in the background.
 	bgIDs map[string]map[string]bool
+	// checking: AGY panes currently held in bgChecking while awaiting a
+	// post-end cmdProber scan (p.at < e.from), so applyScanResult pokes
+	// watchHerdr even when the post-end scan finds 0 background commands.
+	checking map[string]bool
 
 	every, idleEvery, soonBy, kept, idleKept time.Duration
 	viewerStale, viewerDebounce, retryDelay  time.Duration
@@ -635,6 +639,7 @@ func (p *cmdProber) considerProc(pane, agent, status, session string, aliases []
 	working := status == herdr.StatusWorking || status == "busy"
 	if working && (strings.Contains(lowAgent, "claude") || strings.Contains(lowAgent, "agy") || strings.Contains(lowAgent, "antigravity")) && convoUUID.MatchString(session) {
 		delete(p.ended, pane)
+		delete(p.checking, pane)
 		session = strings.ToLower(session)
 		normAliases := normalizeAliasList(session, aliases)
 		if was, ok := p.working[pane]; ok {
@@ -675,6 +680,7 @@ func (p *cmdProber) considerProc(pane, agent, status, session string, aliases []
 	delete(p.working, pane)
 	if a := strings.ToLower(agent); !ended || !(strings.Contains(a, "claude") || strings.Contains(a, "codex") || strings.Contains(a, "agy") || strings.Contains(a, "antigravity")) || !convoUUID.MatchString(session) {
 		delete(p.ended, pane)
+		delete(p.checking, pane)
 		p.mu.Unlock()
 		return
 	}
@@ -727,6 +733,7 @@ func (p *cmdProber) prunePanes(live map[string]bool) {
 	for pane := range p.ended {
 		if !live[pane] {
 			delete(p.ended, pane)
+			delete(p.checking, pane)
 		}
 	}
 }
@@ -860,7 +867,10 @@ func (p *cmdProber) decorateWorkspaces(workspaces []herdrWorkspace) {
 	viewerAware, viewerActive := p.viewerState()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.at.IsZero() || p.nowLocked().Sub(p.at) > p.effectiveKeptLocked(viewerAware, viewerActive) {
+	now := p.nowLocked()
+	proberActive := p.scan != nil || (p.host != nil && p.wakeFn != nil)
+	fresh := !p.at.IsZero() && now.Sub(p.at) <= p.effectiveKeptLocked(viewerAware, viewerActive)
+	if !fresh && !proberActive {
 		return
 	}
 	livePanes := map[string]bool{}
@@ -877,45 +887,66 @@ func (p *cmdProber) decorateWorkspaces(workspaces []herdrWorkspace) {
 			if a.Exited {
 				continue
 			}
-			activeCmds := filterLivePaneBgCLIs(p.activeCmdsLocked(a.PaneID, a.Session), a.PaneID, p.socket, livePanes)
-			plain, cliSubs := splitBgCmds(activeCmds)
-			if len(plain) > 0 {
-				a.BgCmds, a.BgCmdList = len(plain), plain[:min(len(plain), maxCmdsShown)]
-				if len(plain) > maxCmdsShown {
-					a.BgCmdTasks = bgCmdTaskIDs(plain)
-				}
-			}
-			var allNativeSubs []bgAgent
-			var nativeSubs []bgAgent
-			if e, ok := p.paneEntryLocked(a.PaneID, a.Session); ok {
-				allNativeSubs = p.subsForPaneLocked(e, p.subs, p.cmds)
-				nativeSubs = subsShown(allNativeSubs, a.Status, a.Bg, a.BgN)
-			}
-			// Antigravity native subagents run in-process inside the parent agy
-			// process (not tracked by Claude's bgProber), so keep the parent's
-			// background-working state active while any native subagent is alive.
-			if isAgyAgent(a.Agent) && len(nativeSubs) > 0 && (a.Status == herdr.StatusDone || a.Status == herdr.StatusIdle) && a.Bg == "" {
-				a.Bg = bgRunning
-				a.BgN = len(allNativeSubs)
-				var since int64
-				for _, ns := range allNativeSubs {
-					if ns.Since > 0 && (since == 0 || ns.Since < since) {
-						since = ns.Since
+			if fresh {
+				activeCmds := filterLivePaneBgCLIs(p.activeCmdsLocked(a.PaneID, a.Session), a.PaneID, p.socket, livePanes)
+				plain, cliSubs := splitBgCmds(activeCmds)
+				if len(plain) > 0 {
+					a.BgCmds, a.BgCmdList = len(plain), plain[:min(len(plain), maxCmdsShown)]
+					if len(plain) > maxCmdsShown {
+						a.BgCmdTasks = bgCmdTaskIDs(plain)
 					}
 				}
-				if since == 0 {
-					since = p.at.UnixMilli()
+				var allNativeSubs []bgAgent
+				var nativeSubs []bgAgent
+				if e, ok := p.paneEntryLocked(a.PaneID, a.Session); ok {
+					allNativeSubs = p.subsForPaneLocked(e, p.subs, p.cmds)
+					nativeSubs = subsShown(allNativeSubs, a.Status, a.Bg, a.BgN)
 				}
-				a.BgSince = since
+				// Antigravity native subagents run in-process inside the parent agy
+				// process (not tracked by Claude's bgProber), so keep the parent's
+				// background-working state active while any native subagent is alive.
+				if isAgyAgent(a.Agent) && len(nativeSubs) > 0 && (a.Status == herdr.StatusDone || a.Status == herdr.StatusIdle) && a.Bg == "" {
+					a.Bg = bgRunning
+					a.BgN = len(allNativeSubs)
+					var since int64
+					for _, ns := range allNativeSubs {
+						if ns.Since > 0 && (since == 0 || ns.Since < since) {
+							since = ns.Since
+						}
+					}
+					if since == 0 {
+						since = p.at.UnixMilli()
+					}
+					a.BgSince = since
+				}
+				if len(nativeSubs) > 0 || len(cliSubs) > 0 {
+					if len(cliSubs) > maxCmdsShown {
+						cliSubs = cliSubs[:maxCmdsShown]
+					}
+					merged := make([]bgAgent, 0, len(nativeSubs)+len(cliSubs))
+					merged = append(merged, nativeSubs...)
+					merged = append(merged, cliSubs...)
+					a.BgAgentList = merged
+				}
 			}
-			if len(nativeSubs) > 0 || len(cliSubs) > 0 {
-				if len(cliSubs) > maxCmdsShown {
-					cliSubs = cliSubs[:maxCmdsShown]
+			// On the first frame after an AGY pane transitions working -> done/idle,
+			// p.at is still before e.from so activeCmdsLocked returns nil until the
+			// scheduled post-end cmdProber scan finishes. Hold a.Bg = bgChecking
+			// within a bounded 15s window while the prober loop is active (or while
+			// active working-turn commands/subagents were already seen for e) so
+			// Inbox does not prematurely emit a Pending card before the post-end
+			// scan reports BgCmds/nativeSubs.
+			if isAgyAgent(a.Agent) && (a.Status == herdr.StatusDone || a.Status == herdr.StatusIdle) && a.Bg == "" && a.BgCmds == 0 && len(a.BgAgentList) == 0 {
+				if e, ok := p.ended[a.PaneID]; ok && e.matchesSession(a.Session) && (p.at.IsZero() || p.at.Before(e.from)) && now.Sub(e.from) < 15*time.Second {
+					hasPriorWorkingBg := fresh && (len(p.cmdsForPaneInLocked(e, p.cmds)) > 0 || len(p.subsForPaneLocked(e, p.subs, p.cmds)) > 0)
+					if proberActive || hasPriorWorkingBg {
+						a.Bg = bgChecking
+						if p.checking == nil {
+							p.checking = map[string]bool{}
+						}
+						p.checking[a.PaneID] = true
+					}
 				}
-				merged := make([]bgAgent, 0, len(nativeSubs)+len(cliSubs))
-				merged = append(merged, nativeSubs...)
-				merged = append(merged, cliSubs...)
-				a.BgAgentList = merged
 			}
 		}
 	}
@@ -1597,9 +1628,12 @@ func (p *cmdProber) applyScanResult(began time.Time, found map[string][]bgCmd, s
 			changed = changed || p.at.IsZero() || !sameCmds(p.cmds, found) || !sameSubs(p.subs, liveSubs)
 			// (Or the same, but now told of a pane it was not before: one
 			// come to done or idle after the last look began.)
-			for _, e := range p.ended {
-				if p.at.Before(e.from) && !began.Before(e.from) && (len(p.cmdsForPaneInLocked(e, found)) > 0 || len(p.subsForPaneLocked(e, liveSubs, found)) > 0) {
-					changed = true
+			for pane, e := range p.ended {
+				if (p.at.IsZero() || p.at.Before(e.from)) && !began.Before(e.from) {
+					if len(p.cmdsForPaneInLocked(e, found)) > 0 || len(p.subsForPaneLocked(e, liveSubs, found)) > 0 || p.checking[pane] {
+						changed = true
+					}
+					delete(p.checking, pane)
 				}
 			}
 			for _, e := range p.working {

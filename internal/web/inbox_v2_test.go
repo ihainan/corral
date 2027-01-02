@@ -1823,17 +1823,18 @@ func TestInboxV2R3SeenDoesNotSkipReadLatestTurnToMarkOlderTurn(t *testing.T) {
 
 	// Mark latest (r3) read once via /seen with empty turnMark, then call /seen AGAIN
 	// (both via watermark resolution AND direct empty-turnMark store fallback).
+	// P1-6: empty turnMark synthesizing seq:3 MUST only set read_at and NEVER archive r3!
 	h.srv.syncInboxDeliveryReadFromSeen(ctx, sess, "%1", "", "s1", "", false)
 	h.srv.syncInboxDeliveryReadFromSeen(ctx, sess, "%1", "", "s1", "", false)
-	if _, err := h.store.MarkInboxDeliveryReadByTurn(ctx, uid, hostID, srv, "%1", "", "s1", "", false, baseMs+5000); err != nil {
+	if _, err := h.store.MarkInboxDeliveryReadByTurn(ctx, uid, hostID, srv, "%1", "", "s1", "", false, false, baseMs+5000); err != nil {
 		t.Fatal(err)
 	}
 
 	byID, _ := h.store.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{r2.ID, r3.ID})
-	if byID[r3.ID].ReadAt <= 0 {
-		t.Fatalf("expected latest delivery r3 marked read, got %+v", byID[r3.ID])
+	if byID[r3.ID].ReadAt <= 0 || byID[r3.ID].State != store.InboxDeliveryStatePending {
+		t.Fatalf("expected latest delivery r3 marked read while staying state='pending' on empty-turnMark /seen, got %+v", byID[r3.ID])
 	}
-	if byID[r2.ID].ReadAt != 0 {
+	if byID[r2.ID].ReadAt != 0 || byID[r2.ID].State != store.InboxDeliveryStatePending {
 		t.Fatalf("older unread delivery r2 MUST NOT be marked read when latest r3 is already read, got %+v", byID[r2.ID])
 	}
 }
@@ -3208,14 +3209,15 @@ func TestInboxV3BgCmdsDefersDoneAndDeliversOnDropToZero(t *testing.T) {
 	focusedDone := newHerdrFocusedDoneTracker()
 	deferredBg := make(map[string]deferredBgCompletion)
 
-	step := func(ag herdrAgent, tr *herdr.Transition, cmdsFresh bool) {
+	step := func(ag herdrAgent, tr *herdr.Transition, cmdsFresh bool, extraAgents ...herdrAgent) {
 		if tr != nil {
 			focusedDone.recordTransition(*tr)
 			rs.changed(tr.Pane.ID, tr.To, agentSession(tr.Pane))
 		}
+		agents := append([]herdrAgent{ag}, extraAgents...)
 		sum := herdrSummary{
 			T: "herdr", Session: "default",
-			Workspaces: []herdrWorkspace{{ID: "w1", Label: "AI", Agents: []herdrAgent{ag}}},
+			Workspaces: []herdrWorkspace{{ID: "w1", Label: "AI", Agents: agents}},
 		}
 		rs.number(&sum, false)
 		rawStatus := map[string]string{ag.PaneID: ag.Status}
@@ -3241,23 +3243,34 @@ func TestInboxV3BgCmdsDefersDoneAndDeliversOnDropToZero(t *testing.T) {
 	}
 
 	// Scenario A: Non-focused pane finishes turn with BgCmds=1 (e.g. schedule timer),
-	// transitions to StatusIdle while BgCmds=1, survives a transient cmdProber error
-	// (cmdsFresh=false), then delivers ONCE when BgCmds drops 1 -> 0 with cmdsFresh=true!
-	step(herdrAgent{PaneID: "w1:p1", TerminalID: "t1", Agent: "agy", Status: herdr.StatusDone, Session: "s1", Mark: "t1#10", BgCmds: 1}, nil, true)
+	// survives a coexisting historical Exited row on the same PaneID (P1-3), survives
+	// a transient cmdProber error while STILL in StatusDone (P1-2) AND in StatusIdle,
+	// then delivers ONCE when BgCmds drops 1 -> 0 with cmdsFresh=true!
+	histExited := herdrAgent{PaneID: "w1:p1", TerminalID: "t1", Agent: "agy", Exited: true, InstanceID: "inst-old-exit", Status: herdr.StatusIdle}
+	step(herdrAgent{PaneID: "w1:p1", TerminalID: "t1", Agent: "agy", Status: herdr.StatusDone, Session: "s1", Mark: "t1#10", BgCmds: 1}, nil, true, histExited)
 	if _, c, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 50); c.PendingDeliveries != 0 {
 		t.Fatalf("done with BgCmds=1 must defer delivery, got %+v", c)
 	}
-	step(herdrAgent{PaneID: "w1:p1", TerminalID: "t1", Agent: "agy", Status: herdr.StatusIdle, Session: "s1", Mark: "t1#11", BgCmds: 1}, nil, true)
+	if _, ok := deferredBg["w1:p1"]; !ok {
+		t.Fatal("P1-3 regression: historical Exited row on same PaneID wiped live deferredBg entry")
+	}
+	// P1-2: Transient SSH error on cmdProber (cmdsFresh=false) while pane is STILL StatusDone:
+	// MUST hold delivery (rawStatusByPane overridden to working) and NOT deliver prematurely!
+	step(herdrAgent{PaneID: "w1:p1", TerminalID: "t1", Agent: "agy", Status: herdr.StatusDone, Session: "s1", Mark: "t1#10", BgCmds: 0}, nil, false, histExited)
+	if _, c, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 50); c.PendingDeliveries != 0 {
+		t.Fatalf("P1-2 regression: non-focused StatusDone during !cmdsFresh delivered prematurely, got %+v", c)
+	}
+	step(herdrAgent{PaneID: "w1:p1", TerminalID: "t1", Agent: "agy", Status: herdr.StatusIdle, Session: "s1", Mark: "t1#11", BgCmds: 1}, nil, true, histExited)
 	if _, c, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 50); c.PendingDeliveries != 0 {
 		t.Fatalf("idle with BgCmds=1 must stay deferred, got %+v", c)
 	}
-	// Transient SSH error on cmdProber (cmdsFresh=false): must NOT prematurely fire!
-	step(herdrAgent{PaneID: "w1:p1", TerminalID: "t1", Agent: "agy", Status: herdr.StatusIdle, Session: "s1", Mark: "t1#11", BgCmds: 0}, nil, false)
+	// Transient SSH error on cmdProber (cmdsFresh=false) while idle: must NOT prematurely fire!
+	step(herdrAgent{PaneID: "w1:p1", TerminalID: "t1", Agent: "agy", Status: herdr.StatusIdle, Session: "s1", Mark: "t1#11", BgCmds: 0}, nil, false, histExited)
 	if _, c, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 50); c.PendingDeliveries != 0 {
 		t.Fatalf("transient cmdProber failure (cmdsFresh=false) must NOT prematurely deliver, got %+v", c)
 	}
 	// Confirmed BgCmds 1 -> 0 (cmdsFresh=true) while staying idle -> delivers ONCE!
-	step(herdrAgent{PaneID: "w1:p1", TerminalID: "t1", Agent: "agy", Status: herdr.StatusIdle, Session: "s1", Mark: "t1#11", BgCmds: 0}, nil, true)
+	step(herdrAgent{PaneID: "w1:p1", TerminalID: "t1", Agent: "agy", Status: herdr.StatusIdle, Session: "s1", Mark: "t1#11", BgCmds: 0}, nil, true, histExited)
 	listA, cA, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 50)
 	if cA.PendingDeliveries != 1 || len(listA) != 1 || listA[0].TurnMark != opaqueTurnMark("t1#10") {
 		t.Fatalf("expected 1 deferred delivery on BgCmds 1->0 with original mark, got counts=%+v list=%+v", cA, listA)
@@ -3356,5 +3369,163 @@ func TestM2ObserverSkipsInboxDeliveryWhenRealWatcherActive(t *testing.T) {
 	realSess.Close("detached")
 	if h.srv.observer.hasActiveReadyWatcher(uid, obs) {
 		t.Fatal("expected hasActiveReadyWatcher=false after real session closed")
+	}
+}
+
+func TestInboxV3AgyFirstFrameBgCheckingHoldAndPostScanPromotion(t *testing.T) {
+	const (
+		sid1 = "11111111-1111-4111-8111-111111111111"
+		sid2 = "22222222-2222-4222-8222-222222222222"
+	)
+	t0 := time.Date(2027, 1, 2, 14, 0, 0, 0, time.UTC)
+	fc := newFakeCmdClock(t0)
+
+	// Active cmdProber (p.scan != nil) simulates live watcher loop.
+	poked := make(chan struct{}, 8)
+	p := newCmdSubProber(func(context.Context, []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
+		return map[string][]bgCmd{}, nil, nil, true, nil
+	})
+	p.clock = fc
+	p.setPoke(func() {
+		select {
+		case poked <- struct{}{}:
+		default:
+		}
+	})
+
+	// Initial working scan completes at t0 (empty cmds).
+	p.consider("w1:p1", "agy", herdr.StatusWorking, sid1)
+	p.consider("w1:p2", "agy", herdr.StatusWorking, sid2)
+	p.applyScanResult(t0, map[string][]bgCmd{}, nil, nil, true, nil, false, true)
+	select {
+	case <-poked:
+	default:
+	}
+
+	// Both AGY panes transition working -> done at t0 + 2s (so p.at < e.from).
+	fc.Advance(2 * time.Second)
+	p.consider("w1:p1", "agy", herdr.StatusDone, sid1)
+	p.consider("w1:p2", "agy", herdr.StatusDone, sid2)
+
+	h := newHarness(t)
+	alice := h.member(h.admin(), "alice")
+	uid := h.userID(alice)
+	hostID := createTestHostForInboxV2(t, alice, "agy-first-frame-box")
+	ctx := t.Context()
+	const srvKey = "herdr:/run/herdr/agy-ff.sock:default"
+
+	deferredBg := map[string]deferredBgCompletion{}
+	runFrame := func(status1, status2 string) {
+		sum := herdrSummary{
+			T: "herdr", Session: "default",
+			Workspaces: []herdrWorkspace{{
+				ID: "w1", Label: "AI",
+				Agents: []herdrAgent{
+					{PaneID: "w1:p1", TerminalID: "t1", Agent: "agy", Status: status1, Session: sid1, Mark: "t1#1"},
+					{PaneID: "w1:p2", TerminalID: "t2", Agent: "agy", Status: status2, Session: sid2, Mark: "t2#1"},
+				},
+			}},
+		}
+		p.decorate(&sum)
+		rawStatus := map[string]string{"w1:p1": status1, "w1:p2": status2}
+		rawMark := map[string]string{"w1:p1": opaqueTurnMark("t1#1"), "w1:p2": opaqueTurnMark("t2#1")}
+		applyHerdrFocusedAndDeferredBgCompletions(sum.Workspaces, rawStatus, rawMark, nil, nil, nil, deferredBg, p.hasFreshScan())
+		h.srv.recordInboxDeliveriesFromWorkspaces(inboxDeliveryWorkspaceInput{
+			OwnerID: uid, HostID: hostID, Server: srvKey, SourceLabel: "herdr:default", SourceKind: "herdr",
+			AllowBaseline: true, Workspaces: sum.Workspaces, RawStatusByPane: rawStatus, RawMarkByPane: rawMark,
+		})
+	}
+
+	// Frame 1 (immediately after working -> done, p.at < e.from):
+	// decorate MUST set a.Bg = bgChecking, holding BOTH panes so 0 premature cards are created!
+	checkSum := herdrSummary{
+		Workspaces: []herdrWorkspace{{
+			ID: "w1",
+			Agents: []herdrAgent{
+				{PaneID: "w1:p1", Agent: "agy", Status: herdr.StatusDone, Session: sid1},
+				{PaneID: "w1:p2", Agent: "agy", Status: herdr.StatusDone, Session: sid2},
+			},
+		}},
+	}
+	p.decorate(&checkSum)
+	if checkSum.Workspaces[0].Agents[0].Bg != bgChecking || checkSum.Workspaces[0].Agents[1].Bg != bgChecking {
+		t.Fatalf("P1-1: expected first-frame bgChecking on both AGY panes while p.at < e.from, got %+v", checkSum.Workspaces[0].Agents)
+	}
+	runFrame(herdr.StatusDone, herdr.StatusDone)
+	if _, c0, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 50); c0.PendingDeliveries != 0 {
+		t.Fatalf("P1-1: first frame before post-end cmdProber scan must not deliver prematurely, got %+v", c0)
+	}
+
+	// Post-end scan completes at t0 + 3s: p1 has a running schedule timer (BgCmds=1), p2 has 0 bg cmds!
+	fc.Advance(1 * time.Second)
+	p.applyScanResult(fc.Now(), map[string][]bgCmd{
+		sid1: {{Task: "timer-1", Title: "schedule 4m"}},
+	}, nil, nil, true, nil, false, true)
+	select {
+	case <-poked:
+	case <-time.After(time.Second):
+		t.Fatal("expected cmdProber to poke watchHerdr after post-end scan cleared bgChecking")
+	}
+
+	// Frame 2 (after post-end scan): p1 stays deferred (BgCmds=1), p2 promotes and delivers cleanly!
+	runFrame(herdr.StatusIdle, herdr.StatusIdle)
+	list2, c2, _ := h.store.ListUserInboxDeliveries(ctx, uid, 0, 50)
+	if c2.PendingDeliveries != 1 || len(list2) != 1 || list2[0].Pane != "w1:p2" {
+		t.Fatalf("expected only w1:p2 (0 bg cmds) to deliver while w1:p1 (BgCmds=1) stays deferred, got counts=%+v list=%+v", c2, list2)
+	}
+
+	// Also verify synchronous unit-test prober (p.scan == nil, p.host == nil) does NOT stall in bgChecking.
+	syncP := newCmdSubProber(nil)
+	syncP.clock = fc
+	syncP.consider("w1:p3", "agy", herdr.StatusDone, sid1)
+	syncSum := herdrSummary{Workspaces: []herdrWorkspace{{ID: "w1", Agents: []herdrAgent{{PaneID: "w1:p3", Agent: "agy", Status: herdr.StatusDone, Session: sid1}}}}}
+	syncP.decorate(&syncSum)
+	if syncSum.Workspaces[0].Agents[0].Bg != "" {
+		t.Fatalf("inactive/synchronous cmdProber without scan loop must not synthesize bgChecking, got %q", syncSum.Workspaces[0].Agents[0].Bg)
+	}
+}
+
+func TestM2ObserverProcSIDRequiresMatchingAgentKind(t *testing.T) {
+	const (
+		codexSID = "11111111-1111-4111-8111-111111111111"
+		agySID   = "22222222-2222-4222-8222-222222222222"
+	)
+
+	// 1. A codex /proc entry on w1:p1 MUST NEVER bind onto an agy pane on w1:p1.
+	sum1 := herdrSummary{
+		Workspaces: []herdrWorkspace{{
+			ID: "w1",
+			Agents: []herdrAgent{
+				{PaneID: "w1:p1", Agent: "agy", Title: "agy", Status: herdr.StatusDone, Session: ""},
+			},
+		}},
+	}
+	applyObservedHerdrProcSIDs(&sum1, map[string]string{
+		procSIDPaneAgentKey("w1:p1", "codex"): codexSID,
+	})
+	if got := sum1.Workspaces[0].Agents[0].Session; got != "" {
+		t.Fatalf("P1-4 regression: codex /proc SID bound onto agy pane w1:p1: got %q", got)
+	}
+
+	// 2. A matching agy /proc entry on w1:p1 DOES bind onto agy pane w1:p1 AND
+	//    enforces cross-pane exclusivity clearing unverified w1:p2!
+	sum2 := herdrSummary{
+		Workspaces: []herdrWorkspace{{
+			ID: "w1",
+			Agents: []herdrAgent{
+				{PaneID: "w1:p1", Agent: "agy", Title: "agy", Status: herdr.StatusDone, Session: codexSID},
+				{PaneID: "w1:p2", Agent: "agy", Title: "agy", Status: herdr.StatusDone, Session: agySID},
+			},
+		}},
+	}
+	applyObservedHerdrProcSIDs(&sum2, map[string]string{
+		procSIDPaneAgentKey("w1:p1", "codex"): codexSID,
+		procSIDPaneAgentKey("w1:p1", "agy"):   agySID,
+	})
+	if got := sum2.Workspaces[0].Agents[0].Session; got != agySID {
+		t.Fatalf("expected matching agy /proc SID %q on w1:p1, got %q", agySID, got)
+	}
+	if got := sum2.Workspaces[0].Agents[1].Session; got != "" {
+		t.Fatalf("expected cross-pane exclusivity to clear w1:p2's unverified duplicate agySID, got %q", got)
 	}
 }

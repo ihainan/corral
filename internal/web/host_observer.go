@@ -1427,9 +1427,10 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 		o.mu.Unlock()
 
 		// Backfill missing Session IDs on observed herdr panes strictly from
-		// located /proc lp.sid (never argv resumeOf, which can go stale after
-		// in-process /new) so cold-start SQLite seeding and batch title lookup
-		// match the live session.
+		// located /proc lp.sid matching canonicalAgentKind(lp.agent) (never argv
+		// resumeOf, which can go stale after in-process /new, and never a child
+		// process of another agent kind sharing HERDR_PANE_ID) so cold-start
+		// SQLite seeding and batch title lookup match the live session.
 		procSIDByPane := map[string]string{}
 		rawAt := map[string]int64{}
 		for _, lp := range located.procs {
@@ -1441,8 +1442,10 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 			}
 			hasLiveSID := lp.sid != "" && !isZeroSessionUUID(lp.sid)
 			if hasLiveSID {
-				if _, exists := procSIDByPane[lp.herdrPane]; !exists {
-					procSIDByPane[lp.herdrPane] = lp.sid
+				if k := procSIDPaneAgentKey(lp.herdrPane, lp.agent); k != "" {
+					if _, exists := procSIDByPane[k]; !exists {
+						procSIDByPane[k] = lp.sid
+					}
 				}
 			}
 			// Timestamp priority:
@@ -1478,7 +1481,7 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 				}
 				sid := agentSession(p)
 				if sid == "" {
-					sid = procSIDByPane[p.ID]
+					sid = procSIDByPane[procSIDPaneAgentKey(p.ID, p.Agent)]
 				}
 				if sid != "" && !isZeroSessionUUID(sid) {
 					if w := candWroteBySID[strings.ToLower(sid)]; w > 0 {
@@ -1545,48 +1548,7 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 		sum := summarize(muxSession, snap, times, false, false)
 		times.prime()
 
-		// Enforce authoritative AGY SID binding (--conversation or /proc
-		// procSIDByPane) and cross-pane AGY SID exclusivity across sum.Workspaces.
-		authAgySIDOwner := map[string]string{}
-		authAgyPane := map[string]bool{}
-		for wi := range sum.Workspaces {
-			for ai := range sum.Workspaces[wi].Agents {
-				ag := &sum.Workspaces[wi].Agents[ai]
-				if ag.Exited || !isAgyAgent(ag.Agent) {
-					continue
-				}
-				if pinnedSID := extractPinnedAgyConversationFromTitle(ag.Title); pinnedSID != "" {
-					ag.Session = pinnedSID
-					if ns := normalizeSessionID(pinnedSID); ns != "" {
-						authAgySIDOwner[ns] = ag.PaneID
-					}
-					authAgyPane[ag.PaneID] = true
-					continue
-				}
-				if psid := procSIDByPane[ag.PaneID]; psid != "" {
-					ag.Session = psid
-					if ns := normalizeSessionID(psid); ns != "" {
-						authAgySIDOwner[ns] = ag.PaneID
-					}
-					authAgyPane[ag.PaneID] = true
-				}
-			}
-		}
-		if len(authAgySIDOwner) > 0 {
-			for wi := range sum.Workspaces {
-				for ai := range sum.Workspaces[wi].Agents {
-					ag := &sum.Workspaces[wi].Agents[ai]
-					if ag.Exited || !isAgyAgent(ag.Agent) || authAgyPane[ag.PaneID] {
-						continue
-					}
-					if ns := normalizeSessionID(ag.Session); ns != "" {
-						if ownerPane, owned := authAgySIDOwner[ns]; owned && ownerPane != ag.PaneID {
-							ag.Session = ""
-						}
-					}
-				}
-			}
-		}
+		applyObservedHerdrProcSIDs(&sum, procSIDByPane)
 
 		agentCount := 0
 		for wi := range sum.Workspaces {
@@ -1595,11 +1557,6 @@ func (o *hostObserver) scanOnce(ctx context.Context, explicit bool) {
 				agentCount++
 				if ag.Status == herdr.StatusWorking || ag.Status == herdr.StatusBlocked {
 					hasActive = true
-				}
-				if ag.Session == "" && !isAgyAgent(ag.Agent) {
-					if psid := procSIDByPane[ag.PaneID]; psid != "" {
-						ag.Session = psid
-					}
 				}
 				normalizeObservedAgentTitle(ag, "")
 				o.applyHostMetaCache(ag, now)
@@ -2578,6 +2535,72 @@ func parseObservedCodexTitlesBatch(raw []byte) map[string]string {
 		}
 	}
 	return out
+}
+
+func procSIDPaneAgentKey(paneID, agent string) string {
+	paneID = strings.TrimSpace(paneID)
+	kind := canonicalAgentKind(agent)
+	if paneID == "" || kind == "" {
+		return ""
+	}
+	return paneID + "\x00" + kind
+}
+
+// applyObservedHerdrProcSIDs binds authoritative /proc session IDs (matched by
+// both pane ID and canonicalAgentKind so a child codex/claude process never
+// overwrites an agy pane's session) and enforces cross-pane AGY SID exclusivity.
+func applyObservedHerdrProcSIDs(sum *herdrSummary, procSIDByPane map[string]string) {
+	if sum == nil {
+		return
+	}
+	authAgySIDOwner := map[string]string{}
+	authAgyPane := map[string]bool{}
+	for wi := range sum.Workspaces {
+		for ai := range sum.Workspaces[wi].Agents {
+			ag := &sum.Workspaces[wi].Agents[ai]
+			if ag.Exited {
+				continue
+			}
+			if isAgyAgent(ag.Agent) {
+				if pinnedSID := extractPinnedAgyConversationFromTitle(ag.Title); pinnedSID != "" {
+					ag.Session = pinnedSID
+					if ns := normalizeSessionID(pinnedSID); ns != "" {
+						authAgySIDOwner[ns] = ag.PaneID
+					}
+					authAgyPane[ag.PaneID] = true
+					continue
+				}
+				if psid := procSIDByPane[procSIDPaneAgentKey(ag.PaneID, ag.Agent)]; psid != "" {
+					ag.Session = psid
+					if ns := normalizeSessionID(psid); ns != "" {
+						authAgySIDOwner[ns] = ag.PaneID
+					}
+					authAgyPane[ag.PaneID] = true
+				}
+				continue
+			}
+			if ag.Session == "" {
+				if psid := procSIDByPane[procSIDPaneAgentKey(ag.PaneID, ag.Agent)]; psid != "" {
+					ag.Session = psid
+				}
+			}
+		}
+	}
+	if len(authAgySIDOwner) > 0 {
+		for wi := range sum.Workspaces {
+			for ai := range sum.Workspaces[wi].Agents {
+				ag := &sum.Workspaces[wi].Agents[ai]
+				if ag.Exited || !isAgyAgent(ag.Agent) || authAgyPane[ag.PaneID] {
+					continue
+				}
+				if ns := normalizeSessionID(ag.Session); ns != "" {
+					if ownerPane, owned := authAgySIDOwner[ns]; owned && ownerPane != ag.PaneID {
+						ag.Session = ""
+					}
+				}
+			}
+		}
+	}
 }
 
 func (o *hostObserver) noteTransitionToDone(obsID, paneID, status string) bool {

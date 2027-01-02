@@ -23,8 +23,11 @@ WHERE state = 'pending'
         AND auth.pane = inbox_deliveries.pane
         AND auth.agent_kind = 'agy'
         AND TRIM(auth.instance_id) != ''
-        AND auth.state IN ('pending', 'snoozed')
         AND auth.outcome_kind != 'abnormal_exit'
+        AND (
+            auth.state IN ('pending', 'snoozed')
+            OR (auth.state = 'done' AND auth.created_at >= inbox_deliveries.created_at)
+        )
   );
 
 UPDATE inbox_deliveries

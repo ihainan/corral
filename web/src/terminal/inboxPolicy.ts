@@ -871,6 +871,25 @@ export function classifyLocalOutcomeKind(item: InboxAgentInput): InboxDeliveryOu
   return null
 }
 
+export function isWorkbenchConvoReadyForAutoArchive(opts: {
+  isExitedRow?: boolean
+  rowStatus?: string
+  status: 'loading' | 'ready' | 'none' | 'error'
+  failing: boolean
+  readAt: number
+  freshSince: number
+  heldUnread: boolean
+  someoneHere: boolean
+}): boolean {
+  if (opts.heldUnread || !opts.someoneHere) return false
+  if (opts.isExitedRow) return true
+  if (opts.failing) return false
+  if (opts.rowStatus === 'done') {
+    return (opts.status === 'ready' || opts.status === 'none') && opts.readAt >= opts.freshSince
+  }
+  return opts.status === 'none' || (opts.status === 'ready' && opts.readAt > 0)
+}
+
 export function findAutoArchiveDoneDeliveries(
   deliveries: readonly InboxDeliveryRecord[],
   live: Pick<

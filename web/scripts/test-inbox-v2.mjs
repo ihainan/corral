@@ -1591,6 +1591,88 @@ function makeDelivery(overrides = {}) {
     'AgentsChat.tsx workbench auto-archive must clear tried keys on transient request failure for retry',
   )
   assert.match(
+    agentsChatSrc3,
+    /convoReadyKey !== cur\.key \|\|\s*manuallyUnreadKeys\.has\(cur\.key\)/,
+    'P1-5: AgentsChat.tsx auto-archive must gate on convoReadyKey and manuallyUnreadKeys',
+  )
+  assert.match(
+    agentsChatSrc3,
+    /someoneHere\(\)/,
+    'P1-5: AgentsChat.tsx auto-archive must require someoneHere()',
+  )
+  assert.match(
+    agentsChatSrc3,
+    /isWorkbenchConvoReadyForAutoArchive\(/,
+    'P1-5: AgentChat must compute inboxConvoReady via isWorkbenchConvoReadyForAutoArchive',
+  )
+
+  // P1-5 unit tests: isWorkbenchConvoReadyForAutoArchive
+  const baseConvoReady = {
+    isExitedRow: false,
+    rowStatus: 'idle',
+    status: 'ready',
+    failing: false,
+    readAt: NOW - 1000,
+    freshSince: NOW,
+    heldUnread: false,
+    someoneHere: true,
+  }
+  assert.equal(
+    inbox.isWorkbenchConvoReadyForAutoArchive({ ...baseConvoReady, status: 'loading', readAt: 0 }),
+    false,
+    'P1-5: loading conversation must block silent auto-archive',
+  )
+  assert.equal(
+    inbox.isWorkbenchConvoReadyForAutoArchive({ ...baseConvoReady, failing: true }),
+    false,
+    'P1-5: failing conversation must block silent auto-archive',
+  )
+  assert.equal(
+    inbox.isWorkbenchConvoReadyForAutoArchive({ ...baseConvoReady, status: 'error' }),
+    false,
+    'P1-5: error conversation must block silent auto-archive',
+  )
+  assert.equal(
+    inbox.isWorkbenchConvoReadyForAutoArchive({ ...baseConvoReady, status: 'ready', readAt: 0 }),
+    false,
+    'P1-5: ready without completed read (readAt=0) must block silent auto-archive',
+  )
+  assert.equal(
+    inbox.isWorkbenchConvoReadyForAutoArchive({ ...baseConvoReady, heldUnread: true }),
+    false,
+    'P1-5: manually marked unread conversation must block silent auto-archive',
+  )
+  assert.equal(
+    inbox.isWorkbenchConvoReadyForAutoArchive({ ...baseConvoReady, someoneHere: false }),
+    false,
+    'P1-5: unattended window (!someoneHere) must block silent auto-archive',
+  )
+  assert.equal(
+    inbox.isWorkbenchConvoReadyForAutoArchive(baseConvoReady),
+    true,
+    'P1-5: idle conversation (after /inbox preview) with loaded ready transcript and !failing allows auto-archive',
+  )
+  assert.equal(
+    inbox.isWorkbenchConvoReadyForAutoArchive({ ...baseConvoReady, status: 'none', readAt: 0 }),
+    true,
+    'P1-5: idle conversation with status none and !failing allows auto-archive',
+  )
+  assert.equal(
+    inbox.isWorkbenchConvoReadyForAutoArchive({ ...baseConvoReady, rowStatus: 'done', readAt: NOW - 1000, freshSince: NOW }),
+    false,
+    'P1-5: done conversation with stale cached readAt < freshSince must wait for fresh read',
+  )
+  assert.equal(
+    inbox.isWorkbenchConvoReadyForAutoArchive({ ...baseConvoReady, rowStatus: 'done', readAt: NOW, freshSince: NOW }),
+    true,
+    'P1-5: done conversation once fresh readAt >= freshSince allows auto-archive',
+  )
+  assert.equal(
+    inbox.isWorkbenchConvoReadyForAutoArchive({ ...baseConvoReady, isExitedRow: true, status: 'loading', readAt: 0 }),
+    true,
+    'P1-5: standalone exited row allows auto-archive when present and not held unread',
+  )
+  assert.match(
     returnBarSrc3,
     /areExpectedReturnItemsArchived\(/,
     'InboxReturnBar.tsx must treat already-archived expected items as idempotent success without conflict toast',

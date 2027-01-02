@@ -1330,6 +1330,42 @@ func (s *Store) AutoCompletePendingDeliveriesOnContinue(
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
+
+	// Also clean up any older low-confidence AGY inst='' pending 'done' drift
+	// row on this pane when an authoritative AGY (inst != '') row exists on
+	// the same pane and the conversation resumes working.
+	driftQuery := `UPDATE inbox_deliveries
+		 SET state = 'done', done_at = ?, snoozed_until = 0,
+		     read_at = CASE WHEN read_at = 0 THEN ? ELSE read_at END,
+		     version = version + 1
+		 WHERE owner_id = ? AND host_id = ? AND server = ? AND pane = ?
+		   AND state = 'pending'
+		   AND outcome_kind = 'done'
+		   AND agent_kind = 'agy'
+		   AND TRIM(instance_id) = ''
+		   AND EXISTS (
+		       SELECT 1 FROM inbox_deliveries AS auth
+		       WHERE auth.owner_id = inbox_deliveries.owner_id
+		         AND auth.host_id = inbox_deliveries.host_id
+		         AND auth.server = inbox_deliveries.server
+		         AND auth.pane = inbox_deliveries.pane
+		         AND auth.agent_kind = 'agy'
+		         AND TRIM(auth.instance_id) != ''
+		         AND auth.outcome_kind != 'abnormal_exit'
+		   )`
+	driftArgs := []any{nowMs, nowMs, ownerID, hostID, server, pane}
+	if maxCreatedAt > 0 {
+		driftQuery += ` AND created_at <= ?`
+		driftArgs = append(driftArgs, maxCreatedAt)
+	}
+	dres, derr := tx.ExecContext(ctx, driftQuery, driftArgs...)
+	if derr != nil {
+		return 0, derr
+	}
+	if dn, _ := dres.RowsAffected(); dn > 0 {
+		n += dn
+	}
+
 	if n > 0 {
 		if _, err := pruneUserInboxDeliveriesTx(ctx, tx, ownerID, nowMs); err != nil {
 			return 0, err
@@ -1834,18 +1870,21 @@ func (s *Store) PruneUserInboxDeliveries(ctx context.Context, ownerID, nowMs int
 
 // MarkInboxDeliveryReadByTurn synchronizes Chat Workbench /seen with
 // inbox_deliveries:
-//   - When an exact turnMark (or exited instanceID) matches pending normal
-//     'done' deliveries, it auto-archives them into Recent (state = 'done',
-//     done_at = nowMs, preserving an earlier read_at if already previewed)
-//     and prunes excess done history.
-//   - Failure outcomes ('failed', 'rate_limit', 'abnormal_exit'), active
-//     'snoozed' rows, and empty-turnMark fallbacks NEVER auto-archive; they
-//     only set read_at = nowMs where read_at = 0 while preserving state.
+//   - When allowAutoArchive is true and an exact turnMark (or exited instanceID)
+//     matches pending normal 'done' deliveries, it auto-archives them into Recent
+//     (state = 'done', done_at = nowMs, preserving an earlier read_at if already
+//     previewed) and prunes excess done history.
+//   - When allowAutoArchive is false (e.g. turnMark was synthesized from the
+//     scope watermark because the caller supplied an empty turnMark), or for
+//     failure outcomes ('failed', 'rate_limit', 'abnormal_exit'), active
+//     'snoozed' rows, and empty-turnMark fallbacks, it NEVER auto-archives; it
+//     only sets read_at = nowMs where read_at = 0 while preserving state.
 func (s *Store) MarkInboxDeliveryReadByTurn(
 	ctx context.Context,
 	ownerID, hostID int64,
 	server, pane, turnMark, agentSession, instanceID string,
 	isExited bool,
+	allowAutoArchive bool,
 	nowMs int64,
 ) (int64, error) {
 	if ownerID <= 0 || hostID <= 0 {
@@ -1870,22 +1909,24 @@ func (s *Store) MarkInboxDeliveryReadByTurn(
 		// same-turn merged failure+exit deliveries (turn_mark="exit:<inst>"),
 		// never touching earlier non-merged turns of the same instance.
 		exitKey := "exit:" + instanceID
-		resDone, err := tx.ExecContext(ctx,
-			`UPDATE inbox_deliveries
-			 SET state = 'done', done_at = ?,
-			     read_at = CASE WHEN read_at > 0 THEN read_at ELSE ? END,
-			     version = version + 1
-			 WHERE owner_id = ? AND host_id = ?
-			   AND (event_key = ? OR turn_mark = ?)
-			   AND state = 'pending' AND outcome_kind = 'done'`,
-			nowMs, nowMs, ownerID, hostID, exitKey, exitKey,
-		)
-		if err != nil {
-			return 0, err
-		}
-		if n, _ := resDone.RowsAffected(); n > 0 {
-			total += n
-			archivedAny = true
+		if allowAutoArchive {
+			resDone, err := tx.ExecContext(ctx,
+				`UPDATE inbox_deliveries
+				 SET state = 'done', done_at = ?,
+				     read_at = CASE WHEN read_at > 0 THEN read_at ELSE ? END,
+				     version = version + 1
+				 WHERE owner_id = ? AND host_id = ?
+				   AND (event_key = ? OR turn_mark = ?)
+				   AND state = 'pending' AND outcome_kind = 'done'`,
+				nowMs, nowMs, ownerID, hostID, exitKey, exitKey,
+			)
+			if err != nil {
+				return 0, err
+			}
+			if n, _ := resDone.RowsAffected(); n > 0 {
+				total += n
+				archivedAny = true
+			}
 		}
 		resRead, err := tx.ExecContext(ctx,
 			`UPDATE inbox_deliveries
@@ -1902,21 +1943,23 @@ func (s *Store) MarkInboxDeliveryReadByTurn(
 			total += n
 		}
 	case turnMark != "" && server != "" && pane != "":
-		resDone, err := tx.ExecContext(ctx,
-			`UPDATE inbox_deliveries
-			 SET state = 'done', done_at = ?,
-			     read_at = CASE WHEN read_at > 0 THEN read_at ELSE ? END,
-			     version = version + 1
-			 WHERE owner_id = ? AND host_id = ? AND server = ? AND pane = ? AND turn_mark = ?
-			   AND state = 'pending' AND outcome_kind = 'done'`,
-			nowMs, nowMs, ownerID, hostID, server, pane, turnMark,
-		)
-		if err != nil {
-			return 0, err
-		}
-		if n, _ := resDone.RowsAffected(); n > 0 {
-			total += n
-			archivedAny = true
+		if allowAutoArchive {
+			resDone, err := tx.ExecContext(ctx,
+				`UPDATE inbox_deliveries
+				 SET state = 'done', done_at = ?,
+				     read_at = CASE WHEN read_at > 0 THEN read_at ELSE ? END,
+				     version = version + 1
+				 WHERE owner_id = ? AND host_id = ? AND server = ? AND pane = ? AND turn_mark = ?
+				   AND state = 'pending' AND outcome_kind = 'done'`,
+				nowMs, nowMs, ownerID, hostID, server, pane, turnMark,
+			)
+			if err != nil {
+				return 0, err
+			}
+			if n, _ := resDone.RowsAffected(); n > 0 {
+				total += n
+				archivedAny = true
+			}
 		}
 		resRead, err := tx.ExecContext(ctx,
 			`UPDATE inbox_deliveries

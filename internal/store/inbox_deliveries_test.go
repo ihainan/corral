@@ -1007,7 +1007,7 @@ func TestInboxV3SeenAutoArchiveAndPreservationRules(t *testing.T) {
 
 	// 1. Exact turnMark on unread pending 'done' -> auto-archives to state='done'.
 	idDone := seed("ev-sa-1", "w1:p1", "tm1:1", InboxOutcomeDone, base+1000)
-	if n, err := st.MarkInboxDeliveryReadByTurn(ctx, uid, hostID, srv, "w1:p1", "tm1:1", "sess-w1:p1", "", false, base+2000); err != nil || n != 1 {
+	if n, err := st.MarkInboxDeliveryReadByTurn(ctx, uid, hostID, srv, "w1:p1", "tm1:1", "sess-w1:p1", "", false, true, base+2000); err != nil || n != 1 {
 		t.Fatalf("exact /seen done: n=%d err=%v", n, err)
 	}
 	byID, _ := st.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{idDone})
@@ -1021,7 +1021,7 @@ func TestInboxV3SeenAutoArchiveAndPreservationRules(t *testing.T) {
 		[]InboxDeliveryUpdateItem{{ID: idPrev, ExpectedVersion: 1}}, 0, base+1500); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := st.MarkInboxDeliveryReadByTurn(ctx, uid, hostID, srv, "w1:p2", "tm1:2", "sess-w1:p2", "", false, base+2500); err != nil || n != 1 {
+	if n, err := st.MarkInboxDeliveryReadByTurn(ctx, uid, hostID, srv, "w1:p2", "tm1:2", "sess-w1:p2", "", false, true, base+2500); err != nil || n != 1 {
 		t.Fatalf("previewed /seen done: n=%d err=%v", n, err)
 	}
 	byID, _ = st.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{idPrev})
@@ -1033,13 +1033,13 @@ func TestInboxV3SeenAutoArchiveAndPreservationRules(t *testing.T) {
 	idFail := seed("ev-sa-3", "w1:p3", "tm1:3", InboxOutcomeFailed, base+1000)
 	idRL := seed("ev-sa-4", "w1:p4", "tm1:4", InboxOutcomeRateLimit, base+1000)
 	idCrash := seed("exit:inst-c9", "w1:p5", "exit:inst-c9", InboxOutcomeAbnormalExit, base+1000)
-	if _, err := st.MarkInboxDeliveryReadByTurn(ctx, uid, hostID, srv, "w1:p3", "tm1:3", "sess-w1:p3", "", false, base+3000); err != nil {
+	if _, err := st.MarkInboxDeliveryReadByTurn(ctx, uid, hostID, srv, "w1:p3", "tm1:3", "sess-w1:p3", "", false, true, base+3000); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.MarkInboxDeliveryReadByTurn(ctx, uid, hostID, srv, "w1:p4", "tm1:4", "sess-w1:p4", "", false, base+3000); err != nil {
+	if _, err := st.MarkInboxDeliveryReadByTurn(ctx, uid, hostID, srv, "w1:p4", "tm1:4", "sess-w1:p4", "", false, true, base+3000); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.MarkInboxDeliveryReadByTurn(ctx, uid, hostID, srv, "w1:p5", "", "sess-w1:p5", "inst-c9", true, base+3000); err != nil {
+	if _, err := st.MarkInboxDeliveryReadByTurn(ctx, uid, hostID, srv, "w1:p5", "", "sess-w1:p5", "inst-c9", true, true, base+3000); err != nil {
 		t.Fatal(err)
 	}
 	byID, _ = st.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{idFail, idRL, idCrash})
@@ -1055,7 +1055,7 @@ func TestInboxV3SeenAutoArchiveAndPreservationRules(t *testing.T) {
 		[]InboxDeliveryUpdateItem{{ID: idSnz, ExpectedVersion: 1}}, base+3600_000, base+1200); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.MarkInboxDeliveryReadByTurn(ctx, uid, hostID, srv, "w1:p6", "tm1:6", "sess-w1:p6", "", false, base+3000); err != nil {
+	if _, err := st.MarkInboxDeliveryReadByTurn(ctx, uid, hostID, srv, "w1:p6", "tm1:6", "sess-w1:p6", "", false, true, base+3000); err != nil {
 		t.Fatal(err)
 	}
 	byID, _ = st.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{idSnz})
@@ -1065,12 +1065,22 @@ func TestInboxV3SeenAutoArchiveAndPreservationRules(t *testing.T) {
 
 	// 5. Empty turnMark fallback NEVER archives pending 'done' (only sets read_at).
 	idEmpty := seed("ev-sa-7", "w1:p7", "tm1:7", InboxOutcomeDone, base+1000)
-	if n, err := st.MarkInboxDeliveryReadByTurn(ctx, uid, hostID, srv, "w1:p7", "", "sess-w1:p7", "", false, base+3000); err != nil || n != 1 {
+	if n, err := st.MarkInboxDeliveryReadByTurn(ctx, uid, hostID, srv, "w1:p7", "", "sess-w1:p7", "", false, false, base+3000); err != nil || n != 1 {
 		t.Fatalf("empty turnMark /seen: n=%d err=%v", n, err)
 	}
 	byID, _ = st.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{idEmpty})
 	if g := byID[idEmpty]; g.State != InboxDeliveryStatePending || g.ReadAt != base+3000 || g.DoneAt != 0 {
 		t.Fatalf("empty turnMark fallback must only set read_at and never archive, got %+v", g)
+	}
+
+	// 6. Synthesized watermark mark (allowAutoArchive=false) NEVER archives pending 'done'.
+	idSynth := seed("ev-sa-8", "w1:p8", "seq:4", InboxOutcomeDone, base+1000)
+	if n, err := st.MarkInboxDeliveryReadByTurn(ctx, uid, hostID, srv, "w1:p8", "seq:4", "sess-w1:p8", "", false, false, base+3000); err != nil || n != 1 {
+		t.Fatalf("synthesized seq /seen: n=%d err=%v", n, err)
+	}
+	byID, _ = st.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{idSynth})
+	if g := byID[idSynth]; g.State != InboxDeliveryStatePending || g.ReadAt != base+3000 || g.DoneAt != 0 {
+		t.Fatalf("allowAutoArchive=false with seq:4 must only set read_at and keep state='pending', got %+v", g)
 	}
 }
 
@@ -1093,7 +1103,7 @@ func TestInboxV3ReopenAutoArchivedDoneOnLateFailure(t *testing.T) {
 		t.Fatalf("seed r1: %+v %v", r1, err)
 	}
 	// Auto-archive via Chat Workbench /seen.
-	if n, err := st.MarkInboxDeliveryReadByTurn(ctx, uid, hostID, srv, pane, "tm1:r1", "sess-reopen", "", false, base+1500); err != nil || n != 1 {
+	if n, err := st.MarkInboxDeliveryReadByTurn(ctx, uid, hostID, srv, pane, "tm1:r1", "sess-reopen", "", false, true, base+1500); err != nil || n != 1 {
 		t.Fatalf("auto-archive: n=%d err=%v", n, err)
 	}
 	// Late-detected rate_limit on exact same event_key MUST reopen to pending with read_at=0, done_at=0!
@@ -1341,5 +1351,99 @@ func TestInboxV3Migration0072AgyDriftAndViewedDone(t *testing.T) {
 	}
 	if byID[5].State != InboxDeliveryStateSnoozed {
 		t.Fatalf("id=5 snoozed row must remain snoozed after 0072, got %+v", byID[5])
+	}
+}
+
+func TestInboxV3Migration0073HistoricalAgyDriftAndContinueCleanup(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, "corral.db")
+
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, `PRAGMA foreign_keys = ON`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, `CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	names, err := fs.Glob(migrationFS, "migrations/*.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if name >= "migrations/0073_" {
+			break
+		}
+		body, rerr := migrationFS.ReadFile(name)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		for _, stmt := range splitSQL(string(body)) {
+			if _, eerr := raw.ExecContext(ctx, stmt); eerr != nil {
+				t.Fatalf("apply %s: %v", name, eerr)
+			}
+		}
+		if _, ierr := raw.ExecContext(ctx, `INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)`, name, time.Now().Unix()); ierr != nil {
+			t.Fatal(ierr)
+		}
+	}
+
+	if _, err := raw.ExecContext(ctx, `INSERT INTO users (id, username, display_name, password_hash, role, created_at, password_changed_at) VALUES (1, 'alice', 'Alice', 'hash', 'admin', 1000, 1000)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, `INSERT INTO hosts (id, owner_id, name, address, port, username, auth, persistence, tmux_session, tmux_socket, herdr_session, created_at, updated_at) VALUES (10, 1, 'devbox', '10.0.0.1', 22, 'alice', 'key', 'herdr', '', '', '', 1000, 1000)`); err != nil {
+		t.Fatal(err)
+	}
+
+	const srv = "herdr:/run/herdr/m73.sock:default"
+	// Seed post-0072 host state (mirroring .230 w62:p1 id=331 & id=430):
+	// - id=331: AGY inst='' pending 'done' drift row (created_at=10000)
+	// - id=430: authoritative AGY inst='inst_6983' ALREADY archived state='done' (created_at=15000 >= 10000)
+	// - id=500: AGY inst='' pending 'done' (created_at=20000) on pane p2 whose only auth row is OLDER done (created_at=5000 < 20000) -> MUST survive 0073!
+	if _, err := raw.ExecContext(ctx,
+		`INSERT INTO inbox_deliveries (id, owner_id, host_id, event_key, server, pane, turn_mark, agent_session, instance_id, agent_kind, title, outcome_kind, created_at, read_at, state, snoozed_until, done_at, version)
+		 VALUES
+		   (331, 1, 10, 'ev-m73-331', ?, 'w62:p1', 'tm:331', 's-drift', '',          'agy', 'ai-rrlgi', 'done', 10000, 0,     'pending', 0, 0,     1),
+		   (430, 1, 10, 'ev-m73-430', ?, 'w62:p1', 'tm:430', 's-auth',  'inst_6983', 'agy', 'Real AGY', 'done', 15000, 15500, 'done',    0, 15500, 2),
+		   (500, 1, 10, 'ev-m73-500', ?, 'w63:p1', 'tm:500', 's-new',   '',          'agy', 'Newer',    'done', 20000, 0,     'pending', 0, 0,     1),
+		   (501, 1, 10, 'ev-m73-501', ?, 'w63:p1', 'tm:501', 's-old',   'inst_old',  'agy', 'Older',    'done',  5000,  5500, 'done',    0,  5500, 2)`,
+		srv, srv, srv, srv,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Open(dataDir)
+	if err != nil {
+		t.Fatalf("Store.Open with 0073 failed: %v", err)
+	}
+	defer st.Close()
+
+	byID, err := st.GetUserInboxDeliveriesByIDs(ctx, 1, []int64{331, 430, 500, 501})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if byID[331].State != InboxDeliveryStateDone || byID[331].DoneAt != 10000 {
+		t.Fatalf("id=331 historical AGY drift row must be archived by 0073, got %+v", byID[331])
+	}
+	if byID[500].State != InboxDeliveryStatePending {
+		t.Fatalf("id=500 newer AGY row after older done auth row must survive 0073, got %+v", byID[500])
+	}
+
+	// AutoCompletePendingDeliveriesOnContinue on w63:p1 (which has inst_old AGY row)
+	// cleans up older AGY inst='' pending 'done' drift row id=500 when continuing!
+	n, err := st.AutoCompletePendingDeliveriesOnContinue(ctx, 1, 10, srv, "w63:p1", "s-old", true, 25000, 25000)
+	if err != nil || n != 1 {
+		t.Fatalf("AutoCompletePendingDeliveriesOnContinue expected to archive drift row id=500 (n=1), got n=%d err=%v", n, err)
+	}
+	byID2, _ := st.GetUserInboxDeliveriesByIDs(ctx, 1, []int64{500})
+	if byID2[500].State != InboxDeliveryStateDone {
+		t.Fatalf("expected id=500 archived on continue, got %+v", byID2[500])
 	}
 }

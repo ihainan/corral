@@ -31,6 +31,7 @@ import {
   buildInboxV2Projection,
   canonicalInboxServerKey,
   findAutoArchiveDoneDeliveries,
+  isWorkbenchConvoReadyForAutoArchive,
   lookupInboxPersistedState,
   resolveInboxDeepLink,
   type InboxAgentInput,
@@ -4923,11 +4924,16 @@ export function AgentsChat({
     return () => window.clearTimeout(timer)
   }, [inboxV2.nextSnoozeWakeMs])
 
-  // Silently auto-archive pending normal 'done' deliveries once the user views
-  // the conversation in Chat Workbench (not /inbox preview) for >= 250ms while visible.
+  // Silently auto-archive pending normal 'done' deliveries once the focused
+  // conversation is loaded, non-failing, not held unread, and viewed >= 250ms.
+  const [convoReadyKey, setConvoReadyKey] = useState<string | null>(null)
+  const handleConvoReady = useCallback((key: string, ready: boolean) => {
+    setConvoReadyKey((prev) => (ready ? key : prev === key ? null : prev))
+  }, [])
   const autoArchiveTriedRef = useRef<Set<string>>(new Set())
   useEffect(() => {
     autoArchiveTriedRef.current.clear()
+    setConvoReadyKey(null)
   }, [user])
   const chatViewActive = workbenchActive && (!stack || screen === 'chat')
   const curInboxInput = useMemo(
@@ -4939,6 +4945,8 @@ export function AgentsChat({
       !chatViewActive ||
       !cur ||
       !curInboxInput ||
+      convoReadyKey !== cur.key ||
+      manuallyUnreadKeys.has(cur.key) ||
       sendingBy[cur.key] ||
       cur.row?.status === 'working' ||
       cur.row?.status === 'blocked' ||
@@ -4950,24 +4958,31 @@ export function AgentsChat({
     return findAutoArchiveDoneDeliveries(inboxSnap.deliveries, curInboxInput)
       .map((d) => `${d.id}:${d.version}`)
       .join(',')
-  }, [chatViewActive, cur, curInboxInput, sendingBy, inboxSnap.deliveries])
+  }, [chatViewActive, cur, curInboxInput, convoReadyKey, sendingBy, inboxSnap.deliveries])
 
   useEffect(() => {
-    if (!chatViewActive || !autoArchiveSig) return
+    if (!chatViewActive || !autoArchiveSig || !curKey) return
     const pairs = autoArchiveSig
       .split(',')
       .filter((k) => k && !autoArchiveTriedRef.current.has(k))
     if (pairs.length === 0) return
     let timer: number | undefined
-    const schedule = () => {
-      if (timer !== undefined) {
-        window.clearTimeout(timer)
-        timer = undefined
+    const canFire = () =>
+      (typeof document === 'undefined' || document.visibilityState === 'visible') &&
+      someoneHere() &&
+      !manuallyUnreadKeys.has(curKey)
+    const sync = () => {
+      if (!canFire()) {
+        if (timer !== undefined) {
+          window.clearTimeout(timer)
+          timer = undefined
+        }
+        return
       }
-      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+      if (timer !== undefined) return
       timer = window.setTimeout(() => {
         timer = undefined
-        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+        if (!canFire()) return
         const fresh = pairs.filter((k) => !autoArchiveTriedRef.current.has(k))
         if (fresh.length === 0) return
         for (const k of fresh) autoArchiveTriedRef.current.add(k)
@@ -4983,13 +4998,16 @@ export function AgentsChat({
           })
       }, 250)
     }
-    schedule()
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', schedule)
+    sync()
+    const winEvs = ['focus', 'pointerdown', 'keydown'] as const
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', sync)
+    for (const ev of winEvs) window.addEventListener(ev, sync, { passive: true })
     return () => {
       if (timer !== undefined) window.clearTimeout(timer)
-      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', schedule)
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', sync)
+      for (const ev of winEvs) window.removeEventListener(ev, sync)
     }
-  }, [chatViewActive, autoArchiveSig])
+  }, [chatViewActive, autoArchiveSig, curKey])
 
   const outcomeKeySet = useMemo(() => {
     const s = new Set<string>()
@@ -6508,6 +6526,7 @@ export function AgentsChat({
         onMoveToNewWindow={!stack && gFrontTab && !isDraftTabKey(gFrontTab.key) ? () => moveTabToNewWindow(gFrontTab) : undefined}
         onNewSubagent={(p) => setNewAgent(p)}
         onHead={isFocused ? onHead : undefined}
+        onConvoReady={isFocused ? handleConvoReady : undefined}
         onLiveMark={onLiveMark}
         onLiveStatus={onLiveStatus}
         toast={toast}
@@ -8047,8 +8066,9 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId, workerTabId, onWorkerInputBlockChange, workerAutoCloseBanner, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, externalSideDrawerOpen, onOpenExternalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onMoveToNewWindow, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, restartingKeys, onRequestRestartEntry, onDismissExited, convertingKeys, onConvertAgyMode, onSetupCorraldForAcp, resolveAgyConvertFor, liveAgentsRef, starting, pendingAutoSend, onUpdatePendingAutoSend, query, onQuery }: {
+function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId, workerTabId, onWorkerInputBlockChange, workerAutoCloseBanner, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, externalSideDrawerOpen, onOpenExternalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onMoveToNewWindow, onNewSubagent, onHead, onConvoReady, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onAskResolved, onSendPeer, onStarted, onViewList, revivingKeys, onReviveEntry, restartingKeys, onRequestRestartEntry, onDismissExited, convertingKeys, onConvertAgyMode, onSetupCorraldForAcp, resolveAgyConvertFor, liveAgentsRef, starting, pendingAutoSend, onUpdatePendingAutoSend, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
+  onConvoReady?: (key: string, ready: boolean) => void
   onLiveMark?: (m: ({ key: string; clear: true } | ({ key: string; clear?: false } & LiveTabMark)) | null) => void
   onLiveStatus?: (s: ({ key: string; clear: true } | ({ key: string; clear?: false } & ActivePaneLiveStatus)) | null) => void
   cur: Entry
@@ -8630,12 +8650,34 @@ function AgentChat({ cur, statusBarHostId, splitCrossHost, splitCrossCwd, tabId,
     isExitedRow ||
     ((exitedAbnormalDone || exitedRowDone) && !convo.failing && (convo.status === 'none' || convo.status === 'ready')) ||
     canMarkConvoSeen({ status: convo.status, failing: convo.failing, readAt: convo.readAt(), freshSince })
+  const inboxConvoReady = isWorkbenchConvoReadyForAutoArchive({
+    isExitedRow,
+    rowStatus: row?.status,
+    status: convo.status,
+    failing: convo.failing,
+    readAt: convo.readAt(),
+    freshSince,
+    heldUnread: heldUnreadHere,
+    someoneHere: true,
+  })
+  useEffect(() => {
+    if (!onConvoReady) return
+    onConvoReady(cur.key, active && inboxConvoReady)
+    return () => onConvoReady(cur.key, false)
+  }, [onConvoReady, cur.key, active, inboxConvoReady])
   const doneHere = canSeen && active && !heldUnreadHere && !document.hidden && someoneHere() && seenConvoReady && !row.lost && row.status === 'done' && row.a.status === 'done' && doneStatus && row.bg !== 'stale' && row.a.bg !== 'checking' ? { pane: row.a.pane_id, round: row.a.round ?? 0, session: row.a.session ?? '', instanceId: row.a.instance_id ?? '', hostId: cur.s.host_id, standalone: isStandaloneExited, fresh: freshSince } : undefined
   const doneKey = doneHere && JSON.stringify(doneHere)
   // (Done and in front, its fresh read not in yet: looked at again every 2s —
   // a read that brought nothing new draws nothing, so nothing else asks.)
   const [, recheck] = useReducer((n: number) => n + 1, 0)
-  const awaitingRead = canSeen && active && !heldUnreadHere && !doneHere && row.status === 'done' && row.a.status === 'done' && row.bg !== 'stale'
+  const awaitingRead =
+    active &&
+    !heldUnreadHere &&
+    !!row &&
+    !row.lost &&
+    row.bg !== 'stale' &&
+    row.status === 'done' &&
+    ((canSeen && !doneHere && row.a.status === 'done') || (!inboxConvoReady && !convo.failing))
   useEffect(() => {
     if (!awaitingRead) return
     const timer = setInterval(recheck, 2000)

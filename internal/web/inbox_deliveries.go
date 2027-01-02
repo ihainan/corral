@@ -132,11 +132,7 @@ func applyHerdrFocusedAndDeferredBgCompletions(
 
 	for _, ws := range workspaces {
 		for _, ag := range ws.Agents {
-			if ag.PaneID == "" {
-				continue
-			}
-			if ag.Exited {
-				delete(deferredBgDone, ag.PaneID)
+			if ag.PaneID == "" || ag.Exited {
 				continue
 			}
 			livePanes[ag.PaneID] = true
@@ -215,8 +211,10 @@ func applyHerdrFocusedAndDeferredBgCompletions(
 
 			if def, ok := deferredBgDone[ag.PaneID]; ok {
 				if def.hadBgCmd && !cmdsFresh {
-					// Transient cmdProber probe error: keep deferred until a fresh
-					// scan confirms background tasks actually ended.
+					// Transient cmdProber probe error: keep deferred (and hold raw
+					// StatusDone panes as working) until a fresh scan confirms
+					// background tasks actually ended.
+					rawStatusByPane[ag.PaneID] = herdr.StatusWorking
 					continue
 				}
 				delete(deferredBgDone, ag.PaneID)
@@ -1209,6 +1207,7 @@ func (s *Server) syncInboxDeliveryReadFromSeen(ctx context.Context, sess *term.S
 		server = canonicalInboxServerForInfo(info, inboxMetaEnvelope{})
 	}
 	normMark := opaqueTurnMark(turnMark)
+	allowAutoArchive := isExited || normMark != ""
 	if !isExited && normMark == "" && server != "" && pane != "" {
 		if wm, hadWM, werr := s.store.GetInboxScopeWatermark(ctx, sess.OwnerID, sess.HostID, server+"\x00"+pane); werr == nil && hadWM && wm.Seq > 0 && !isActiveInboxStatus(wm.LastStatus) {
 			normMark = "seq:" + strconv.FormatInt(wm.Seq, 10)
@@ -1218,7 +1217,7 @@ func (s *Server) syncInboxDeliveryReadFromSeen(ctx context.Context, sess *term.S
 	n, err := s.store.MarkInboxDeliveryReadByTurn(
 		ctx, sess.OwnerID, sess.HostID, server, pane,
 		normMark, strings.TrimSpace(agentSession), strings.TrimSpace(instanceID),
-		isExited, nowMs,
+		isExited, allowAutoArchive, nowMs,
 	)
 	if err == nil && n > 0 && s.events != nil {
 		s.events.BroadcastInboxStateChanged(sess.OwnerID, "mark_read", sess.HostID, pane)
@@ -1234,7 +1233,7 @@ func (s *Server) syncInboxDeliveryReadFromExitedSeen(ctx context.Context, ownerI
 	nowMs := s.store.Now().UnixMilli()
 	n, err := s.store.MarkInboxDeliveryReadByTurn(
 		ctx, ownerID, rec.HostID, rec.ServerKey, rec.PaneID,
-		"", rec.AgentSession, rec.InstanceID, true, nowMs,
+		"", rec.AgentSession, rec.InstanceID, true, true, nowMs,
 	)
 	if err == nil && n > 0 && s.events != nil {
 		s.events.BroadcastInboxStateChanged(ownerID, "mark_read", rec.HostID, rec.PaneID)
