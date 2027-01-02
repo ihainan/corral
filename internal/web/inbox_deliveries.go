@@ -739,7 +739,7 @@ func (s *Server) latestCachedConvoSummaryForAgent(sess *term.Session, ag herdrAg
 	if st.bind != nil {
 		cwd = strings.TrimSpace(st.bind.cwd)
 	}
-	allowSummary := st.parser != nil && st.reason == "" && !st.sub
+	allowSummary := st.parser != nil && st.reason == "" && !st.sub && !st.more
 	if allowSummary {
 		boundSess := strings.TrimSpace(st.sid)
 		if st.bind != nil && strings.TrimSpace(st.bind.Session) != "" {

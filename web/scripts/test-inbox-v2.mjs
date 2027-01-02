@@ -1143,7 +1143,7 @@ function makeDelivery(overrides = {}) {
   assert.match(detailSrc2, /isInboxQuickReplySessionMismatch\(\s*item\.agentSession,\s*liveBind\?\.session,\s*liveBinding\?\.row\?\.a\.session,?\s*\)/, 'InboxDetailPane must pass item.agentSession, liveBind?.session, and liveBinding?.row?.a.session')
   assert.match(detailSrc2, /isSessionMismatch \|\|\s*sendingReply/, 'submitQuickReply must reject sending on session mismatch')
 
-  // R2-P2: itemKey-stable draft preservation across async agentSession enrichment (p:X -> s:A) & fallback across ID superseding
+  // R2-P2 & R3-P2: itemKey-only draft storage (no stale p:X key left behind across agentSession enrichment) + convKey read fallback
   {
     let drafts = new Map()
     const beforeEnrich = {
@@ -1160,6 +1160,8 @@ function makeDelivery(overrides = {}) {
     const convBefore = inbox.inboxDeliveryConversationKey(beforeEnrich)
     assert.ok(convBefore.endsWith('\0p:inst-X'))
     drafts = inbox.writeInboxQuickReplyDraft(drafts, beforeEnrich.itemKey, convBefore, 'continue working on tests')
+    assert.equal(drafts.has(beforeEnrich.itemKey), true, 'draft must be stored under itemKey')
+    assert.equal(drafts.has(convBefore), false, 'R3-P2: writeInboxQuickReplyDraft must NOT leave a p:X conversationKey entry in map')
     assert.equal(inbox.readInboxQuickReplyDraft(drafts, beforeEnrich.itemKey, convBefore), 'continue working on tests')
 
     // Async EnrichActiveInboxDeliveryFromConvo enriches agentSession (p:inst-X -> s:sess-A) preserving id 901:
@@ -1170,21 +1172,27 @@ function makeDelivery(overrides = {}) {
     assert.equal(
       inbox.readInboxQuickReplyDraft(drafts, afterEnrich.itemKey, convAfter),
       'continue working on tests',
-      'R2-P2: draft keyed primarily by itemKey must survive async agentSession enrichment (p:X -> s:A)',
+      'R2-P2: draft keyed by itemKey must survive async agentSession enrichment (p:X -> s:A)',
     )
 
-    // Subsequent edit updates both itemKey and new convAfter; cross-ID supersede reads via convAfter fallback:
-    drafts = inbox.writeInboxQuickReplyDraft(drafts, afterEnrich.itemKey, convAfter, 'continue working on tests + lint')
+    // Pre-existing conversationKey entry is readable as fallback and cleaned up once written under itemKey or cleared:
+    let legacyDrafts = new Map([[convAfter, 'legacy conv draft']])
     assert.equal(
-      inbox.readInboxQuickReplyDraft(drafts, 'deliv:902', convAfter),
-      'continue working on tests + lint',
-      'R2-P2: fallback read by conversationKey preserves draft if superseded across IDs',
+      inbox.readInboxQuickReplyDraft(legacyDrafts, 'deliv:902', convAfter),
+      'legacy conv draft',
+      'readInboxQuickReplyDraft keeps conversationKey fallback when itemKey is absent',
     )
+    legacyDrafts = inbox.writeInboxQuickReplyDraft(legacyDrafts, 'deliv:902', convAfter, 'updated draft')
+    assert.equal(legacyDrafts.get('deliv:902'), 'updated draft')
+    assert.equal(legacyDrafts.has(convAfter), false, 'R3-P2: writing under itemKey deletes old conversationKey entry')
 
-    // Clearing on send removes both itemKey and conversationKey:
-    drafts = inbox.writeInboxQuickReplyDraft(drafts, afterEnrich.itemKey, convAfter, '')
-    assert.equal(inbox.readInboxQuickReplyDraft(drafts, afterEnrich.itemKey, convAfter), '')
-    assert.equal(inbox.readInboxQuickReplyDraft(drafts, 'deliv:902', convAfter), '')
+    // Clearing on send removes both itemKey and any conversationKey entry:
+    legacyDrafts = new Map([
+      ['deliv:902', 'updated draft'],
+      [convAfter, 'stale conv draft'],
+    ])
+    legacyDrafts = inbox.writeInboxQuickReplyDraft(legacyDrafts, 'deliv:902', convAfter, '')
+    assert.equal(legacyDrafts.size, 0, 'clearing removes both itemKey and conversationKey')
   }
   assert.match(wsSrc2, /readInboxQuickReplyDraft\(quickReplyDrafts, selectedItem\.itemKey, selectedConvKey\)/, 'InboxWorkspaceView must read Quick-Reply draft primarily by itemKey with convKey fallback')
   assert.match(detailSrc2, /onQuickReplyDraftChange\?\.\(item\.itemKey, '', convKey\)/, 'InboxDetailPane must clear both itemKey and convKey on send')

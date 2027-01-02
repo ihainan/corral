@@ -844,23 +844,53 @@ func (s *Store) RecordInboxDelivery(ctx context.Context, ownerID int64, in Inbox
 		rows.Close()
 
 		var matches []InboxDelivery
-		for _, row := range paneRows {
-			if sameLogicalConversation(d, row, len(paneRows)) {
-				matches = append(matches, row)
-			}
-		}
-		if normalizeDeliveryAgentSessionFilter(d.AgentSession) == "" && len(matches) > 1 {
-			distinctNonEmpty := make(map[string]struct{}, len(matches))
-			hasEmpty := false
-			for _, m := range matches {
-				if ms := normalizeDeliveryAgentSessionFilter(m.AgentSession); ms != "" {
-					distinctNonEmpty[ms] = struct{}{}
-				} else {
-					hasEmpty = true
+		if ds := normalizeDeliveryAgentSessionFilter(d.AgentSession); ds != "" {
+			var exact []InboxDelivery
+			for _, row := range paneRows {
+				if normalizeDeliveryAgentSessionFilter(row.AgentSession) == ds {
+					exact = append(exact, row)
 				}
 			}
-			if len(distinctNonEmpty) > 1 || (len(distinctNonEmpty) == 1 && hasEmpty) {
-				matches = nil
+			if len(exact) > 0 {
+				matches = exact
+			} else {
+				di := strings.TrimSpace(d.InstanceID)
+				hasConflictingInstanceSession := false
+				if di != "" {
+					for _, row := range paneRows {
+						if rs := normalizeDeliveryAgentSessionFilter(row.AgentSession); rs != "" && rs != ds && strings.TrimSpace(row.InstanceID) == di {
+							hasConflictingInstanceSession = true
+							break
+						}
+					}
+				}
+				if !hasConflictingInstanceSession {
+					for _, row := range paneRows {
+						if sameLogicalConversation(d, row, len(paneRows)) {
+							matches = append(matches, row)
+						}
+					}
+				}
+			}
+		} else {
+			for _, row := range paneRows {
+				if sameLogicalConversation(d, row, len(paneRows)) {
+					matches = append(matches, row)
+				}
+			}
+			if len(matches) > 1 {
+				distinctNonEmpty := make(map[string]struct{}, len(matches))
+				hasEmpty := false
+				for _, m := range matches {
+					if ms := normalizeDeliveryAgentSessionFilter(m.AgentSession); ms != "" {
+						distinctNonEmpty[ms] = struct{}{}
+					} else {
+						hasEmpty = true
+					}
+				}
+				if len(distinctNonEmpty) > 1 || (len(distinctNonEmpty) == 1 && hasEmpty) {
+					matches = nil
+				}
 			}
 		}
 

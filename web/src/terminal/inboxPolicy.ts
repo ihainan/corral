@@ -627,22 +627,23 @@ export function writeInboxQuickReplyDraft(
   conversationKey: string,
   text: string,
 ): ReadonlyMap<string, string> {
-  if (!itemKey && !conversationKey) return prev
+  const targetKey = itemKey || conversationKey
+  if (!targetKey) return prev
+  const staleConvKey = conversationKey && conversationKey !== targetKey ? conversationKey : ''
   if (!text) {
-    const hasItem = Boolean(itemKey && prev.has(itemKey))
-    const hasConv = Boolean(conversationKey && prev.has(conversationKey))
-    if (!hasItem && !hasConv) return prev
+    const hasTarget = prev.has(targetKey)
+    const hasConv = Boolean(staleConvKey && prev.has(staleConvKey))
+    if (!hasTarget && !hasConv) return prev
     const next = new Map(prev)
-    if (itemKey) next.delete(itemKey)
-    if (conversationKey) next.delete(conversationKey)
+    next.delete(targetKey)
+    if (staleConvKey) next.delete(staleConvKey)
     return next
   }
-  const sameItem = !itemKey || prev.get(itemKey) === text
-  const sameConv = !conversationKey || conversationKey === itemKey || prev.get(conversationKey) === text
-  if (sameItem && sameConv) return prev
+  const hasStaleConv = Boolean(staleConvKey && prev.has(staleConvKey))
+  if (prev.get(targetKey) === text && !hasStaleConv) return prev
   const next = new Map(prev)
-  if (itemKey) next.set(itemKey, text)
-  if (conversationKey && conversationKey !== itemKey) next.set(conversationKey, text)
+  next.set(targetKey, text)
+  if (staleConvKey) next.delete(staleConvKey)
   return next
 }
 

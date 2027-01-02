@@ -3144,4 +3144,28 @@ func TestInboxV3ApiConversationPostUnlockEnrichment(t *testing.T) {
 	}) {
 		t.Fatal("hasTrailingUserEntry must return false when the latest non-gone entry is assistant")
 	}
+
+	// 9. Sub-case (h): latestCachedConvoSummaryForAgent MUST skip paginated partial cache (st.more == true).
+	stMore.mu.Lock()
+	stMore.more = true
+	stMore.grewAt = time.UnixMilli(nowMs + 60_000)
+	stMore.mu.Unlock()
+	if sum, _ := h.srv.latestCachedConvoSummaryForAgent(sess, herdrAgent{
+		PaneID: morePane, Agent: "claude", Status: herdr.StatusDone, Session: "sess-more-1", Since: nowMs + 60_000,
+	}, true); sum != "" {
+		t.Fatalf("paginated partial cache (st.more=true) MUST NOT return cached summary, got %q", sum)
+	}
+	if sum, _ := h.srv.latestCachedConvoSummaryForAgent(sess, herdrAgent{
+		PaneID: morePane, Agent: "claude", Status: herdr.StatusDone, Session: "sess-more-1", Since: nowMs + 60_000,
+	}, false); sum != "" {
+		t.Fatalf("paginated partial cache (st.more=true, non-strict) MUST NOT return cached summary, got %q", sum)
+	}
+	stMore.mu.Lock()
+	stMore.more = false
+	stMore.mu.Unlock()
+	if sum, _ := h.srv.latestCachedConvoSummaryForAgent(sess, herdrAgent{
+		PaneID: morePane, Agent: "claude", Status: herdr.StatusDone, Session: "sess-more-1", Since: nowMs + 60_000,
+	}, true); sum == "" {
+		t.Fatal("complete cache (st.more=false) should return cached summary")
+	}
 }

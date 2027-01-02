@@ -632,6 +632,30 @@ func TestInboxV3NoWildcardCrossSessionDeletion(t *testing.T) {
 	if len(byIDRes) != 3 {
 		t.Fatalf("all 3 rows (sess-res-A, sess-res-B, empty) must survive, got %+v", byIDRes)
 	}
+
+	// 4. R3 #1: Follow-up A -> B -> empty -> A on shared instance_id MUST supersede exact
+	//    Session A (rResA.ID) instead of mixing in or overwriting rResEmpty!
+	rResA2, err := st.RecordInboxDelivery(ctx, uid, InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00" + paneResume, EventKey: "ev-res-a2",
+		Status: "done", AllowBaselineCreate: true, NowMs: base + 4000,
+		Delivery: InboxDelivery{Server: srv, Pane: paneResume, TurnMark: "tm1:ra2", AgentSession: "sess-res-A", InstanceID: "inst-shared", Summary: "A turn 2", OutcomeKind: InboxOutcomeDone, CreatedAt: base + 4000},
+	})
+	if err != nil || !rResA2.Created || rResA2.ID != rResA.ID {
+		t.Fatalf("exact Session A turn 2 MUST supersede rResA (%d) directly, got %+v err=%v", rResA.ID, rResA2, err)
+	}
+	// And a brand-new Session C sharing inst-shared MUST NOT claim rResEmpty while Session A/B exist!
+	rResC, err := st.RecordInboxDelivery(ctx, uid, InboxDeliveryRecordInput{
+		HostID: hostID, ScopeKey: srv + "\x00" + paneResume, EventKey: "ev-res-c1",
+		Status: "done", AllowBaselineCreate: true, NowMs: base + 5000,
+		Delivery: InboxDelivery{Server: srv, Pane: paneResume, TurnMark: "tm1:rc1", AgentSession: "sess-res-C", InstanceID: "inst-shared", Summary: "C turn 1", OutcomeKind: InboxOutcomeDone, CreatedAt: base + 5000},
+	})
+	if err != nil || !rResC.Created || rResC.ID == rResEmpty.ID || rResC.ID == rResA.ID || rResC.ID == rResB.ID {
+		t.Fatalf("new Session C with conflicting shared instance_id MUST NOT claim empty row, got %+v err=%v", rResC, err)
+	}
+	byIDRes4, _ := st.GetUserInboxDeliveriesByIDs(ctx, uid, []int64{rResA.ID, rResB.ID, rResEmpty.ID, rResC.ID})
+	if len(byIDRes4) != 4 || byIDRes4[rResA.ID].Summary != "A turn 2" || byIDRes4[rResEmpty.ID].AgentSession != "" {
+		t.Fatalf("expected all 4 rows intact with A superseded in place and empty row untouched, got %+v", byIDRes4)
+	}
 }
 
 func TestInboxV3ExactEventKeySeverityUpgradeWakesSnoozed(t *testing.T) {
