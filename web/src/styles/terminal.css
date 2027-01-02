@@ -15218,6 +15218,7 @@ html.kb-open .new-agent-mascot-wrap {
   color: var(--term-fg);
   font-size: var(--fs-note);
   line-height: var(--lh-note);
+  text-overflow: ellipsis;
   box-sizing: border-box;
 }
 .inbox-ws-search-input:focus-visible {
@@ -15796,16 +15797,24 @@ html.kb-open .new-agent-mascot-wrap {
   gap: 8px;
 }
 .inbox-detail-back {
-  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 4px 8px;
+  width: auto;
+  min-width: max-content;
+  height: 28px;
+  padding: 0 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
   border-radius: var(--r-sm);
   color: var(--term-fg-2);
   font-size: var(--fs-note);
   line-height: var(--lh-note);
   font-weight: 500;
+}
+.inbox-detail-back-text {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .inbox-detail-back:hover {
   background: var(--term-hover);
@@ -16125,6 +16134,20 @@ html.kb-open .new-agent-mascot-wrap {
   }
   .agents-list.agents-phone .inbox-ws-scroll {
     padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+/* Narrow phone detail header: collapse back button text to compact 32x32 hit target */
+@media (max-width: 559.98px) {
+  .inbox-detail-back {
+    width: 32px;
+    min-width: 32px;
+    height: 32px;
+    padding: 0;
+    justify-content: center;
+  }
+  .inbox-detail-back-text {
+    display: none;
   }
 }
 

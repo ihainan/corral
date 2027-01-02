@@ -1248,6 +1248,9 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
   const pendingEmpty = filteredAsks.length === 0 && filteredPendingDeliveries.length === 0
   const recentEmpty = filteredRecentDeliveries.length === 0
   const hasSearchOrFilter = query.trim().length > 0 || (tab === 'pending' && filter !== 'all')
+  const searchPlaceholderText = isPhone
+    ? t('inbox.searchPlaceholder').replace(/\s*[（(]\s*\/\s*[)）]\s*$/, '')
+    : t('inbox.searchPlaceholder')
 
   const listPane = (
     <div
@@ -1305,8 +1308,8 @@ export const InboxWorkspaceView = memo(function InboxWorkspaceView({
             type="search"
             className="inbox-ws-search-input"
             value={query}
-            placeholder={t('inbox.searchPlaceholder')}
-            aria-label={t('inbox.searchPlaceholder')}
+            placeholder={searchPlaceholderText}
+            aria-label={searchPlaceholderText}
             onChange={(e) => setQuery(e.target.value)}
           />
           {query && (

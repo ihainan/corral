@@ -595,6 +595,33 @@ function makeDelivery(overrides = {}) {
     /\.inbox-detail-live-body\s*>\s*\.convo\s*\{[^}]*position:\s*relative;[^}]*inset:\s*auto;[^}]*z-index:\s*1;/,
     '.inbox-detail-live-body > .convo must override absolute inset: 0 so it never covers .inbox-ws-list or .inbox-detail-head',
   )
+  // Narrow-screen visual polish guards: back button never mixes .icon-btn (no vertical single-char stack)
+  // and phone search placeholder strips desktop "( / )" shortcut hint.
+  assert.equal(
+    detailSrc.includes('icon-btn inbox-detail-back'),
+    false,
+    'InboxDetailPane .inbox-detail-back must not mix .icon-btn fixed square width',
+  )
+  assert.match(
+    detailSrc,
+    /className="btn btn-sm btn-ghost inbox-detail-back"/,
+    'InboxDetailPane .inbox-detail-back must use btn btn-sm btn-ghost',
+  )
+  assert.match(
+    termCss,
+    /\.inbox-detail-back\s*\{[^}]*flex-shrink:\s*0;[^}]*white-space:\s*nowrap;/,
+    '.inbox-detail-back must enforce flex-shrink: 0 and white-space: nowrap',
+  )
+  assert.match(
+    termCss,
+    /\.inbox-ws-search-input\s*\{[^}]*text-overflow:\s*ellipsis;/,
+    '.inbox-ws-search-input must declare text-overflow: ellipsis',
+  )
+  assert.match(
+    wsSrc,
+    /isPhone\s*\?\s*t\('inbox\.searchPlaceholder'\)\.replace\(/,
+    'InboxWorkspaceView must strip desktop ( / ) shortcut hint from search placeholder on phone',
+  )
 
   // P0 Isolation & P0-01 double-lock: InboxDetailPane must NEVER mount AgentChat, Composer, or delivery approval cards
   assert.equal(detailSrc.includes('<AgentChat'), false, 'InboxDetailPane must NEVER mount <AgentChat>')

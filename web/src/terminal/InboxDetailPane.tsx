@@ -735,7 +735,7 @@ export const InboxDetailPane = memo(function InboxDetailPane({
           {showBack && onBack && (
             <button
               type="button"
-              className="icon-btn inbox-detail-back"
+              className="btn btn-sm btn-ghost inbox-detail-back"
               onClick={onBack}
               aria-label={backLabel || t('inbox.backToQueue')}
               title={backLabel || t('inbox.backToQueue')}
