@@ -1145,7 +1145,7 @@ func TestReview1_9_SharedHostScanBackfillsAllProbersAndSubagentOpenValidatesMain
 
 	// 9b. serveSubagentFromRoot refuses when stale mainSID is NOT in the pane's
 	//     current alias set (must not open or append new occupant's directory).
-	s2.Persistence = "herdr"
+	s2.SetPersistence("herdr")
 	// Replace pane w1:p2 occupant with a brand-new process (sidNew).
 	srv.herdrSocks.setLocatedProc(s2.ID, "w1:p2", 999, 1111, "claude", sidNew, "/home/user/.claude/projects/-w/"+sidNew+".jsonl", "term-2", time.Now().Add(time.Second))
 	rec := httptest.NewRecorder()

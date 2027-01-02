@@ -705,8 +705,8 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 	}
 	if kind == "claude" {
 		how.claudeVersion = s.claudeVersionForStart(ctx, sess)
-		if s.corrald != nil {
-			if tgt, ok := s.corrald.PermissionHookTargetForHost(sess.OwnerID, sess.HostID); ok {
+		if mgr := s.CorraldManager(); mgr != nil {
+			if tgt, ok := mgr.PermissionHookTargetForHost(sess.OwnerID, sess.HostID); ok {
 				how.permHookBin = tgt.BinPath
 				how.permHookSocket = tgt.SocketPath
 				how.permHookSubagent = tgt.SupportsSubagent
@@ -715,14 +715,16 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 				}
 			}
 		}
-	} else if kind == "devin" && s.corrald != nil {
-		if admitted, liveVer, liveBin, cfgHash := s.probeLiveDevinForLaunch(ctx, sess.OwnerID, sess.HostID, sess.Client()); admitted {
-			if tgt, ok := s.corrald.PermissionHookTargetForHost(sess.OwnerID, sess.HostID); ok && tgt.SupportsDevin {
-				how.permHookBin = tgt.BinPath
-				how.permHookSocket = tgt.SocketPath
-				how.devinLiveVersion = liveVer
-				how.devinLiveBin = liveBin
-				how.devinConfigHash = cfgHash
+	} else if kind == "devin" {
+		if mgr := s.CorraldManager(); mgr != nil {
+			if admitted, liveVer, liveBin, cfgHash := s.probeLiveDevinForLaunch(ctx, sess.OwnerID, sess.HostID, sess.Client()); admitted {
+				if tgt, ok := mgr.PermissionHookTargetForHost(sess.OwnerID, sess.HostID); ok && tgt.SupportsDevin {
+					how.permHookBin = tgt.BinPath
+					how.permHookSocket = tgt.SocketPath
+					how.devinLiveVersion = liveVer
+					how.devinLiveBin = liveBin
+					how.devinConfigHash = cfgHash
+				}
 			}
 		}
 	}

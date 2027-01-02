@@ -1579,7 +1579,7 @@ func TestApiConversationSubagentBgCLI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("terms.Get: %v", err)
 	}
-	sess.Persistence = "herdr"
+	sess.SetPersistence("herdr")
 
 	const (
 		agySID      = "66666666-7777-4888-8999-aaaaaaaaaaa1"

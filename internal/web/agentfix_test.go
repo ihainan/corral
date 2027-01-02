@@ -1219,7 +1219,7 @@ func TestRound5Item1_CodexUncertainBindingDoesNotSuppressDone(t *testing.T) {
 	h := newHarness(t)
 	h.srv.doneSettleDelay = 20 * time.Millisecond
 	sess := newTestTermSession(t, 1, 1, "herdr", sshClient)
-	sess.Persistence = "herdr"
+	sess.SetPersistence("herdr")
 	h.srv.herdrSocks.set(sess.ID, "/tmp/test-herdr.sock")
 	pane := herdr.Pane{ID: "w1:p1", Agent: "codex", Title: "demo", AgentStatus: herdr.StatusDone}
 
@@ -1396,7 +1396,7 @@ c.commit()
 	h := newHarness(t)
 	h.srv.doneSettleDelay = 20 * time.Millisecond
 	sess := newTestTermSession(t, 1, 1, "herdr", sshClient)
-	sess.Persistence = "herdr"
+	sess.SetPersistence("herdr")
 	stDv := h.srv.convos.get(sess.ID + "\x00w1:p1")
 	stDv.agent = "devin"
 	stDv.sid = "s-broken-sf"
@@ -1716,7 +1716,7 @@ func TestRound6_Review5CachedFreshDoesNotSwallowFirstCompletion(t *testing.T) {
 	h := newHarness(t)
 	h.srv.doneSettleDelay = 20 * time.Millisecond
 	sess := newTestTermSession(t, 1, 1, "herdr", sshClient)
-	sess.Persistence = "herdr"
+	sess.SetPersistence("herdr")
 	host := &store.Host{ID: 1, Name: "devbox"}
 	rs := newSeenRounds(nil, nil)
 	h.srv.herdrSocks.set(sess.ID, "/tmp/test-herdr.sock")
@@ -1846,7 +1846,7 @@ func TestRound6_Review5UnknownRoundConversationReadDoesNotPolluteNewRound(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = "herdr"
+	sess.SetPersistence("herdr")
 
 	d := convo.NewDevin()
 	st := h.srv.convos.get(sess.ID + "\x00w1:p1")
@@ -2014,7 +2014,7 @@ c.commit()
 	h := newHarness(t)
 	h.srv.doneSettleDelay = 20 * time.Millisecond
 	sess := newTestTermSession(t, 1, 1, "herdr", sshClient)
-	sess.Persistence = "herdr"
+	sess.SetPersistence("herdr")
 	host := &store.Host{ID: 1, Name: "devbox"}
 	rs := newSeenRounds(nil, nil)
 	h.srv.herdrSocks.set(sess.ID, "/tmp/test-herdr.sock")
@@ -2303,7 +2303,7 @@ func TestRound7Item4_DevinConversationNoneDoesNotPromoteCachedCancel(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = "herdr"
+	sess.SetPersistence("herdr")
 
 	d := convo.NewDevin()
 	d.Feed([]byte("{\"k\":\"u\",\"n\":1,\"id\":\"old-u1\",\"c\":\"old task\"}\n{\"k\":\"int\",\"n\":3,\"id\":\"old-int1\"}\n"))
@@ -2379,7 +2379,7 @@ func TestRound7Item6_CodexTruncated64KiBTailMarksInterruptIncomplete(t *testing.
 	h := newHarness(t)
 	h.srv.doneSettleDelay = 20 * time.Millisecond
 	sess := newTestTermSession(t, 1, 1, "herdr", sshClient)
-	sess.Persistence = "herdr"
+	sess.SetPersistence("herdr")
 	rs := newSeenRounds(nil, nil)
 	h.srv.herdrSocks.set(sess.ID, "/tmp/test-herdr.sock")
 	h.srv.herdrSocks.setRounds(sess.ID, rs)
@@ -2441,7 +2441,7 @@ c.commit()
 	h := newHarness(t)
 	h.srv.doneSettleDelay = 20 * time.Millisecond
 	sess := newTestTermSession(t, 1, 1, "herdr", sshClient)
-	sess.Persistence = "herdr"
+	sess.SetPersistence("herdr")
 	rs := newSeenRounds(nil, nil)
 	h.srv.herdrSocks.setRounds(sess.ID, rs)
 	stDv := h.srv.convos.get(sess.ID + "\x00w1:p1")

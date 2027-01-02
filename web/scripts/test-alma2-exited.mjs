@@ -258,6 +258,11 @@ async function runFlagOffBrowserChecks(bin) {
     appServer = http.createServer((req, res) => {
       const url = new URL(req.url || '/', 'http://127.0.0.1')
       const p = url.pathname
+      if (p === '/__test_blank') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.end('<!doctype html><meta charset="utf-8"><title>blank</title>')
+        return
+      }
       if (p.startsWith('/api/')) {
         if (p.startsWith('/api/exited-agents')) {
           exitedRequests.push(`${req.method} ${p}`)
@@ -438,7 +443,7 @@ async function runFlagOffBrowserChecks(bin) {
       await send('Page.navigate', { url: 'about:blank' })
       await new Promise((r) => setTimeout(r, 80))
       paneExitedStatus = 'done'
-      await send('Page.navigate', { url: `${baseUrl}/hosts` })
+      await send('Page.navigate', { url: `${baseUrl}/__test_blank` })
       await waitFor(`document.readyState === 'complete'`, `${label} origin load`)
       await evalJson(`localStorage.clear(); sessionStorage.clear()`)
       convoRequests.length = 0
@@ -522,7 +527,7 @@ async function runFlagOffBrowserChecks(bin) {
     await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
     await send('Page.navigate', { url: 'about:blank' })
     await new Promise((r) => setTimeout(r, 80))
-    await send('Page.navigate', { url: `${baseUrl}/hosts` })
+    await send('Page.navigate', { url: `${baseUrl}/__test_blank` })
     await waitFor(`document.readyState === 'complete'`, 'N2 origin load')
     await evalJson(`localStorage.clear(); sessionStorage.clear()`)
     convoRequests.length = 0
@@ -902,6 +907,11 @@ async function runR38BrowserChecks(bin) {
     appServer = http.createServer((req, res) => {
       const url = new URL(req.url || '/', 'http://127.0.0.1')
       const p = url.pathname
+      if (p === '/__test_blank') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.end('<!doctype html><meta charset="utf-8"><title>blank</title>')
+        return
+      }
       if (p.startsWith('/api/')) {
         if (p === '/api/exited-agents') {
           const payload = makeExitedAgents()
@@ -1048,11 +1058,22 @@ async function runR38BrowserChecks(bin) {
       await send('Emulation.setDeviceMetricsOverride', { width: vw, height: vh, deviceScaleFactor: 1, mobile: false })
       await send('Page.navigate', { url: 'about:blank' })
       await new Promise((r) => setTimeout(r, 80))
-      await send('Page.navigate', { url: `${baseUrl}/hosts` })
+      await send('Page.navigate', { url: `${baseUrl}/__test_blank` })
       await waitFor(`document.readyState === 'complete'`, `${label} r38a origin`)
       await evalJson(`localStorage.clear(); sessionStorage.clear()`)
 
       await send('Page.navigate', { url: `${baseUrl}/agents` })
+      await waitFor(
+        `!!document.querySelector('[data-group="convo.group.exited"]') || (document.body?.innerText || '').includes('Old Crashed Run') || !!document.querySelector('[aria-label="Open the list"]') || [...document.querySelectorAll('button')].some((b) => (b.textContent || '').includes('Open the list'))`,
+        `${label} r38a agents booted`,
+      )
+      await evalJson(`(() => {
+        if (!document.querySelector('[data-group="convo.group.exited"]') && !(document.body?.innerText || '').includes('Old Crashed Run')) {
+          const btn = document.querySelector('[aria-label="Open the list"]') || [...document.querySelectorAll('button')].find((b) => (b.textContent || '').includes('Open the list'));
+          if (btn) btn.click();
+          else window.dispatchEvent(new CustomEvent('corral:wb-side-drawer'));
+        }
+      })()`)
       await waitFor(
         `(document.body?.innerText || '').includes('Old Crashed Run') || !!document.querySelector('[data-group="convo.group.exited"]')`,
         `${label} r38a sole exited loaded`,
@@ -1078,8 +1099,13 @@ async function runR38BrowserChecks(bin) {
       // Now a new live agent starts in the EXACT same pane w1:p1!
       mode = 'r38_live_plus_exited'
       convoRequests.length = 0
-      // Nudge the shared sessions poller via window focus + wait for the new live row to appear in sidebar.
-      await evalJson(`window.dispatchEvent(new Event('focus'))`)
+      // Nudge the shared sessions poller via window focus + open drawer if sidebar is undocked so the new live row renders.
+      await evalJson(`(() => {
+        window.dispatchEvent(new Event('focus'));
+        if (!document.querySelector('.convo-side')) {
+          window.dispatchEvent(new CustomEvent('corral:wb-side-drawer'));
+        }
+      })()`)
       await waitFor(`(document.body?.innerText || '').includes('Fresh Live Replacement')`, `${label} r38a new live agent polled`)
       await new Promise((r) => setTimeout(r, 400))
 
@@ -1113,7 +1139,7 @@ async function runR38BrowserChecks(bin) {
       await send('Emulation.setDeviceMetricsOverride', { width: vw, height: vh, deviceScaleFactor: 1, mobile: vw <= 500 })
       await send('Page.navigate', { url: 'about:blank' })
       await new Promise((r) => setTimeout(r, 80))
-      await send('Page.navigate', { url: `${baseUrl}/hosts` })
+      await send('Page.navigate', { url: `${baseUrl}/__test_blank` })
       await waitFor(`document.readyState === 'complete'`, `${label} r38b origin`)
       await evalJson(`localStorage.clear(); sessionStorage.clear()`)
 
@@ -1145,7 +1171,7 @@ async function runR38BrowserChecks(bin) {
       await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
       await send('Page.navigate', { url: 'about:blank' })
       await new Promise((r) => setTimeout(r, 80))
-      await send('Page.navigate', { url: `${baseUrl}/hosts` })
+      await send('Page.navigate', { url: `${baseUrl}/__test_blank` })
       await waitFor(`document.readyState === 'complete'`, 'r17 origin')
       await evalJson(`(() => {
         localStorage.clear();

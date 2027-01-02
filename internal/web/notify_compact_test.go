@@ -569,7 +569,7 @@ func TestNotifyCompactTmuxLiveRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start session: %v", err)
 	}
-	sess.Persistence = store.PersistTmux
+	sess.SetPersistence(store.PersistTmux)
 	host := &store.Host{ID: 1, Name: "box1"}
 	tracker := newTmuxSessionTracker()
 	w := &tmuxHostWatcher{
@@ -1385,7 +1385,7 @@ func TestCompactCodex5_CompactFailureDedupAcrossTurnDurationAndTmuxParity(t *tes
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	tmuxSess.Persistence = store.PersistTmux
+	tmuxSess.SetPersistence(store.PersistTmux)
 	tmuxHost := &store.Host{ID: 2, Name: "box2"}
 	tracker := newTmuxSessionTracker()
 	w := &tmuxHostWatcher{
@@ -1470,7 +1470,7 @@ func TestCompactCodex6_TmuxNoNotifierAndPrefsDisabledStillSuppressToIdle(t *test
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	sess.Persistence = store.PersistTmux
+	sess.SetPersistence(store.PersistTmux)
 	host := &store.Host{ID: 3, Name: "box3"}
 	tracker := newTmuxSessionTracker()
 	w := &tmuxHostWatcher{
@@ -1600,7 +1600,7 @@ func TestCompactCodex7_TmuxStaleRoundDoesNotConsumeDedupMarker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	sess.Persistence = store.PersistTmux
+	sess.SetPersistence(store.PersistTmux)
 	host := &store.Host{ID: 4, Name: "box4"}
 	tracker := newTmuxSessionTracker()
 	w := &tmuxHostWatcher{
@@ -1810,7 +1810,7 @@ func TestCompactR2Item1_NoBaselineNeverSuppressesHerdrAndTmux(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	tmuxSess.Persistence = store.PersistTmux
+	tmuxSess.SetPersistence(store.PersistTmux)
 	tmuxHost := &store.Host{ID: 11, Name: "box11"}
 	tracker := newTmuxSessionTracker()
 	w := &tmuxHostWatcher{
@@ -1993,7 +1993,7 @@ func TestCompactR2Item2_RealActivityAfterCompactFailClearsPendingFail(t *testing
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	tmuxSess.Persistence = store.PersistTmux
+	tmuxSess.SetPersistence(store.PersistTmux)
 	tmuxHost := &store.Host{ID: 12, Name: "box12"}
 	tracker := newTmuxSessionTracker()
 	w := &tmuxHostWatcher{
@@ -2188,7 +2188,7 @@ func TestCompactR2Item3_ConsecutiveManualCompacts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	tmuxSess.Persistence = store.PersistTmux
+	tmuxSess.SetPersistence(store.PersistTmux)
 	tmuxHost := &store.Host{ID: 13, Name: "box13"}
 	tracker := newTmuxSessionTracker()
 	w := &tmuxHostWatcher{

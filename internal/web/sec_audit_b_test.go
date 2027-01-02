@@ -97,7 +97,7 @@ func TestClaudeScreenReplyRefusesInstanceIDFallbackWhenSemUnavailable(t *testing
 	})
 
 	sess := env.sess
-	sess.Persistence = "tmux"
+	sess.SetPersistence("tmux")
 	sess.TmuxSession = "s1"
 	sess.SetTmuxIdentity("$0", "99", "")
 	env.srv.cfg = &config.Config{}
@@ -157,9 +157,9 @@ func TestClaudeScreenReplyRefusesInstanceIDFallbackWhenSemUnavailable(t *testing
 		toolInput:      json.RawMessage(`{"command":"` + cmd + `"}`),
 		logPath:        "/tmp/fake-b21.jsonl",
 	})
-	savedCorrald := env.srv.corrald
-	env.srv.corrald = nil
-	defer func() { env.srv.corrald = savedCorrald }()
+	savedCorrald := env.srv.CorraldManager()
+	env.srv.setCorraldManager(nil)
+	defer func() { env.srv.setCorraldManager(savedCorrald) }()
 
 	logMu.Lock()
 	logJSONL = `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_b21_newer","name":"Bash","input":{"command":"` + cmd + `"}}]}}` + "\n"
@@ -721,7 +721,7 @@ func TestClaudeFallbackRefusesToolTypeMismatchWithoutSemGate(t *testing.T) {
 	var sshSendCalls atomic.Int32
 	env := newFakeGatedEnv(t, func(conn net.Conn, req proto.Request) {})
 	// Disable corrald completely so we exercise the SSH / legacy fallback path.
-	env.srv.corrald = nil
+	env.srv.setCorraldManager(nil)
 	env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
 		return func(ch ssh.Channel) {
 			defer ch.Close()
@@ -742,7 +742,7 @@ func TestClaudeFallbackRefusesToolTypeMismatchWithoutSemGate(t *testing.T) {
 	})
 
 	sess := env.sess
-	sess.Persistence = "tmux"
+	sess.SetPersistence("tmux")
 	sess.TmuxSession = "s1"
 	sess.SetTmuxIdentity("$0", "99", "")
 	env.srv.cfg = &config.Config{}
@@ -869,7 +869,7 @@ func TestClaudeTextReplyWithInstanceIDUsesSemanticGate(t *testing.T) {
 	})
 
 	sess := env.sess
-	sess.Persistence = "tmux"
+	sess.SetPersistence("tmux")
 	sess.TmuxSession = "s1"
 	sess.SetTmuxIdentity("$0", "99", "")
 	env.srv.cfg = &config.Config{}

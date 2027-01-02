@@ -599,7 +599,7 @@ func TestAdminSecurityPolicyCascadePreviewAndDisconnect(t *testing.T) {
 
 func TestHostKeyChangeFreezesCorraldByDefault(t *testing.T) {
 	h := newHarness(t)
-	h.srv.corrald.SetDist(makeFakeCorraldDist())
+	h.srv.CorraldManager().SetDist(makeFakeCorraldDist())
 	alice := h.member(h.admin(), "alice")
 	uid := h.userID(alice)
 	srv := h.sshServer(t.TempDir())

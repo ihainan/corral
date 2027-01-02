@@ -481,7 +481,7 @@ func TestPiRealPathPinningSymlinksAndAliasedHome(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = "tmux"
+	sess.SetPersistence("tmux")
 
 	encodeCwd := func(cwd string) string {
 		s := strings.TrimPrefix(cwd, "/")
@@ -621,7 +621,7 @@ func TestPiMultiChunkBranchReloadReplacesBrowserEntries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = "tmux"
+	sess.SetPersistence("tmux")
 
 	sid := "11111111-1111-7111-8111-111111111111"
 	log := filepath.Join(e.root, "2026-12-01T10-00-00-000Z_"+sid+".jsonl")
@@ -830,7 +830,7 @@ func TestPiMultiChunkEvictionSetsTrimmedAndOlderCut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = "tmux"
+	sess.SetPersistence("tmux")
 
 	sid := "11111111-1111-7111-8111-111111111111"
 	log := filepath.Join(e.root, "2026-12-01T10-00-00-000Z_"+sid+".jsonl")
@@ -948,7 +948,7 @@ func TestPiReadOlderPropagatesTrimmedAndOlderCut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = "tmux"
+	sess.SetPersistence("tmux")
 
 	// Review scenario: root message + 50,000 chained hidden custom nodes + 75 x ~60,000-byte
 	// messages (> 4 MiB tail so initial readConvo reads the tail, then readOlder reads the

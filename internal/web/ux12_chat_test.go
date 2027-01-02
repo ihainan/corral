@@ -430,7 +430,7 @@ func TestUX12CodexQueueIfBusy(t *testing.T) {
 			}
 			return sshExecReply(locateOut, 0)
 		})
-		env.sess.Persistence = "tmux"
+		env.sess.SetPersistence("tmux")
 		env.sess.TmuxSession = "s1"
 		env.sess.SetTmuxIdentity("$0", "99", "")
 		env.srv.cfg = &config.Config{}

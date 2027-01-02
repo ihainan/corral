@@ -268,8 +268,8 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 				}
 				if rs.State() == term.StateReconnecting {
 					s.retryReconnectNow(u.ID, h.ID)
-				} else if s.corrald != nil && rs.Client() != nil {
-					s.corrald.MaybeRetryPendingCleanup(u.ID, h.ID, u.Username, rs.Client())
+				} else if mgr := s.CorraldManager(); mgr != nil && rs.Client() != nil {
+					mgr.MaybeRetryPendingCleanup(u.ID, h.ID, u.Username, rs.Client())
 				}
 				// Marked as reused: a client that gave up on this open must
 				// not close it, as other devices may be using it.
@@ -922,8 +922,8 @@ func (s *Server) startTermSession(ctx context.Context, res *term.Reservation, u 
 func (s *Server) applyHostKeyRotation(ctx context.Context, ownerID, hostID int64, newFingerprint string, keepCorrald bool) {
 	// Carry over corrald authorization on confirmed key rotation unless the user opted out.
 	_ = s.store.UpdateCorraldFingerprint(ctx, hostID, newFingerprint, keepCorrald)
-	if s.corrald != nil {
-		s.corrald.DetachHost(hostID)
+	if mgr := s.CorraldManager(); mgr != nil {
+		mgr.DetachHost(hostID)
 	}
 	// Another machine key: nothing connected under the old one is reused.
 	_ = s.store.BumpConnVersion(ctx, ownerID, hostID)

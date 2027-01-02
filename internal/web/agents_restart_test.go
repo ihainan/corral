@@ -147,7 +147,7 @@ func TestRestartHerdrAgentInPlaceAndExitSuppression(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = store.PersistHerdr
+	sess.SetPersistence(store.PersistHerdr)
 
 	const sid = "7741b9ca-3d5d-448a-8418-1a8464f064bf"
 	const sock = "/tmp/herdr-unit.sock"
@@ -335,7 +335,7 @@ func TestRestartTmuxAgentInPlace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = store.PersistTmux
+	sess.SetPersistence(store.PersistTmux)
 	sess.SetTmuxSession("work")
 	sess.SetTmuxSessionID("$3")
 
@@ -446,7 +446,7 @@ func TestRestartHerdrIdentityVerificationAndDevinHookEnv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = store.PersistHerdr
+	sess.SetPersistence(store.PersistHerdr)
 	h.srv.herdrSocks.set(sessID, "/tmp/herdr-id.sock")
 
 	const liveSID = "7741b9ca-3d5d-448a-8418-1a8464f064bf"
@@ -1050,7 +1050,7 @@ func TestRestartPreservesLiveModelEffortModeAndFgProcAttribution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = store.PersistHerdr
+	sess.SetPersistence(store.PersistHerdr)
 
 	const sock = "/tmp/herdr-live-flags.sock"
 	h.srv.herdrSocks.set(sessID, sock)
@@ -1342,10 +1342,10 @@ func TestRestartPreservesLiveModelEffortModeAndFgProcAttribution(t *testing.T) {
 	// 4c. tmux restart path also applies live runtime model/effort overrides for codex.
 	t.Run("TmuxRestartAppliesLiveRuntimeOverrides", func(t *testing.T) {
 		const sid = "11111111-2222-4333-8444-5555555555c3"
-		sess.Persistence = store.PersistTmux
+		sess.SetPersistence(store.PersistTmux)
 		sess.SetTmuxSession("work-live")
 		sess.SetTmuxSessionID("$9")
-		t.Cleanup(func() { sess.Persistence = store.PersistHerdr })
+		t.Cleanup(func() { sess.SetPersistence(store.PersistHerdr) })
 
 		xp := convo.NewCodex()
 		xp.Feed([]byte(

@@ -1034,8 +1034,8 @@ func (s *Server) inspectAgySessionBusyState(ctx context.Context, sess *term.Sess
 	}
 
 	if sess.CurrentPersistence() == persistACP && sid != "" {
-		if s.corrald != nil {
-			if snap, err := s.corrald.AgyACPGet(ctx, sess.OwnerID, sess.HostID, sid); err == nil && snap != nil {
+		if mgr := s.CorraldManager(); mgr != nil {
+			if snap, err := mgr.AgyACPGet(ctx, sess.OwnerID, sess.HostID, sid); err == nil && snap != nil {
 				if snap.Phase == "streaming" || snap.Phase == "draining" {
 					turnActive = true
 				}
@@ -1473,8 +1473,8 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 		if ops == nil {
 			how.claudeVersion = s.claudeVersionForStart(ctx, sess)
 		}
-		if s.corrald != nil {
-			if tgt, ok := s.corrald.PermissionHookTargetForHost(sess.OwnerID, sess.HostID); ok {
+		if mgr := s.CorraldManager(); mgr != nil {
+			if tgt, ok := mgr.PermissionHookTargetForHost(sess.OwnerID, sess.HostID); ok {
 				how.permHookBin = tgt.BinPath
 				how.permHookSocket = tgt.SocketPath
 				how.permHookSubagent = tgt.SupportsSubagent
@@ -1495,22 +1495,24 @@ func (s *Server) restartHerdrAgent(ctx context.Context, w http.ResponseWriter, r
 	} else if kind == "devin" && ops != nil && ops.devinHookToken != "" && ops.devinHookSocket != "" {
 		how.permHookLaunch = ops.devinHookToken
 		how.permHookSocket = ops.devinHookSocket
-	} else if kind == "devin" && s.corrald != nil && ops == nil {
-		if admitted, liveVer, liveBin, cfgHash := s.probeLiveDevinForLaunch(ctx, sess.OwnerID, sess.HostID, sess.Client()); admitted {
-			if tgt, ok := s.corrald.PermissionHookTargetForHost(sess.OwnerID, sess.HostID); ok && tgt.SupportsDevin {
-				how.permHookBin = tgt.BinPath
-				how.permHookSocket = tgt.SocketPath
-				how.devinLiveVersion = liveVer
-				how.devinLiveBin = liveBin
-				how.devinConfigHash = cfgHash
-				if tok, terr := s.permHooks.mintLaunchToken(permLaunchTarget{
-					OwnerID:        sess.OwnerID,
-					HostID:         sess.HostID,
-					HerdrSocket:    socket,
-					HerdrWorkspace: targetPane.WorkspaceID,
-					Pane:           pane,
-				}); terr == nil {
-					how.permHookLaunch = tok
+	} else if kind == "devin" && ops == nil {
+		if mgr := s.CorraldManager(); mgr != nil {
+			if admitted, liveVer, liveBin, cfgHash := s.probeLiveDevinForLaunch(ctx, sess.OwnerID, sess.HostID, sess.Client()); admitted {
+				if tgt, ok := mgr.PermissionHookTargetForHost(sess.OwnerID, sess.HostID); ok && tgt.SupportsDevin {
+					how.permHookBin = tgt.BinPath
+					how.permHookSocket = tgt.SocketPath
+					how.devinLiveVersion = liveVer
+					how.devinLiveBin = liveBin
+					how.devinConfigHash = cfgHash
+					if tok, terr := s.permHooks.mintLaunchToken(permLaunchTarget{
+						OwnerID:        sess.OwnerID,
+						HostID:         sess.HostID,
+						HerdrSocket:    socket,
+						HerdrWorkspace: targetPane.WorkspaceID,
+						Pane:           pane,
+					}); terr == nil {
+						how.permHookLaunch = tok
+					}
 				}
 			}
 		}
@@ -1899,8 +1901,8 @@ func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r 
 					home = cfgDir
 				}
 			}
-			if s.corrald != nil {
-				if tgt, ok := s.corrald.PermissionHookTargetForHost(sess.OwnerID, sess.HostID); ok {
+			if mgr := s.CorraldManager(); mgr != nil {
+				if tgt, ok := mgr.PermissionHookTargetForHost(sess.OwnerID, sess.HostID); ok {
 					how.permHookBin = tgt.BinPath
 					how.permHookSocket = tgt.SocketPath
 					how.permHookSubagent = tgt.SupportsSubagent
@@ -1923,23 +1925,25 @@ func (s *Server) restartTmuxAgent(ctx context.Context, w http.ResponseWriter, r 
 			if src, _, ferr := s.forkSource(ctx, sess, "codex", resumeID); ferr == nil && src != "" {
 				home = codexHomeFromLog(src)
 			}
-		} else if kind == "devin" && s.corrald != nil {
-			if admitted, liveVer, liveBin, cfgHash := s.probeLiveDevinForLaunch(ctx, sess.OwnerID, sess.HostID, sess.Client()); admitted {
-				if tgt, ok := s.corrald.PermissionHookTargetForHost(sess.OwnerID, sess.HostID); ok && tgt.SupportsDevin {
-					how.permHookBin = tgt.BinPath
-					how.permHookSocket = tgt.SocketPath
-					how.devinLiveVersion = liveVer
-					how.devinLiveBin = liveBin
-					how.devinConfigHash = cfgHash
-					if tok, terr := s.permHooks.mintLaunchToken(permLaunchTarget{
-						OwnerID:       sess.OwnerID,
-						HostID:        sess.HostID,
-						TmuxSession:   tmuxName,
-						TmuxSessionID: tmuxSID,
-						TmuxSocket:    tmuxSock,
-						Pane:          pane,
-					}); terr == nil {
-						how.permHookLaunch = tok
+		} else if kind == "devin" {
+			if mgr := s.CorraldManager(); mgr != nil {
+				if admitted, liveVer, liveBin, cfgHash := s.probeLiveDevinForLaunch(ctx, sess.OwnerID, sess.HostID, sess.Client()); admitted {
+					if tgt, ok := mgr.PermissionHookTargetForHost(sess.OwnerID, sess.HostID); ok && tgt.SupportsDevin {
+						how.permHookBin = tgt.BinPath
+						how.permHookSocket = tgt.SocketPath
+						how.devinLiveVersion = liveVer
+						how.devinLiveBin = liveBin
+						how.devinConfigHash = cfgHash
+						if tok, terr := s.permHooks.mintLaunchToken(permLaunchTarget{
+							OwnerID:       sess.OwnerID,
+							HostID:        sess.HostID,
+							TmuxSession:   tmuxName,
+							TmuxSessionID: tmuxSID,
+							TmuxSocket:    tmuxSock,
+							Pane:          pane,
+						}); terr == nil {
+							how.permHookLaunch = tok
+						}
 					}
 				}
 			}

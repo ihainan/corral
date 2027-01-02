@@ -215,11 +215,11 @@ func (w *codexPermWatcher) runScopeSync(s *Server, scope permScopeKey) {
 			ctx, cancel := context.WithTimeout(context.Background(), codexWatchSyncTimeout)
 			err = customFn(ctx, scope.ownerID, scope.hostID, threads)
 			cancel()
-		} else if s.corrald == nil || !s.corrald.SupportsCodexAppServer(scope.ownerID, scope.hostID) {
+		} else if mgr := s.CorraldManager(); mgr == nil || !mgr.SupportsCodexAppServer(scope.ownerID, scope.hostID) {
 			err = gw.ErrNotConnected
 		} else {
 			ctx, cancel := context.WithTimeout(context.Background(), codexWatchSyncTimeout)
-			_, err = s.corrald.CodexWatchThreads(ctx, scope.ownerID, scope.hostID, threads)
+			_, err = mgr.CodexWatchThreads(ctx, scope.ownerID, scope.hostID, threads)
 			cancel()
 		}
 
@@ -291,8 +291,11 @@ func (s *Server) observeCodexConversation(sess *term.Session, pane string, st *c
 	s.codexPerms.mu.Lock()
 	hasCustom := s.codexPerms.syncFn != nil
 	s.codexPerms.mu.Unlock()
-	if !hasCustom && (s.corrald == nil || !s.corrald.SupportsCodexAppServer(scope.ownerID, scope.hostID)) {
-		return
+	if !hasCustom {
+		mgr := s.CorraldManager()
+		if mgr == nil || !mgr.SupportsCodexAppServer(scope.ownerID, scope.hostID) {
+			return
+		}
 	}
 
 	pctx := s.permSessionCtxWith(sess, pane, st)

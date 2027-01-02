@@ -1159,12 +1159,13 @@ func (s *Server) buildHostDiagnostics(h *store.Host, cs store.CorraldHostSummary
 		rawState = cs.State
 		userPaused = cs.UserPaused
 	}
+	corraldMgr := s.CorraldManager()
 	return EvaluateHostDiagnostics(HostDiagInput{
 		Auth:                 h.Auth,
 		CredUnreadable:       h.CredentialUnreadable,
 		TmuxSocket:           h.TmuxSocket,
 		Caps:                 h.Capabilities,
-		CorraldGatewayAvail:  s.corrald != nil && s.corrald.Available(),
+		CorraldGatewayAvail:  corraldMgr != nil && corraldMgr.Available(),
 		CorraldAdminDisabled: s.corraldAdminDisabled(),
 		CorraldRawState:      rawState,
 		CorraldUserPaused:    userPaused,

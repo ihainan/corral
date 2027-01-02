@@ -72,7 +72,7 @@ func TestCorraldPerfDailyFlushPruneAndThresholds(t *testing.T) {
 	fixedNow := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	h.srv.perfDaily.Close()
 	h.srv.perfDaily = newCorraldPerfDaily(h.srv.store, h.srv.log, time.Hour, func() time.Time { return fixedNow })
-	h.srv.corrald.Close()
+	h.srv.CorraldManager().Close()
 	h.srv.initCorrald()
 
 	// Record failed send (must NOT be persisted to daily rollups) and successful send/reply/card.
@@ -242,11 +242,11 @@ func TestCorraldUpdateNoticesAndChangelogAPI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadDist v2: %v", err)
 	}
-	h.srv.corrald.SetDist(v2Dist)
+	h.srv.CorraldManager().SetDist(v2Dist)
 	fp1 := hostFingerprint(t, h, adminID, hid1)
 	sshCl1 := dialTestSSH(t, sshSrv1)
 	defer sshCl1.Close()
-	h.srv.corrald.OnHostConnected(context.Background(), adminID, hid1, "admin", fp1, "alice", sshCl1)
+	h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hid1, "admin", fp1, "alice", sshCl1)
 
 	// Wait for hot update to v2 (0.3.2) to finish and record a persisted update notice.
 	deadline := time.Now().Add(20 * time.Second)
@@ -316,7 +316,7 @@ func TestCorraldUpdateNoticesAndChangelogAPI(t *testing.T) {
 		{Version: "0.3.2", Zh: []string{"版本 0.3.2 说明。"}, En: []string{"Notes for 0.3.2."}},
 		{Version: "0.3.1", Zh: []string{"版本 0.3.1 说明。"}, En: []string{"Notes for 0.3.1."}},
 	}
-	h.srv.corrald.SetDist(v2Dist)
+	h.srv.CorraldManager().SetDist(v2Dist)
 
 	cs := admin.do("POST", "/api/corrald/changelog/seen", map[string]any{"version": "0.3.1", "release": 1000})
 	mustStatus(t, cs, http.StatusOK, "mark changelog seen")
@@ -419,7 +419,7 @@ func TestCorraldAdminPolicyStopAndCleanupSingleGateway(t *testing.T) {
 	defer sshCl.Close()
 	pe := admin.do("PUT", "/api/admin/corrald", map[string]any{"allowed": true})
 	mustStatus(t, pe, http.StatusOK, "admin re-enable corrald")
-	h.srv.corrald.OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
+	h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
 	stAfter := admin.do("GET", fmt.Sprintf("/api/hosts/%d/corrald", hostID), nil).json()
 	if stAfter["state"] != gw.StateOff || stAfter["admin_disabled"] != false {
 		t.Fatalf("expected host to remain off after re-allowing policy, got %+v", stAfter)
@@ -499,14 +499,14 @@ func TestCorraldAdminPolicyKeepWhenOtherGatewayConnected(t *testing.T) {
 	}
 
 	// Reconnecting while still disabled must NOT delete files or attach.
-	h.srv.corrald.OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", otherSSH)
+	h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", otherSSH)
 	if _, statErr := os.Stat(bin); statErr != nil {
 		t.Fatalf("expected files still preserved while disabled, stat err=%v", statErr)
 	}
 
 	// Admin re-allows corrald -> reconnect restores running state without reinstalling!
 	mustStatus(t, admin.do("PUT", "/api/admin/corrald", map[string]any{"allowed": true}), http.StatusOK, "admin allow")
-	h.srv.corrald.OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", otherSSH)
+	h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", otherSSH)
 	waitCorraldState(t, admin, hostID, gw.StateRunning)
 	if _, ok := h.srv.CorraldClient(adminID, hostID, "pane.send"); !ok {
 		t.Fatalf("expected CorraldClient restored after re-allowing and reconnecting")
@@ -652,14 +652,14 @@ func TestCorraldAdminDisableReconnectChecksExclusivity(t *testing.T) {
 		_, _ = stopCmd.CombinedOutput()
 		waitDaemonStopped(t, home)
 
-		h.srv.corrald.Close()
-		h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+		h.srv.CorraldManager().Close()
+		h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 			Store:         h.store,
 			Dist:          distV1,
 			GatewayID:     "gw-a.local",
 			AdminDisabled: true,
 			SSH:           &webSSHProvider{s: h.srv},
-		})
+		}))
 		if err := h.srv.store.MarkCorraldHostsRemovePending(context.Background(), []int64{hostID}, fp, "alice"); err != nil {
 			t.Fatalf("MarkCorraldHostsRemovePending: %v", err)
 		}
@@ -696,7 +696,7 @@ func TestCorraldAdminDisableReconnectChecksExclusivity(t *testing.T) {
 		// Now gateway A reconnects while still disabled -> MUST NOT stop or uninstall gw-b's daemon!
 		sshA := dialTestSSH(t, sshSrv)
 		defer sshA.Close()
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshA)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshA)
 
 		if _, err := clB.Health(context.Background()); err != nil {
 			t.Fatalf("gw-b daemon must still be alive after gw-a reconnect: %v", err)
@@ -734,14 +734,14 @@ func TestCorraldAdminDisableReconnectChecksExclusivity(t *testing.T) {
 		_, _ = stopCmd.CombinedOutput()
 		waitDaemonStopped(t, home)
 
-		h.srv.corrald.Close()
-		h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+		h.srv.CorraldManager().Close()
+		h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 			Store:         h.store,
 			Dist:          distV1,
 			GatewayID:     "gw-a.local",
 			AdminDisabled: true,
 			SSH:           &webSSHProvider{s: h.srv},
-		})
+		}))
 		if err := h.srv.store.MarkCorraldHostsRemovePending(context.Background(), []int64{hostID}, fp, "alice"); err != nil {
 			t.Fatalf("MarkCorraldHostsRemovePending: %v", err)
 		}
@@ -761,7 +761,7 @@ func TestCorraldAdminDisableReconnectChecksExclusivity(t *testing.T) {
 
 		sshA := dialTestSSH(t, sshSrv)
 		defer sshA.Close()
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshA)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshA)
 
 		if _, err := os.Stat(bin); err != nil {
 			t.Fatalf("corrald binary must be preserved when clients.json lists another gateway: %v", err)
@@ -796,14 +796,14 @@ func TestCorraldAdminDisableReconnectChecksExclusivity(t *testing.T) {
 		_, _ = stopCmd.CombinedOutput()
 		waitDaemonStopped(t, home)
 
-		h.srv.corrald.Close()
-		h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+		h.srv.CorraldManager().Close()
+		h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 			Store:         h.store,
 			Dist:          distV1,
 			GatewayID:     "gw-a.local",
 			AdminDisabled: true,
 			SSH:           &webSSHProvider{s: h.srv},
-		})
+		}))
 		if err := h.srv.store.MarkCorraldHostsRemovePending(context.Background(), []int64{hostID}, fp, "alice"); err != nil {
 			t.Fatalf("MarkCorraldHostsRemovePending: %v", err)
 		}
@@ -816,7 +816,7 @@ func TestCorraldAdminDisableReconnectChecksExclusivity(t *testing.T) {
 
 		sshA := dialTestSSH(t, sshSrv)
 		defer sshA.Close()
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshA)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshA)
 
 		if _, err := os.Stat(bin); err != nil {
 			t.Fatalf("corrald binary must be preserved when clients.json is unreadable: %v", err)
@@ -859,13 +859,13 @@ func TestCorraldAdminDisableDisconnectedHostOnLaterConnect(t *testing.T) {
 
 		// Recreate Manager (simulating gateway restart / disconnected host not in m.conns)
 		// while DB still records StateRunning and daemon is still running on host.
-		h.srv.corrald.Close()
-		h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+		h.srv.CorraldManager().Close()
+		h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 			Store:     h.store,
 			Dist:      distV1,
 			GatewayID: "gw-disc.local",
 			SSH:       &webSSHProvider{s: h.srv},
-		})
+		}))
 
 		// Admin disables while host is disconnected.
 		mustStatus(t, admin.do("PUT", "/api/admin/corrald", map[string]any{"allowed": false}), http.StatusOK, "disable")
@@ -873,7 +873,7 @@ func TestCorraldAdminDisableDisconnectedHostOnLaterConnect(t *testing.T) {
 		// Later SSH connects -> must detect sole gateway, stop daemon, and uninstall files!
 		sshCl := dialTestSSH(t, sshSrv)
 		defer sshCl.Close()
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
 
 		chAfter, _ := h.srv.store.CorraldHostByID(context.Background(), hostID)
 		if chAfter.State != gw.StateOff {
@@ -919,19 +919,19 @@ func TestCorraldAdminDisableDisconnectedHostOnLaterConnect(t *testing.T) {
 		}
 
 		// Disconnect this gateway (recreate Manager -> not in m.conns), then admin disables.
-		h.srv.corrald.Close()
-		h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+		h.srv.CorraldManager().Close()
+		h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 			Store:     h.store,
 			Dist:      distV1,
 			GatewayID: "gw-disc.local",
 			SSH:       &webSSHProvider{s: h.srv},
-		})
+		}))
 		mustStatus(t, admin.do("PUT", "/api/admin/corrald", map[string]any{"allowed": false}), http.StatusOK, "disable")
 
 		// Later SSH connects -> must detect other gateway, preserve daemon/files, mark stopped.
 		sshCl := dialTestSSH(t, sshSrv)
 		defer sshCl.Close()
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
 
 		if _, err := otherCl.Health(context.Background()); err != nil {
 			t.Fatalf("other gateway daemon must remain alive: %v", err)
@@ -980,8 +980,8 @@ func TestCorraldAdminDisableInFlightAttachRace(t *testing.T) {
 	inAttach := make(chan struct{})
 	releaseAttach := make(chan struct{})
 	var hookOnce atomic.Bool
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      distV1,
 		GatewayID: "gw-race.local",
@@ -992,7 +992,7 @@ func TestCorraldAdminDisableInFlightAttachRace(t *testing.T) {
 				<-releaseAttach
 			}
 		},
-	})
+	}))
 
 	sshCl := dialTestSSH(t, sshSrv)
 	defer sshCl.Close()
@@ -1000,7 +1000,7 @@ func TestCorraldAdminDisableInFlightAttachRace(t *testing.T) {
 	attachDone := make(chan struct{})
 	go func() {
 		defer close(attachDone)
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
 	}()
 
 	select {
@@ -1274,14 +1274,14 @@ func TestCorraldAdminDisableImmediateCleanupOnPooledSSH(t *testing.T) {
 		if err := h.srv.store.MarkCorraldHostsRemovePending(context.Background(), []int64{hostID}, fp, "alice"); err != nil {
 			t.Fatalf("MarkCorraldHostsRemovePending: %v", err)
 		}
-		h.srv.corrald.Close()
-		h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+		h.srv.CorraldManager().Close()
+		h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 			Store:         h.store,
 			Dist:          distV1,
 			GatewayID:     "gw-retry.local",
 			AdminDisabled: true,
 			SSH:           &webSSHProvider{s: h.srv},
-		})
+		}))
 
 		// Use an already-open SSH connection on a terminal session (e.g. opening
 		// the agents list -> tryCorraldLocate) WITHOUT calling OnHostConnected!
@@ -1328,14 +1328,14 @@ func TestCorraldAdminDisableImmediateCleanupOnPooledSSH(t *testing.T) {
 			t.Fatalf("manual uninstall: %v (%s)", err, string(out))
 		}
 
-		h.srv.corrald.Close()
-		h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+		h.srv.CorraldManager().Close()
+		h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 			Store:         h.store,
 			Dist:          distV1,
 			GatewayID:     "gw-reallow.local",
 			AdminDisabled: true,
 			SSH:           &webSSHProvider{s: h.srv},
-		})
+		}))
 		if err := h.srv.store.MarkCorraldHostsRemovePending(context.Background(), []int64{hostID}, fp, "alice"); err != nil {
 			t.Fatalf("MarkCorraldHostsRemovePending: %v", err)
 		}
@@ -1392,8 +1392,8 @@ func TestCorraldFix4_EndToEndSafeCleanup(t *testing.T) {
 		hostID, _ := createAndPinHost(t, admin, sshSrv, "cancel-shared")
 
 		var once atomic.Bool
-		h.srv.corrald.Close()
-		h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+		h.srv.CorraldManager().Close()
+		h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 			Store:     h.store,
 			Dist:      distV1,
 			GatewayID: "gw-cancel-a.local",
@@ -1430,9 +1430,9 @@ func TestCorraldFix4_EndToEndSafeCleanup(t *testing.T) {
 					}
 				}
 				// Now admin disables corrald on gw-a -> sets rop.cancelled = true!
-				h.srv.corrald.SetAdminDisabled(context.Background(), true)
+				h.srv.CorraldManager().SetAdminDisabled(context.Background(), true)
 			},
-		})
+		}))
 
 		startCorraldInstall(t, admin, hostID)
 
@@ -1498,8 +1498,8 @@ func TestCorraldFix4_EndToEndSafeCleanup(t *testing.T) {
 		entered := make(chan struct{}, 1)
 		release := make(chan struct{})
 		var hookOnce atomic.Bool
-		h.srv.corrald.Close()
-		h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+		h.srv.CorraldManager().Close()
+		h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 			Store:         h.store,
 			Dist:          distV1,
 			GatewayID:     "gw-reenable.local",
@@ -1511,7 +1511,7 @@ func TestCorraldFix4_EndToEndSafeCleanup(t *testing.T) {
 					<-release
 				}
 			},
-		})
+		}))
 
 		mustStatus(t, admin.do("PUT", "/api/admin/corrald", map[string]any{"allowed": true}), http.StatusOK, "admin allow")
 		select {
@@ -1589,7 +1589,7 @@ func TestCorraldFix4_EndToEndSafeCleanup(t *testing.T) {
 		_, _ = stopCmd.CombinedOutput()
 		waitDaemonStopped(t, home)
 
-		h.srv.corrald.Close()
+		h.srv.CorraldManager().Close()
 		if err := h.srv.store.UpsertCorraldHost(context.Background(), &store.CorraldHost{
 			HostID:           hostID,
 			State:            gw.StateIncompatible,
@@ -1601,17 +1601,17 @@ func TestCorraldFix4_EndToEndSafeCleanup(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("UpsertCorraldHost incompatible: %v", err)
 		}
-		h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+		h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 			Store:         h.store,
 			Dist:          distV1,
 			GatewayID:     "gw-incompat.local",
 			AdminDisabled: true,
 			SSH:           &webSSHProvider{s: h.srv},
-		})
+		}))
 
 		sshCl := dialTestSSH(t, sshSrv)
 		defer sshCl.Close()
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
 
 		chAfter, err := h.srv.store.CorraldHostByID(context.Background(), hostID)
 		if err != nil || chAfter.State != gw.StateOff {
@@ -1655,7 +1655,7 @@ func TestCorraldFix4_EndToEndSafeCleanup(t *testing.T) {
 			},
 		}
 
-		h.srv.corrald.Close()
+		h.srv.CorraldManager().Close()
 		mgr := gw.NewManager(gw.ManagerConfig{
 			Store:     h.store,
 			Dist:      distV1,
@@ -1668,7 +1668,7 @@ func TestCorraldFix4_EndToEndSafeCleanup(t *testing.T) {
 				}
 			},
 		})
-		h.srv.corrald = mgr
+		h.srv.setCorraldManager(mgr)
 
 		var wg sync.WaitGroup
 		wg.Add(2)
@@ -1797,8 +1797,8 @@ func TestCorraldFix5_EndToEnd(t *testing.T) {
 		inReset := make(chan struct{}, 1)
 		releaseReset := make(chan struct{})
 		var once sync.Once
-		h.srv.corrald.Close()
-		h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+		h.srv.CorraldManager().Close()
+		h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 			Store:     h.store,
 			Dist:      distV1,
 			GatewayID: "gw-fix5-cu.local",
@@ -1809,7 +1809,7 @@ func TestCorraldFix5_EndToEnd(t *testing.T) {
 					<-releaseReset
 				})
 			},
-		})
+		}))
 
 		doneCh := make(chan map[int64]string, 1)
 		go func() {
@@ -1850,8 +1850,8 @@ func TestCorraldFix5_EndToEnd(t *testing.T) {
 		hostID, _ := createAndPinHost(t, admin, sshSrv, "inst5-clean")
 
 		var once sync.Once
-		h.srv.corrald.Close()
-		h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+		h.srv.CorraldManager().Close()
+		h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 			Store:     h.store,
 			Dist:      distV1,
 			GatewayID: "gw-fix5-inst.local",
@@ -1860,10 +1860,10 @@ func TestCorraldFix5_EndToEnd(t *testing.T) {
 				once.Do(func() {
 					// Admin disables right after corrald serve succeeds while
 					// runInstallWithSSH STILL holds the OpInstall lock!
-					h.srv.corrald.SetAdminDisabled(context.Background(), true)
+					h.srv.CorraldManager().SetAdminDisabled(context.Background(), true)
 				})
 			},
-		})
+		}))
 
 		startCorraldInstall(t, admin, hostID)
 
@@ -1893,8 +1893,8 @@ func TestCorraldFix5_EndToEnd(t *testing.T) {
 
 		var failProbe atomic.Bool
 		var once sync.Once
-		h.srv.corrald.Close()
-		h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+		h.srv.CorraldManager().Close()
+		h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 			Store:     h.store,
 			Dist:      distV1,
 			GatewayID: "gw-fix5-inst2.local",
@@ -1908,10 +1908,10 @@ func TestCorraldFix5_EndToEnd(t *testing.T) {
 			AfterInstallServe: func(hid int64, _ string) {
 				once.Do(func() {
 					failProbe.Store(true)
-					h.srv.corrald.SetAdminDisabled(context.Background(), true)
+					h.srv.CorraldManager().SetAdminDisabled(context.Background(), true)
 				})
 			},
-		})
+		}))
 
 		startCorraldInstall(t, admin, hostID)
 
@@ -2147,8 +2147,8 @@ func TestCorraldFix7_EndToEnd(t *testing.T) {
 		// complete during update exit — must record remove_pending, NOT stopped!).
 		var failProbe atomic.Bool
 		var once sync.Once
-		h.srv.corrald.Close()
-		h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+		h.srv.CorraldManager().Close()
+		h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 			Store:     h.store,
 			Dist:      distV2,
 			GatewayID: "gw-fix7-upd.local",
@@ -2162,10 +2162,10 @@ func TestCorraldFix7_EndToEnd(t *testing.T) {
 			BeforeUpdateStage: func(hid int64, _ string) {
 				once.Do(func() {
 					failProbe.Store(true)
-					h.srv.corrald.SetAdminDisabled(context.Background(), true)
+					h.srv.CorraldManager().SetAdminDisabled(context.Background(), true)
 				})
 			},
-		})
+		}))
 
 		// Trigger update explicitly via POST /api/hosts/{id}/corrald/update.
 		st := admin.do("GET", fmt.Sprintf("/api/hosts/%d/corrald", hostID), nil)
@@ -2189,7 +2189,7 @@ func TestCorraldFix7_EndToEnd(t *testing.T) {
 
 		// Fix8 Item #2: Verify the corrald_ops row was explicitly finished (NOT left
 		// running by ReleaseCorraldHostOpAndFinish matching 0 rows)!
-		if err := h.srv.corrald.WaitOpsIdle(context.Background()); err != nil {
+		if err := h.srv.CorraldManager().WaitOpsIdle(context.Background()); err != nil {
 			t.Fatalf("WaitOpsIdle: %v", err)
 		}
 		if actOp, actErr := h.srv.store.ActiveCorraldOp(context.Background(), hostID); !errors.Is(actErr, store.ErrNotFound) {
@@ -2203,7 +2203,7 @@ func TestCorraldFix7_EndToEnd(t *testing.T) {
 		failProbe.Store(false)
 		existingSSH := dialTestSSH(t, sshSrv)
 		defer existingSSH.Close()
-		h.srv.corrald.MaybeRetryPendingCleanup(adminID, hostID, "admin", existingSSH)
+		h.srv.CorraldManager().MaybeRetryPendingCleanup(adminID, hostID, "admin", existingSSH)
 
 		bin := filepath.Join(home, ".local", "lib", "corral", "corrald")
 		deadline = time.Now().Add(10 * time.Second)
@@ -2221,7 +2221,7 @@ func TestCorraldFix7_EndToEnd(t *testing.T) {
 
 		// Fix8 Item #2: Re-allow and start a fresh install — must succeed (202 -> running),
 		// proving idx_corrald_ops_active_* is not wedged by an orphaned running op row!
-		h.srv.corrald.SetAdminDisabled(context.Background(), false)
+		h.srv.CorraldManager().SetAdminDisabled(context.Background(), false)
 		startCorraldInstall(t, admin, hostID)
 		waitCorraldState(t, admin, hostID, gw.StateRunning)
 		_ = fp
@@ -2277,8 +2277,8 @@ func TestCorraldFix7_EndToEnd(t *testing.T) {
 		// stop the daemon via conditional shutdown RPC over a non-cancelled context!
 		var failProbe atomic.Bool
 		var once sync.Once
-		h.srv.corrald.Close()
-		h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+		h.srv.CorraldManager().Close()
+		h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 			Store:     h.store,
 			Dist:      distV1,
 			GatewayID: "gw-fix7-reuse.local",
@@ -2292,10 +2292,10 @@ func TestCorraldFix7_EndToEnd(t *testing.T) {
 			AfterAttachHello: func(hid int64) {
 				once.Do(func() {
 					failProbe.Store(true)
-					h.srv.corrald.SetAdminDisabled(context.Background(), true)
+					h.srv.CorraldManager().SetAdminDisabled(context.Background(), true)
 				})
 			},
-		})
+		}))
 
 		startCorraldInstall(t, admin, hostID)
 
@@ -2382,12 +2382,12 @@ func TestCorraldFix8_RunDirCountsAsOnHost(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	h.srv.corrald.SetAdminDisabled(context.Background(), true)
+	h.srv.CorraldManager().SetAdminDisabled(context.Background(), true)
 	// Call Status once so the manager marks hasPendingCleanup for this
 	// remove_pending host, then trigger MaybeRetryPendingCleanup over our live SSH.
 	stRes := admin.do("GET", fmt.Sprintf("/api/hosts/%d/corrald", hostID), nil)
 	mustStatus(t, stRes, http.StatusOK, "status marks pending cleanup")
-	h.srv.corrald.MaybeRetryPendingCleanup(adminID, hostID, "admin", sshCl)
+	h.srv.CorraldManager().MaybeRetryPendingCleanup(adminID, hostID, "admin", sshCl)
 
 	// Wait for retry goroutine to complete.
 	time.Sleep(500 * time.Millisecond)
@@ -2459,13 +2459,13 @@ func TestCorraldFix8_ConcurrentSameAccountInstall(t *testing.T) {
 		h2, _ := createAndPinHost(t, admin, sshSrv, "same-acct-2")
 
 		if lateBinding {
-			h.srv.corrald.Close()
-			h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+			h.srv.CorraldManager().Close()
+			h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 				Store:     h.store,
 				Dist:      distV1,
 				GatewayID: "gw-fix8-conc.local",
 				SSH:       &lateBindingSSHProvider{inner: &webSSHProvider{s: h.srv}},
-			})
+			}))
 		}
 
 		// Fetch manifest_hash first, then fire POST /api/hosts/{h1,h2}/corrald/install
@@ -2514,7 +2514,7 @@ func TestCorraldFix8_ConcurrentSameAccountInstall(t *testing.T) {
 				t.Fatalf("Fix8 Item #7 regression (lateBinding=%v): host %d missing consent: %+v", lateBinding, hid, ch)
 			}
 		}
-		if n := h.srv.corrald.SharedConnCount(); n != 1 {
+		if n := h.srv.CorraldManager().SharedConnCount(); n != 1 {
 			t.Fatalf("expected 1 shared corrald connection for both hosts, got %d", n)
 		}
 	}
@@ -2640,8 +2640,8 @@ func TestCorraldFix9_InstallInitFailureWakesPeerAndFinishesOp(t *testing.T) {
 	peerStarted := make(chan struct{})
 	peerErrCh := make(chan error, 1)
 	var once sync.Once
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      distV1,
 		GatewayID: "gw-fix9-init.local",
@@ -2653,7 +2653,7 @@ func TestCorraldFix9_InstallInitFailureWakesPeerAndFinishesOp(t *testing.T) {
 			once.Do(func() {
 				// Queue h2 behind h1's rop while h1 still holds opsByAcct[acct].
 				go func() {
-					_, perr := h.srv.corrald.StartInstall(context.Background(), adminID, h2, "admin", distV1.ManifestHash, false)
+					_, perr := h.srv.CorraldManager().StartInstall(context.Background(), adminID, h2, "admin", distV1.ManifestHash, false)
 					peerErrCh <- perr
 					close(peerStarted)
 				}()
@@ -2664,9 +2664,9 @@ func TestCorraldFix9_InstallInitFailureWakesPeerAndFinishesOp(t *testing.T) {
 				cancel1()
 			})
 		},
-	})
+	}))
 
-	_, err1 := h.srv.corrald.StartInstall(ctx1, adminID, h1, "admin", distV1.ManifestHash, false)
+	_, err1 := h.srv.CorraldManager().StartInstall(ctx1, adminID, h1, "admin", distV1.ManifestHash, false)
 	if err1 == nil {
 		t.Fatalf("expected h1 StartInstall to fail after ctx1 cancel")
 	}
@@ -2736,8 +2736,8 @@ func TestCorraldFix9_LateBindingQueuedInstallCancelledByAccountRemove(t *testing
 	h1AtStart := make(chan struct{})
 	releaseH1 := make(chan struct{})
 	var h1Once sync.Once
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      distV1,
 		GatewayID: "gw-fix9-late.local",
@@ -2748,7 +2748,7 @@ func TestCorraldFix9_LateBindingQueuedInstallCancelledByAccountRemove(t *testing
 				<-releaseH1
 			}
 		},
-	})
+	}))
 
 	// 1. Start h1 install; pause it at BeforeInstallStart (holding opsByAcct[acct]).
 	startCorraldInstall(t, admin, h1)
@@ -2777,7 +2777,7 @@ func TestCorraldFix9_LateBindingQueuedInstallCancelledByAccountRemove(t *testing
 	rmRes := admin.do("POST", fmt.Sprintf("/api/hosts/%d/corrald/remove", h1), nil)
 	mustStatus(t, rmRes, http.StatusAccepted, "account-level remove on h1")
 
-	if err := h.srv.corrald.WaitOpsIdle(context.Background()); err != nil {
+	if err := h.srv.CorraldManager().WaitOpsIdle(context.Background()); err != nil {
 		t.Fatalf("WaitOpsIdle: %v", err)
 	}
 	waitCorraldState(t, admin, h1, gw.StateOff)
@@ -2861,8 +2861,8 @@ func TestCorraldFix9_LiveAttachCancelNeverCommitsRunning(t *testing.T) {
 
 	cancelRespCh := make(chan resp, 1)
 	var once sync.Once
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      distV1,
 		GatewayID: "gw-fix9-cancel.local",
@@ -2882,7 +2882,7 @@ func TestCorraldFix9_LiveAttachCancelNeverCommitsRunning(t *testing.T) {
 				time.Sleep(80 * time.Millisecond)
 			})
 		},
-	})
+	}))
 
 	// 1. Install h1 so a live sharedConn exists for the account.
 	startCorraldInstall(t, admin, h1)
@@ -2896,7 +2896,7 @@ func TestCorraldFix9_LiveAttachCancelNeverCommitsRunning(t *testing.T) {
 	cancelResp := <-cancelRespCh
 	mustStatus(t, cancelResp, http.StatusOK, "cancel during live attach")
 
-	if err := h.srv.corrald.WaitOpsIdle(context.Background()); err != nil {
+	if err := h.srv.CorraldManager().WaitOpsIdle(context.Background()); err != nil {
 		t.Fatalf("WaitOpsIdle: %v", err)
 	}
 
@@ -2945,8 +2945,8 @@ func TestCorraldFix9_LiveAttachReconcilesWatchAndExtraLogs(t *testing.T) {
 		ev      proto.AgentChangedEventData
 	}
 	evCh := make(chan watchEvent, 16)
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      distV1,
 		GatewayID: "gw-fix9-watch.local",
@@ -2954,7 +2954,7 @@ func TestCorraldFix9_LiveAttachReconcilesWatchAndExtraLogs(t *testing.T) {
 		OnAgentChanged: func(hostIDs []int64, ev proto.AgentChangedEventData) {
 			evCh <- watchEvent{hostIDs: append([]int64(nil), hostIDs...), ev: ev}
 		},
-	})
+	}))
 
 	// 1. Install h1 with NO watchers yet -> live sharedConn exists, watch inactive.
 	startCorraldInstall(t, admin, h1)
@@ -2971,9 +2971,9 @@ func TestCorraldFix9_LiveAttachReconcilesWatchAndExtraLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 	watchTok := new(int)
-	h.srv.corrald.SetWatcher(watchTok, adminID, []int64{h2})
-	defer h.srv.corrald.RemoveWatcher(watchTok)
-	h.srv.corrald.AddHostWatchLog(h2, extraLog)
+	h.srv.CorraldManager().SetWatcher(watchTok, adminID, []int64{h2})
+	defer h.srv.CorraldManager().RemoveWatcher(watchTok)
+	h.srv.CorraldManager().AddHostWatchLog(h2, extraLog)
 
 	// 3. Install h2 directly (avoiding GET /corrald adoption so h2 executes the
 	//    tryAttachInstallToLiveConn fast path).
@@ -2983,7 +2983,7 @@ func TestCorraldFix9_LiveAttachReconcilesWatchAndExtraLogs(t *testing.T) {
 
 	// 4. h2 MUST become watch-covered (scheduleWatchReconcile sent agent.watch)!
 	deadline := time.Now().Add(5 * time.Second)
-	for !h.srv.corrald.IsWatchCovered(adminID, h2) {
+	for !h.srv.CorraldManager().IsWatchCovered(adminID, h2) {
 		if time.Now().After(deadline) {
 			t.Fatalf("Fix9 Item #7 regression: host h2 is NOT watch-covered after live-attach install (scheduleWatchReconcile not called)!")
 		}
@@ -3096,8 +3096,8 @@ func TestCorraldFix10_LateBindingInstallAbortsAfterCompletedAccountRemove(t *tes
 	h2InAcquire := make(chan struct{})
 	releaseH2 := make(chan struct{})
 	var h2Once sync.Once
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      distV1,
 		GatewayID: "gw-fix10-gen.local",
@@ -3107,7 +3107,7 @@ func TestCorraldFix10_LateBindingInstallAbortsAfterCompletedAccountRemove(t *tes
 			onEntering: func() { h2Once.Do(func() { close(h2InAcquire) }) },
 			releaseCh:  releaseH2,
 		},
-	})
+	}))
 
 	// 1. Install h1 -> running.
 	startCorraldInstall(t, admin, h1)
@@ -3130,7 +3130,7 @@ func TestCorraldFix10_LateBindingInstallAbortsAfterCompletedAccountRemove(t *tes
 
 	// 4. Now release h2's AcquireSSH -> h2 learns acct AFTER the remove already completed!
 	close(releaseH2)
-	if err := h.srv.corrald.WaitOpsIdle(context.Background()); err != nil {
+	if err := h.srv.CorraldManager().WaitOpsIdle(context.Background()); err != nil {
 		t.Fatalf("WaitOpsIdle: %v", err)
 	}
 
@@ -3198,8 +3198,8 @@ func TestCorraldFix10_RetryInitFailureWakesQueuedPeerInstall(t *testing.T) {
 	peerStarted := make(chan struct{})
 	peerErrCh := make(chan error, 1)
 	var once sync.Once
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      distV1,
 		GatewayID: "gw-fix10-retry.local",
@@ -3210,7 +3210,7 @@ func TestCorraldFix10_RetryInitFailureWakesQueuedPeerInstall(t *testing.T) {
 			}
 			once.Do(func() {
 				go func() {
-					_, perr := h.srv.corrald.StartInstall(context.Background(), adminID, h2, "admin", distV1.ManifestHash, false)
+					_, perr := h.srv.CorraldManager().StartInstall(context.Background(), adminID, h2, "admin", distV1.ManifestHash, false)
 					peerErrCh <- perr
 					close(peerStarted)
 				}()
@@ -3219,9 +3219,9 @@ func TestCorraldFix10_RetryInitFailureWakesQueuedPeerInstall(t *testing.T) {
 				cancel1()
 			})
 		},
-	})
+	}))
 
-	_, err1 := h.srv.corrald.Retry(ctx1, adminID, h1, "admin")
+	_, err1 := h.srv.CorraldManager().Retry(ctx1, adminID, h1, "admin")
 	if err1 == nil {
 		t.Fatal("expected Retry to fail when ctx1 cancelled before ClaimCorraldHostForRetry")
 	}
@@ -3294,8 +3294,8 @@ func TestCorraldConnectLeavesInstallStartedDuringIt(t *testing.T) {
 	}
 	started := make(chan error, 1)
 	var once sync.Once
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      dist,
 		GatewayID: gwID,
@@ -3305,14 +3305,14 @@ func TestCorraldConnectLeavesInstallStartedDuringIt(t *testing.T) {
 				return
 			}
 			once.Do(func() {
-				_, serr := h.srv.corrald.StartInstall(context.Background(), adminID, hid, "admin", dist.ManifestHash, false)
+				_, serr := h.srv.CorraldManager().StartInstall(context.Background(), adminID, hid, "admin", dist.ManifestHash, false)
 				started <- serr
 			})
 		},
-	})
+	}))
 	cl := dialTestSSH(t, sshSrv)
 	defer cl.Close()
-	h.srv.corrald.OnHostConnected(context.Background(), adminID, hid, "admin", fp, "alice", cl)
+	h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hid, "admin", fp, "alice", cl)
 	if serr := <-started; serr != nil {
 		t.Fatalf("StartInstall: %v", serr)
 	}
@@ -3358,17 +3358,17 @@ func TestCorraldClosedManagerConnectLeavesNextManagersInstall(t *testing.T) {
 	sshSrv, _ := startCorraldSSH(t)
 	hid, _ := createAndPinHost(t, admin, sshSrv, "closed-connect")
 	fp := hostFingerprint(t, h, adminID, hid)
-	old := h.srv.corrald
+	old := h.srv.CorraldManager()
 	old.Close()
 	gated := &gatedSSH{webSSHProvider: &webSSHProvider{s: h.srv}, hostID: hid, gate: make(chan struct{})}
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      dist,
 		GatewayID: gwID,
 		SSH:       gated,
-	})
+	}))
 	// The new manager's install is recorded and waits for its SSH connection.
-	if _, err := h.srv.corrald.StartInstall(context.Background(), adminID, hid, "admin", dist.ManifestHash, false); err != nil {
+	if _, err := h.srv.CorraldManager().StartInstall(context.Background(), adminID, hid, "admin", dist.ManifestHash, false); err != nil {
 		t.Fatalf("StartInstall: %v", err)
 	}
 	// Meanwhile a connect callback still running on the old manager lands.
@@ -3440,8 +3440,8 @@ func TestCorraldFix10_AdminDisableCleanupRecoversBinarylessNoTombstone(t *testin
 		//    verifies sole gateway, writes tombstone, reinstalls & runs locked
 		//    uninstall -> partial on run/ -> stays remove_pending with tombstone!
 		fp := hostFingerprint(t, h, adminID, hostID)
-		h.srv.corrald.SetAdminDisabled(context.Background(), true)
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
+		h.srv.CorraldManager().SetAdminDisabled(context.Background(), true)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
 		deadline := time.Now().Add(10 * time.Second)
 		for {
 			if _, err := os.Stat(probe.TombstonePath); err == nil {
@@ -3458,7 +3458,7 @@ func TestCorraldFix10_AdminDisableCleanupRecoversBinarylessNoTombstone(t *testin
 		if err := os.Chmod(runDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		h.srv.corrald.MaybeRetryPendingCleanup(adminID, hostID, "admin", sshCl)
+		h.srv.CorraldManager().MaybeRetryPendingCleanup(adminID, hostID, "admin", sshCl)
 		deadline = time.Now().Add(10 * time.Second)
 		for {
 			ch, err := h.srv.store.CorraldHostByID(context.Background(), hostID)
@@ -3509,8 +3509,8 @@ func TestCorraldFix10_AdminDisableCleanupRecoversBinarylessNoTombstone(t *testin
 		// OnHostConnected actually executed sole-gateway recovery and got other_gateways!
 		_, _ = h.srv.store.SetCorraldStateIfIdle(context.Background(), hostID, gw.StateRemovePending, gw.StateRunning, gw.StateStopped, gw.StateLost)
 
-		h.srv.corrald.SetAdminDisabled(context.Background(), true)
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
+		h.srv.CorraldManager().SetAdminDisabled(context.Background(), true)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
 		deadline := time.Now().Add(10 * time.Second)
 		for {
 			ch, err := h.srv.store.CorraldHostByID(context.Background(), hostID)
@@ -3598,14 +3598,14 @@ func TestCorraldFix11_ReconnectRecoveryPreservesStageBackups(t *testing.T) {
 	}
 
 	// Simulate gateway restart + reconnect recovery (which runs ReconcileAfterRestart -> CleanupStages).
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      distV1,
 		GatewayID: "gw-fix11-stage.local",
 		SSH:       &webSSHProvider{s: h.srv},
-	})
-	h.srv.corrald.OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
+	}))
+	h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
 
 	if _, err := os.Lstat(ownedStage); !os.IsNotExist(err) {
 		t.Fatalf("expected owned leftover stage dir %s cleaned up on reconnect, stat err=%v", ownedStage, err)
@@ -3659,8 +3659,8 @@ func TestCorraldFix11_ReconcileFinishRemoveBumpsAccountRemovalGen(t *testing.T) 
 	h2InAcquire := make(chan struct{})
 	releaseH2 := make(chan struct{})
 	var h2Once sync.Once
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      distV1,
 		GatewayID: "gw-fix11-recgen.local",
@@ -3670,7 +3670,7 @@ func TestCorraldFix11_ReconcileFinishRemoveBumpsAccountRemovalGen(t *testing.T) 
 			onEntering: func() { h2Once.Do(func() { close(h2InAcquire) }) },
 			releaseCh:  releaseH2,
 		},
-	})
+	}))
 
 	// 1. Start late-binding h2 install -> blocks in AcquireSSH before learning acct.
 	r2 := admin.do("POST", fmt.Sprintf("/api/hosts/%d/corrald/install", h2), map[string]any{"manifest_hash": distV1.ManifestHash})
@@ -3683,12 +3683,12 @@ func TestCorraldFix11_ReconcileFinishRemoveBumpsAccountRemovalGen(t *testing.T) 
 
 	// 2. Trigger reconcileHost on h1 via OnHostConnected -> runs ReconcileFinishRemove
 	//    and completes uninstall to StateOff!
-	h.srv.corrald.OnHostConnected(context.Background(), adminID, h1, "admin", fp, "alice", sshCl)
+	h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, h1, "admin", fp, "alice", sshCl)
 	waitCorraldState(t, admin, h1, gw.StateOff)
 
 	// 3. Release h2's AcquireSSH -> h2 learns acct AFTER reconcileHost finished removing!
 	close(releaseH2)
-	if err := h.srv.corrald.WaitOpsIdle(context.Background()); err != nil {
+	if err := h.srv.CorraldManager().WaitOpsIdle(context.Background()); err != nil {
 		t.Fatalf("WaitOpsIdle: %v", err)
 	}
 
@@ -3770,8 +3770,8 @@ func TestCorraldFix11_HasOnHostCountsClientsJSONAndLocks(t *testing.T) {
 			t, "gw-fix11-a.local", `[{"gateway":"gw-other.local","corral_user":"bob"}]`,
 		)
 		adminID := userIDOf(t, admin)
-		h.srv.corrald.SetAdminDisabled(context.Background(), true)
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
+		h.srv.CorraldManager().SetAdminDisabled(context.Background(), true)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
 
 		ch, err := h.srv.store.CorraldHostByID(context.Background(), hostID)
 		if err != nil {
@@ -3790,8 +3790,8 @@ func TestCorraldFix11_HasOnHostCountsClientsJSONAndLocks(t *testing.T) {
 			t, "gw-fix11-b.local", `[{"gateway":"gw-fix11-b.local","corral_user":"admin"}]`,
 		)
 		adminID := userIDOf(t, admin)
-		h.srv.corrald.SetAdminDisabled(context.Background(), true)
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
+		h.srv.CorraldManager().SetAdminDisabled(context.Background(), true)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
 
 		ch, err := h.srv.store.CorraldHostByID(context.Background(), hostID)
 		if err != nil {
@@ -3960,18 +3960,18 @@ func TestCorraldFix12_CrashMidRemoveResumesToOffAndFinishesOp(t *testing.T) {
 	}
 
 	// Simulate hard gateway restart (new Manager on the same DB).
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      distV1,
 		GatewayID: "gw-fix12-crash.local",
 		SSH:       &webSSHProvider{s: h.srv},
-	})
+	}))
 
 	// Reconnect -> MUST finish the crashed op row and clean host to StateOff!
 	sshCl := dialTestSSH(t, sshSrv)
 	defer sshCl.Close()
-	h.srv.corrald.OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
+	h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
 
 	ch, err := h.store.CorraldHostByID(context.Background(), hostID)
 	if err != nil {
@@ -4032,7 +4032,7 @@ func TestCorraldFix13_PeerHostReconnectRecoversCrashedAccountRemove(t *testing.T
 	waitCorraldState(t, admin, hostA, gw.StateRunning)
 	sshCl := dialTestSSH(t, sshSrv)
 	defer sshCl.Close()
-	h.srv.corrald.OnHostConnected(context.Background(), adminID, hostB, "admin", fp, "alice", sshCl)
+	h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostB, "admin", fp, "alice", sshCl)
 	waitCorraldState(t, admin, hostB, gw.StateRunning)
 
 	// Mark both hostA and hostB remove_pending, then start a remove op on hostA
@@ -4067,14 +4067,14 @@ func TestCorraldFix13_PeerHostReconnectRecoversCrashedAccountRemove(t *testing.T
 	}
 
 	// Simulate hard gateway crash & restart; ONLY hostB reconnects!
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      distV1,
 		GatewayID: "gw-fix13-peer.local",
 		SSH:       &webSSHProvider{s: h.srv},
-	})
-	h.srv.corrald.OnHostConnected(context.Background(), adminID, hostB, "admin", fp, "alice", sshCl)
+	}))
+	h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostB, "admin", fp, "alice", sshCl)
 
 	chA, err := h.store.CorraldHostByID(context.Background(), hostA)
 	if err != nil {
@@ -4159,14 +4159,14 @@ func TestCorraldFix13_ReconnectDoesNotTouchOtherGatewayStage(t *testing.T) {
 	if err := h.store.UpsertCorraldHost(context.Background(), ch); err != nil {
 		t.Fatalf("UpsertCorraldHost: %v", err)
 	}
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      distV1,
 		GatewayID: "gw-fix13-a.local",
 		SSH:       &webSSHProvider{s: h.srv},
-	})
-	h.srv.corrald.OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
+	}))
+	h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostID, "admin", fp, "alice", sshCl)
 
 	if got, err := os.ReadFile(otherUpload); err != nil || string(got) != "uploading-from-gw-b" {
 		t.Fatalf("Fix13 Item #3 regression: Gateway A reconcile deleted Gateway B's active upload stage %s! err=%v content=%q", otherUpload, err, string(got))
@@ -4209,7 +4209,7 @@ func TestCorraldFix14_PeerRemoveCrashNormalRunningStates(t *testing.T) {
 		waitCorraldState(t, admin, hostA, gw.StateRunning)
 		sshCl := dialTestSSH(t, sshSrv)
 		t.Cleanup(func() { _ = sshCl.Close() })
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostB, "admin", fp, "alice", sshCl)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostB, "admin", fp, "alice", sshCl)
 		waitCorraldState(t, admin, hostB, gw.StateRunning)
 
 		// Normal remove start from A while both A and B are StateRunning:
@@ -4246,13 +4246,13 @@ func TestCorraldFix14_PeerRemoveCrashNormalRunningStates(t *testing.T) {
 		}
 
 		// Simulate hard gateway crash & restart.
-		h.srv.corrald.Close()
-		h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+		h.srv.CorraldManager().Close()
+		h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 			Store:     h.store,
 			Dist:      distV1,
 			GatewayID: gwID,
 			SSH:       &webSSHProvider{s: h.srv},
-		})
+		}))
 		return h, admin, adminID, hostA, hostB, fp, home, sshCl
 	}
 
@@ -4289,20 +4289,20 @@ func TestCorraldFix14_PeerRemoveCrashNormalRunningStates(t *testing.T) {
 
 	t.Run("a_removing_b_running_reconnect_only_b", func(t *testing.T) {
 		h, admin, adminID, hostA, hostB, fp, home, sshCl := setupPair(t, "gw-fix14-b.local", "1401000000000001")
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostB, "admin", fp, "alice", sshCl)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostB, "admin", fp, "alice", sshCl)
 		assertBothOffAndReusable(t, h, admin, hostA, hostB, home)
 	})
 
 	t.Run("a_removing_b_running_reconnect_via_a", func(t *testing.T) {
 		h, admin, adminID, hostA, hostB, fp, home, sshCl := setupPair(t, "gw-fix14-a.local", "1401000000000002")
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostA, "admin", fp, "alice", sshCl)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostA, "admin", fp, "alice", sshCl)
 		assertBothOffAndReusable(t, h, admin, hostA, hostB, home)
 	})
 
 	t.Run("b_reconnect_after_a_already_finished_op", func(t *testing.T) {
 		h, admin, adminID, hostA, hostB, fp, home, sshCl := setupPair(t, "gw-fix14-after.local", "1401000000000003")
 		// A reconnects and finishes the crashed op + host uninstall first.
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostA, "admin", fp, "alice", sshCl)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostA, "admin", fp, "alice", sshCl)
 
 		// Also simulate the edge case where B's row still carries the already-finished
 		// op ID and StateRunning when B reconnects after A finished: ClearStaleCorraldHostOp
@@ -4317,7 +4317,7 @@ func TestCorraldFix14_PeerRemoveCrashNormalRunningStates(t *testing.T) {
 			t.Fatalf("UpsertCorraldHost(B): %v", err)
 		}
 
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostB, "admin", fp, "alice", sshCl)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostB, "admin", fp, "alice", sshCl)
 		assertBothOffAndReusable(t, h, admin, hostA, hostB, home)
 	})
 }
@@ -4359,19 +4359,19 @@ func TestCorraldFix15_StartupSweepAndBindingProtection(t *testing.T) {
 		waitCorraldState(t, admin, hostA, gw.StateRunning)
 		sshCl := dialTestSSH(t, sshSrv)
 		t.Cleanup(func() { _ = sshCl.Close() })
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostB, "admin", fp, "alice", sshCl)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostB, "admin", fp, "alice", sshCl)
 		waitCorraldState(t, admin, hostB, gw.StateRunning)
 		return h, admin, adminID, hostA, hostB, fp, home, sshCl
 	}
 
 	restartMgr := func(h *harness, gwID string) {
-		h.srv.corrald.Close()
-		h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+		h.srv.CorraldManager().Close()
+		h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 			Store:     h.store,
 			Dist:      distV1,
 			GatewayID: gwID,
 			SSH:       &webSSHProvider{s: h.srv},
-		})
+		}))
 	}
 
 	assertCleanedAndReusable := func(t *testing.T, h *harness, admin *client, hostA, hostB int64, home string, reinstallHost int64) {
@@ -4424,7 +4424,7 @@ func TestCorraldFix15_StartupSweepAndBindingProtection(t *testing.T) {
 		if op, err := h.store.LatestCorraldOp(context.Background(), hostA); err != nil || op.State != gw.OpFailed || op.ErrorCode != "interrupted" {
 			t.Fatalf("Fix15 regression: startup sweep did not finish crashed remove op: (%+v, %v)", op, err)
 		}
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostB, "admin", fp, "alice", sshCl)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostB, "admin", fp, "alice", sshCl)
 		assertCleanedAndReusable(t, h, admin, hostA, hostB, home, hostB)
 	})
 
@@ -4452,7 +4452,7 @@ func TestCorraldFix15_StartupSweepAndBindingProtection(t *testing.T) {
 			t.Fatalf("Fix15 regression: startup sweep did not mark formerly-off B remove_pending! %+v", chBPost)
 		}
 		// ONLY B reconnects first -> must uninstall and bring BOTH A and B to off!
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostB, "admin", fp, "alice", sshCl)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostB, "admin", fp, "alice", sshCl)
 		assertCleanedAndReusable(t, h, admin, hostA, hostB, home, hostA)
 	})
 
@@ -4473,7 +4473,7 @@ func TestCorraldFix15_StartupSweepAndBindingProtection(t *testing.T) {
 		if op, err := h.store.LatestCorraldOp(context.Background(), hostA); err != nil || op.State != gw.OpFailed || op.ErrorCode != "interrupted" {
 			t.Fatalf("Fix15 regression: startup sweep missed op with cleared active_op_id: (%+v, %v)", op, err)
 		}
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostB, "admin", fp, "alice", sshCl)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostB, "admin", fp, "alice", sshCl)
 		assertCleanedAndReusable(t, h, admin, hostA, hostB, home, hostB)
 	})
 
@@ -4491,7 +4491,7 @@ func TestCorraldFix15_StartupSweepAndBindingProtection(t *testing.T) {
 		}
 
 		restartMgr(h, "gw-f15-pp.local")
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostB, "admin", fp, "alice", sshCl)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostB, "admin", fp, "alice", sshCl)
 		assertCleanedAndReusable(t, h, admin, hostA, hostB, home, hostA)
 	})
 
@@ -4507,7 +4507,7 @@ func TestCorraldFix15_StartupSweepAndBindingProtection(t *testing.T) {
 		if op, err := h.store.LatestCorraldOp(context.Background(), hostA); err != nil || op.State != gw.OpDone {
 			t.Fatalf("expected completed remove op to remain done after restart, got (%+v, %v)", op, err)
 		}
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostB, "admin", fp, "alice", sshCl)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostB, "admin", fp, "alice", sshCl)
 		assertCleanedAndReusable(t, h, admin, hostA, hostB, home, hostB)
 	})
 
@@ -4536,7 +4536,7 @@ func TestCorraldFix15_StartupSweepAndBindingProtection(t *testing.T) {
 		waitCorraldState(t, admin, hostA, gw.StateRunning)
 		sshClOld := dialTestSSH(t, sshOld)
 		defer sshClOld.Close()
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostB, "admin", fpOld, "alice", sshClOld)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostB, "admin", fpOld, "alice", sshClOld)
 		waitCorraldState(t, admin, hostB, gw.StateRunning)
 
 		startCorraldInstall(t, admin, hostNewRef)
@@ -4582,7 +4582,7 @@ func TestCorraldFix15_StartupSweepAndBindingProtection(t *testing.T) {
 		// (simulating DNS/hostname now reaching another machine).
 		sshClNew := dialTestSSH(t, sshNew)
 		defer sshClNew.Close()
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostB, "admin", fpNew, "alice", sshClNew)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostB, "admin", fpNew, "alice", sshClNew)
 
 		// Verify:
 		// 1. NO uninstall ran on sshNew (binary on homeNew still exists!).
@@ -4630,7 +4630,7 @@ func TestCorraldFix15_StartupSweepAndBindingProtection(t *testing.T) {
 		if chAPre.State != gw.StateRemovePending {
 			t.Fatalf("Fix15 Item #2 regression: dropping B's pending removal disturbed peer A! state=%q", chAPre.State)
 		}
-		h.srv.corrald.OnHostConnected(context.Background(), adminID, hostA, "admin", fpOld, "alice", sshClOld)
+		h.srv.CorraldManager().OnHostConnected(context.Background(), adminID, hostA, "admin", fpOld, "alice", sshClOld)
 		chA, err := h.store.CorraldHostByID(context.Background(), hostA)
 		if err != nil {
 			t.Fatal(err)
@@ -4897,17 +4897,17 @@ func TestCorraldFix16RetryRecoversAfterInstallInterruptedBeforeInstallJSON(t *te
 	}
 
 	// Restart gateway manager -> startup sweep transitions host to error.
-	h.srv.corrald.Close()
+	h.srv.CorraldManager().Close()
 	dist, err := gw.LoadDist(v1Dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      dist,
 		GatewayID: gwID,
 		SSH:       &webSSHProvider{s: h.srv},
-	})
+	}))
 
 	chSwept, err := h.store.CorraldHostByID(context.Background(), hostID)
 	if err != nil {

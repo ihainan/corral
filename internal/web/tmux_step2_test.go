@@ -580,10 +580,11 @@ func TestTmuxStep2CorraldProtocolCompat(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sess.Persistence = store.PersistTmux
+		sess.SetPersistence(store.PersistTmux)
 		sess.TmuxSession = "work"
 		sess.SetTmuxIdentity("$0", "504", "/tmp/tmux-1000/default")
-		srv := &Server{store: st, corrald: mgr}
+		srv := &Server{store: st}
+		srv.setCorraldManager(mgr)
 		return srv, sess, &sshCount
 	}
 

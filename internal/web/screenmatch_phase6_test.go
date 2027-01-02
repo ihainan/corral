@@ -262,7 +262,7 @@ func TestScreenMatchPhase6KillSwitchFailClosedAndRPCSurvives(t *testing.T) {
 	})
 	env.srv.screenMatchV2Enabled = false
 	env.srv.approvalReceiptsEnabled = true
-	env.sess.Persistence = store.PersistTmux
+	env.sess.SetPersistence(store.PersistTmux)
 	env.sess.TmuxSession = "s1"
 	env.sess.SetTmuxIdentity("$0", "99", "")
 	env.srv.cfg = &config.Config{ScreenMatchV2: false, ApprovalReceipts: true, ExitedAgents: true}
@@ -426,7 +426,7 @@ func TestScreenMatchPhase6ParallelPendingCallsFailClosed(t *testing.T) {
 	p["keys"] = []string{"1"}
 	p["choice"] = "Yes"
 	// Force SSH fallback to also verify gateway-side V2 refuses ambiguous call_id.
-	fClaude.env.srv.corrald = nil
+	fClaude.env.srv.setCorraldManager(nil)
 	st, rep := fClaude.call("reply", p)
 	if st != http.StatusConflict || rep["error"] != errCodeApprovalTerminalOnly || fClaude.sshSendCalls.Load() != 0 {
 		t.Fatalf("Claude parallel reply = (%d, %+v, ssh=%d), want 409 approval_terminal_only with 0 keys", st, rep, fClaude.sshSendCalls.Load())

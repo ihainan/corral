@@ -695,7 +695,7 @@ func TestAgyACPConvertModeBidirectional(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	termSess.Persistence = store.PersistHerdr
+	termSess.SetPersistence(store.PersistHerdr)
 
 	// 1. Zero-UUID expected_sid -> 409 session_not_committed.
 	rZero := admin.do("POST", "/api/sessions/"+termSessID+"/agents/convert-mode", map[string]any{
@@ -837,7 +837,7 @@ func TestAgyACPConvertModeBidirectional(t *testing.T) {
 	}
 
 	// Temporarily remove termSess from s.terms and clear host mux caps so no mux is available.
-	termSess.Persistence = store.PersistNone
+	termSess.SetPersistence(store.PersistNone)
 	rNoMux := admin.do("POST", "/api/sessions/"+obsACPID+"/agents/convert-mode", map[string]any{
 		"target_mode":       "terminal",
 		"expected_sid":      sid,
@@ -851,7 +851,7 @@ func TestAgyACPConvertModeBidirectional(t *testing.T) {
 	}
 
 	// Restore herdr persistence on termSess -> ACP -> Terminal succeeds cleanly!
-	termSess.Persistence = store.PersistHerdr
+	termSess.SetPersistence(store.PersistHerdr)
 	rBack := admin.do("POST", "/api/sessions/"+obsACPID+"/agents/convert-mode", map[string]any{
 		"target_mode":       "terminal",
 		"expected_sid":      sid,
@@ -1112,7 +1112,7 @@ func TestAgyACPRound1P1FixesCoverage(t *testing.T) {
 		mustStatus(t, sr, http.StatusCreated, "open session")
 		termSessID := sr.json()["id"].(string)
 		termSess, _ := h.srv.terms.Get(uid, termSessID)
-		termSess.Persistence = store.PersistHerdr
+		termSess.SetPersistence(store.PersistHerdr)
 
 		// Publish frontend inst_<hex> on termSess Meta (P1-1).
 		const frontendInst = "inst_a1b2c3d4e5f60718293a4b5c"
@@ -1491,7 +1491,7 @@ func TestAgyACPRound3Fixes(t *testing.T) {
 		mustStatus(t, sr, http.StatusCreated, "open session")
 		termSessID := sr.json()["id"].(string)
 		termSess, _ := h.srv.terms.Get(uid, termSessID)
-		termSess.Persistence = store.PersistHerdr
+		termSess.SetPersistence(store.PersistHerdr)
 
 		h.srv.convertOps = &convertAgyTestOps{
 			closeACP:       func(_ context.Context, _, _ int64, _, _ string) error { return nil },
@@ -1603,7 +1603,7 @@ func TestAgyACPRound3Fixes(t *testing.T) {
 				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
 			}
 		})
-		env.sess.Persistence = store.PersistTmux
+		env.sess.SetPersistence(store.PersistTmux)
 		env.sess.SetTmuxSession("agy-solo")
 		env.sess.SetTmuxIdentity("", "1234", "/tmp/tmux-1000/default")
 
@@ -1641,7 +1641,7 @@ func TestInspectTerminalAgyForConvertLiveScreenAndCanonicalModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = store.PersistHerdr
+	sess.SetPersistence(store.PersistHerdr)
 
 	agyCatalog := parseAgyModels(strings.Join([]string{
 		"gemini-4-neon-high\tGemini Neon (High)",

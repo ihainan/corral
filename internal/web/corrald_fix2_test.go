@@ -79,8 +79,8 @@ func TestCorraldNFSNewMachineFirstInstallDoesNotSkipOrDowngrade(t *testing.T) {
 
 	// Override ProbeOverride so Machine B's probe reports midB (matching CORRALD_TEST_MACHINE_ID).
 	v1Dist, _ := gw.LoadDist(v1Dir)
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      v1Dist,
 		GatewayID: "gw-nfs-c4.local",
@@ -102,7 +102,7 @@ func TestCorraldNFSNewMachineFirstInstallDoesNotSkipOrDowngrade(t *testing.T) {
 			p.HasInstall = false
 			return p, nil
 		},
-	})
+	}))
 
 	hostID, _ := createAndPinHost(t, admin, srv, "nfs-machine-b")
 	startCorraldInstall(t, admin, hostID)
@@ -141,7 +141,7 @@ func TestCorraldHungRPCTimeBudgetAllowsSSHFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("session not found: %v", err)
 	}
-	sess.Persistence = "herdr"
+	sess.SetPersistence("herdr")
 	h.srv.herdrSocks.set(sessID, agents.herdrSock)
 
 	// Start a mock corrald socket that answers hello/resume/health normally,
@@ -198,8 +198,8 @@ func TestCorraldHungRPCTimeBudgetAllowsSSHFallback(t *testing.T) {
 	}()
 
 	dist, _ := gw.LoadDist(v1Dir)
-	h.srv.corrald.Close()
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.CorraldManager().Close()
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store:     h.store,
 		Dist:      dist,
 		GatewayID: "gw-budget.local",
@@ -211,7 +211,7 @@ func TestCorraldHungRPCTimeBudgetAllowsSSHFallback(t *testing.T) {
 				StateDir: filepath.Join(home, ".local", "state", "corral", "corrald", "0123456789ab"),
 			}, nil
 		},
-	})
+	}))
 	hk, err := h.store.HostKey(context.Background(), uid, hostID)
 	if err != nil {
 		t.Fatal(err)
@@ -224,7 +224,7 @@ func TestCorraldHungRPCTimeBudgetAllowsSSHFallback(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	h.srv.corrald.OnHostConnected(context.Background(), uid, hostID, "admin", hk.Fingerprint, "alice", sess.Client())
+	h.srv.CorraldManager().OnHostConnected(context.Background(), uid, hostID, "admin", hk.Fingerprint, "alice", sess.Client())
 
 	// Verify budget calculation directly for both half-remaining and 3s cap.
 	shortCtx, shortCancel := context.WithTimeout(context.Background(), 1*time.Second)

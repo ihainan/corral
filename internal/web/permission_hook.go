@@ -2390,12 +2390,16 @@ func (s *Server) handlePermissionOverflow(ownerID, hostID int64, req proto.Permi
 	}
 	releaseFn := s.permHooks.overflowReleaseFn
 	if releaseFn == nil {
-		if s.corrald == nil {
+		if s.CorraldManager() == nil {
 			s.permHooks.finishOverflowRelease(ownerID, hostID, req.ID, false)
 			return
 		}
 		releaseFn = func(ctx context.Context, uid, hid int64, id string) error {
-			_, err := s.corrald.PermissionRelease(ctx, uid, hid, proto.PermissionReleaseParams{ID: id})
+			mgr := s.CorraldManager()
+			if mgr == nil {
+				return gw.ErrUnavailable
+			}
+			_, err := mgr.PermissionRelease(ctx, uid, hid, proto.PermissionReleaseParams{ID: id})
 			return err
 		}
 	}
@@ -2485,11 +2489,13 @@ func (s *Server) onCorraldPermissionRequest(refs []gw.HostUserRef, req proto.Per
 				go func() {
 					rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
 					defer rcancel()
-					_, _ = s.corrald.PermissionRelease(rctx, ref.UserID, ref.HostID, proto.PermissionReleaseParams{
-						ID:                reqID,
-						Scope:             reqScope,
-						GatewayInstanceID: reqGW,
-					})
+					if mgr := s.CorraldManager(); mgr != nil {
+						_, _ = mgr.PermissionRelease(rctx, ref.UserID, ref.HostID, proto.PermissionReleaseParams{
+							ID:                reqID,
+							Scope:             reqScope,
+							GatewayInstanceID: reqGW,
+						})
+					}
 				}()
 			}
 		}
@@ -2602,11 +2608,13 @@ func (s *Server) onCorraldPermissionSync(refs []gw.HostUserRef, reqs []proto.Per
 					go func() {
 						rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
 						defer rcancel()
-						_, _ = s.corrald.PermissionRelease(rctx, ref.UserID, ref.HostID, proto.PermissionReleaseParams{
-							ID:                reqID,
-							Scope:             reqScope,
-							GatewayInstanceID: reqGW,
-						})
+						if mgr := s.CorraldManager(); mgr != nil {
+							_, _ = mgr.PermissionRelease(rctx, ref.UserID, ref.HostID, proto.PermissionReleaseParams{
+								ID:                reqID,
+								Scope:             reqScope,
+								GatewayInstanceID: reqGW,
+							})
+						}
 					}()
 				}
 			}
@@ -2653,7 +2661,7 @@ func (s *Server) onCorraldPermissionSync(refs []gw.HostUserRef, reqs []proto.Per
 	// P1-06 / P2-04: On corrald reconnect/sync, asynchronously push scoped
 	// Devin policies (including live online client status) and re-register
 	// durable launch bindings so surviving Devin sessions stay wired.
-	if s.corrald != nil && len(refs) > 0 {
+	if s.CorraldManager() != nil && len(refs) > 0 {
 		refsCopy := append([]gw.HostUserRef(nil), refs...)
 		go func() {
 			rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -3845,7 +3853,8 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	if s.corrald == nil {
+	corraldMgr := s.CorraldManager()
+	if corraldMgr == nil {
 		writeError(w, http.StatusConflict, "hook_unavailable", "helper daemon is unavailable")
 		return
 	}
@@ -3949,7 +3958,7 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 	// confirmation from the agent hook/app-server itself (competing resolutions
 	// fail with ErrAlreadyResolved), which is stronger evidence than screen
 	// polling and directly authorizes recording the approval receipt below.
-	res, err := s.corrald.PermissionDecide(ctx, sess.OwnerID, sess.HostID, decideParams)
+	res, err := corraldMgr.PermissionDecide(ctx, sess.OwnerID, sess.HostID, decideParams)
 	if err != nil {
 		if reqAgent == proto.PermissionAgentDevin {
 			var devinRPCErr *proto.RPCError
@@ -4437,7 +4446,8 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 			return
 		}
 	}
-	if s.corrald == nil {
+	corraldMgr := s.CorraldManager()
+	if corraldMgr == nil {
 		writeError(w, http.StatusConflict, "hook_unavailable", "helper daemon is unavailable")
 		return
 	}
@@ -4449,7 +4459,7 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 		relParams.Scope = proto.DevinScopeKey(sess.OwnerID, sess.HostID)
 		relParams.GatewayInstanceID = s.devinGatewayInstanceID()
 	}
-	res, err := s.corrald.PermissionRelease(ctx, sess.OwnerID, sess.HostID, relParams)
+	res, err := corraldMgr.PermissionRelease(ctx, sess.OwnerID, sess.HostID, relParams)
 	if err != nil {
 		var rpcErr *proto.RPCError
 		if errors.As(err, &rpcErr) && rpcErr.Code == proto.ErrAlreadyResolved {

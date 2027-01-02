@@ -164,7 +164,7 @@ func TestConversationPermissionExitPlanModeEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = store.PersistTmux
+	sess.SetPersistence(store.PersistTmux)
 	sess.TmuxSession = "plan-work"
 	sess.TmuxSocket = "/tmp/tmux.sock"
 	sess.SetTmuxSessionID("$9")
@@ -206,7 +206,7 @@ func TestConversationPermissionExitPlanModeEndToEnd(t *testing.T) {
 		h.srv.permHooks.currentSeq,
 		h.srv.onCorraldPermissionSync,
 	)
-	h.srv.corrald = mgr
+	h.srv.setCorraldManager(mgr)
 	mgr.OnHostConnected(ctx, aliceID, hostID, "alice", fp, "alice", sess.Client())
 
 	connDL := time.Now().Add(5 * time.Second)

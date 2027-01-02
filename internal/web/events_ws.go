@@ -1272,8 +1272,10 @@ func (h *eventHub) removeSub(sub *eventSub) {
 	}
 	h.cancelDeferredWakesForUnwatchedLocked(sub.userID)
 	h.mu.Unlock()
-	if h.s != nil && h.s.corrald != nil {
-		h.s.corrald.RemoveWatcher(sub)
+	if h.s != nil {
+		if mgr := h.s.CorraldManager(); mgr != nil {
+			mgr.RemoveWatcher(sub)
+		}
 	}
 	if becameEmpty && h.s != nil {
 		h.s.onWebClientPresenceChanged(sub.userID, false)
@@ -1350,8 +1352,10 @@ func (h *eventHub) RecordBindingWithActivity(ownerID, hostID int64, sessionID, p
 	}
 	h.mu.Unlock()
 
-	if logPath != "" && h.s != nil && h.s.corrald != nil {
-		h.s.corrald.AddHostWatchLog(hostID, logPath)
+	if logPath != "" && h.s != nil {
+		if mgr := h.s.CorraldManager(); mgr != nil {
+			mgr.AddHostWatchLog(hostID, logPath)
+		}
 	}
 }
 
@@ -1379,12 +1383,13 @@ func (h *eventHub) computeCover(sub *eventSub) []int64 {
 	if h.coverFn != nil {
 		return h.coverFn(sub.userID, watched)
 	}
-	if len(watched) == 0 || h.s == nil || h.s.corrald == nil {
+	mgr := h.s.CorraldManager()
+	if len(watched) == 0 || mgr == nil {
 		return []int64{}
 	}
 	covered := make([]int64, 0, len(watched))
 	for _, hid := range watched {
-		if h.s.corrald.IsWatchCovered(sub.userID, hid) {
+		if mgr.IsWatchCovered(sub.userID, hid) {
 			covered = append(covered, hid)
 		}
 	}
@@ -1753,7 +1758,7 @@ func (h *eventHub) NotifyAgentsChanged(ownerID, hostID int64) {
 	if h == nil || ownerID <= 0 || hostID <= 0 {
 		return
 	}
-	if h.s == nil || h.s.corrald == nil || !h.s.corrald.IsWatchCovered(ownerID, hostID) {
+	if mgr := h.s.CorraldManager(); mgr == nil || !mgr.IsWatchCovered(ownerID, hostID) {
 		return
 	}
 	h.mu.Lock()
@@ -2048,8 +2053,8 @@ func (s *Server) apiEventsSocket(w http.ResponseWriter, r *http.Request) {
 		case "watch":
 			owned := s.filterOwnedHosts(ctx, u.ID, msg.Hosts)
 			s.events.handleSubWatch(sub, owned)
-			if s.corrald != nil {
-				s.corrald.SetWatcher(sub, u.ID, owned)
+			if mgr := s.CorraldManager(); mgr != nil {
+				mgr.SetWatcher(sub, u.ID, owned)
 			}
 			s.events.sendCoverIfChanged(sub, false)
 		}

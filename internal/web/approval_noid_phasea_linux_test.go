@@ -103,7 +103,7 @@ func TestNoIDPhaseAFourCombosReplyRefusedAndChatModeAllowed(t *testing.T) {
 						}
 					})
 					sess := env.sess
-					sess.Persistence = combo.persistence
+					sess.SetPersistence(combo.persistence)
 					if combo.persistence == store.PersistTmux {
 						sess.TmuxSession = "s1"
 						sess.SetTmuxIdentity("$0", "99", "/tmp/tmux")
@@ -113,7 +113,7 @@ func TestNoIDPhaseAFourCombosReplyRefusedAndChatModeAllowed(t *testing.T) {
 					env.srv.herdrSocks = herdrSockets{path: map[string]string{sess.ID: "/tmp/herdr.sock"}}
 					env.srv.auth = auth.NewService(env.srv.store, time.Hour, 24*time.Hour)
 					if !combo.useCorrald {
-						env.srv.corrald = nil
+						env.srv.setCorraldManager(nil)
 					}
 					if ag.name == "opencode" {
 						st := env.srv.convos.get(convoStateKey(sess, combo.pane))
@@ -182,13 +182,13 @@ func TestNoIDPhaseAFourCombosReplyRefusedAndChatModeAllowed(t *testing.T) {
 					}
 				})
 				sess := env.sess
-				sess.Persistence = combo.persistence
+				sess.SetPersistence(combo.persistence)
 				if combo.persistence == store.PersistTmux {
 					sess.TmuxSession = "s1"
 					sess.SetTmuxIdentity("$0", "99", "")
 				}
 				if !combo.useCorrald {
-					env.srv.corrald = nil
+					env.srv.setCorraldManager(nil)
 				}
 				dig := strings.Repeat("b", 64)
 				wantHex := hex.EncodeToString([]byte("Allow"))
@@ -317,7 +317,7 @@ func TestNoIDPhaseARound2SameProcessSIDConflictReturnsTerminalOnly(t *testing.T)
 				}
 			})
 			sess := env.sess
-			sess.Persistence = store.PersistTmux
+			sess.SetPersistence(store.PersistTmux)
 			sess.TmuxSession = "s1"
 			sess.SetTmuxIdentity("$0", "99", "/tmp/tmux")
 			env.srv.cfg = &config.Config{}
@@ -383,7 +383,7 @@ func TestNoIDPhaseARound2SummaryCrossSessionBlockedOverSSH(t *testing.T) {
 		}
 	})
 	sess := env.sess
-	sess.Persistence = store.PersistHerdr
+	sess.SetPersistence(store.PersistHerdr)
 
 	// 1. Agy: st has old session A log, current caller/herdr has session B -> MUST NOT read old log.
 	stAgy := env.srv.convos.get(convoStateKey(sess, "w1:p1"))

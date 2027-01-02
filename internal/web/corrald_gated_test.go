@@ -383,11 +383,11 @@ func newFakeGatedEnvWithDynamicFeatures(t *testing.T, featuresFn func() []string
 	s := &Server{
 		store:                   st,
 		terms:                   tm,
-		corrald:                 mgr,
 		perf:                    perf.New(perf.Options{}),
 		screenMatchV2Enabled:    true,
 		approvalReceiptsEnabled: true,
 	}
+	s.setCorraldManager(mgr)
 
 	return &fakeGatedEnv{
 		srv:       s,
@@ -925,7 +925,8 @@ func TestRunGatedErrorFallbackWhitelist(t *testing.T) {
 		t.Cleanup(func() { mgr.Close() })
 		mgr.OnHostConnected(ctx, u.ID, h.ID, "alice", "fp-p", "alice", sshClient)
 
-		s := &Server{store: st, corrald: mgr, perf: perf.New(perf.Options{})}
+		s := &Server{store: st, perf: perf.New(perf.Options{})}
+		s.setCorraldManager(mgr)
 		sess := newTestTermSession(t, u.ID, h.ID, "herdr", sshClient)
 
 		rctx, rcancel := context.WithTimeout(ctx, 3*time.Second)
@@ -1037,7 +1038,7 @@ func TestRunGatedErrorFallbackWhitelist(t *testing.T) {
 		env := newFakeGatedEnv(t, func(conn net.Conn, req proto.Request) {
 			t.Errorf("unexpected corrald RPC %s when corrald is nil", req.Method)
 		})
-		env.srv.corrald = nil
+		env.srv.setCorraldManager(nil)
 		out, err := env.srv.runGated(context.Background(), env.sess, baseReq)
 		if err != nil || string(out) != "ssh-fallback-ok\n" {
 			t.Fatalf("no_client: runGated = (%q, %v)", string(out), err)
@@ -1109,7 +1110,7 @@ func TestConvoPressReplyUnknownResultRecordsDedupDigest(t *testing.T) {
 
 	// Reuse env.sess (already registered in env.srv.terms) as a tmux session.
 	sess := env.sess
-	sess.Persistence = "tmux"
+	sess.SetPersistence("tmux")
 	sess.TmuxSession = "s1"
 	sess.SetTmuxIdentity("$0", "99", "")
 	env.srv.cfg = &config.Config{}

@@ -318,8 +318,8 @@ func (s *Server) convertTerminalToACP(
 
 	// Acquire remote persistent convert flock around stop + resume when running on real SSH.
 	var remoteLockRelease func()
-	if s.convertOps == nil && s.corrald != nil && sess.Client() != nil {
-		if tgt, ok := s.corrald.AgyACPWorkerTargetForHost(u.ID, sess.HostID); ok && tgt.StateDir != "" {
+	if mgr := s.CorraldManager(); s.convertOps == nil && mgr != nil && sess.Client() != nil {
+		if tgt, ok := mgr.AgyACPWorkerTargetForHost(u.ID, sess.HostID); ok && tgt.StateDir != "" {
 			rel, lerr := acquireRemoteConvertLock(ctx, sess.Client(), tgt.StateDir, expectedSID)
 			if lerr != nil {
 				writeError(w, http.StatusConflict, "conversion_in_progress", "another conversion for this session is already in progress on the host")
@@ -412,8 +412,8 @@ func (s *Server) convertACPToTerminal(
 	}
 
 	var snap proto.AgyACPSessionSnap
-	if s.corrald != nil {
-		if got, err := s.corrald.AgyACPGet(ctx, u.ID, sess.HostID, acpSID); err == nil && got != nil {
+	if mgr := s.CorraldManager(); mgr != nil {
+		if got, err := mgr.AgyACPGet(ctx, u.ID, sess.HostID, acpSID); err == nil && got != nil {
 			snap = *got
 		}
 	}
@@ -487,8 +487,8 @@ func (s *Server) convertACPToTerminal(
 
 	// Acquire remote convert lock when running on real SSH.
 	var remoteLockRelease func()
-	if s.convertOps == nil && s.corrald != nil && targetSess.Client() != nil {
-		if tgt, ok := s.corrald.AgyACPWorkerTargetForHost(u.ID, sess.HostID); ok && tgt.StateDir != "" {
+	if mgr := s.CorraldManager(); s.convertOps == nil && mgr != nil && targetSess.Client() != nil {
+		if tgt, ok := mgr.AgyACPWorkerTargetForHost(u.ID, sess.HostID); ok && tgt.StateDir != "" {
 			rel, lerr := acquireRemoteConvertLock(ctx, targetSess.Client(), tgt.StateDir, expectedSID)
 			if lerr != nil {
 				writeError(w, http.StatusConflict, "conversion_in_progress", "another conversion for this session is already in progress on the host")
@@ -507,8 +507,8 @@ func (s *Server) convertACPToTerminal(
 	requireIdle := confirmBusyToken == ""
 	if s.convertOps != nil && s.convertOps.closeACP != nil {
 		err = s.convertOps.closeACP(ctx, u.ID, sess.HostID, expectedSID, snap.WorkerInstanceID)
-	} else if s.corrald != nil {
-		_, err = s.corrald.AgyACPClose(ctx, u.ID, sess.HostID, proto.AgyACPCloseParams{
+	} else if mgr := s.CorraldManager(); mgr != nil {
+		_, err = mgr.AgyACPClose(ctx, u.ID, sess.HostID, proto.AgyACPCloseParams{
 			SID:              expectedSID,
 			ExpectedInstance: snap.WorkerInstanceID,
 			ForceCancel:      !requireIdle,
@@ -522,8 +522,8 @@ func (s *Server) convertACPToTerminal(
 			// Worker became busy concurrently: re-read snapshot and issue confirm_busy_token!
 			latestBusy := busy
 			latestBusy.TurnActive = true
-			if s.corrald != nil {
-				if fresh, ferr := s.corrald.AgyACPGet(ctx, u.ID, sess.HostID, expectedSID); ferr == nil && fresh != nil {
+			if mgr := s.CorraldManager(); mgr != nil {
+				if fresh, ferr := mgr.AgyACPGet(ctx, u.ID, sess.HostID, expectedSID); ferr == nil && fresh != nil {
 					latestBusy.TurnActive = fresh.Phase == proto.AgyACPPhaseStreaming || fresh.Phase == proto.AgyACPPhaseDraining || latestBusy.TurnActive
 					latestBusy.TurnID = acpSnapTurnID(*fresh)
 					latestBusy.PendingPermissions = len(fresh.PendingPermissions)

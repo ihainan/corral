@@ -110,10 +110,11 @@ func (s *Server) agyACPReadinessForHost(ownerID int64, h *store.Host) (bool, str
 	if s == nil || h == nil || ownerID <= 0 {
 		return false, "corrald_not_running"
 	}
-	if s.corrald == nil {
+	mgr := s.CorraldManager()
+	if mgr == nil {
 		return false, "corrald_not_running"
 	}
-	avail, reason := s.corrald.AgyACPReadiness(ownerID, h.ID)
+	avail, reason := mgr.AgyACPReadiness(ownerID, h.ID)
 	if !avail {
 		return false, reason
 	}
@@ -464,15 +465,19 @@ func (m *hostObserverManager) GetACPSnap(ownerID, hostID int64, sid string) (pro
 // merges it race-freely into hostObserverManager without ever deleting entries
 // registered concurrently while the RPC was in flight.
 func (m *hostObserverManager) ReconcileACPHost(ctx context.Context, ownerID, hostID int64, hostName string, sshClient *ssh.Client) {
-	if m == nil || m.s == nil || m.s.corrald == nil || ownerID <= 0 || hostID <= 0 {
+	if m == nil || m.s == nil || ownerID <= 0 || hostID <= 0 {
 		return
 	}
-	if !m.s.corrald.SupportsAgyACP(ownerID, hostID) {
+	mgr := m.s.CorraldManager()
+	if mgr == nil {
+		return
+	}
+	if !mgr.SupportsAgyACP(ownerID, hostID) {
 		return
 	}
 	scanGen := m.acpGen.Add(1)
 	lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	list, err := m.s.corrald.AgyACPList(lctx, ownerID, hostID)
+	list, err := mgr.AgyACPList(lctx, ownerID, hostID)
 	cancel()
 	if err != nil {
 		return
@@ -833,14 +838,15 @@ func (s *Server) spawnAgyACPWorkerRemote(
 	worktreeBranch string,
 	existingClient *ssh.Client,
 ) (*spawnACPResult, error) {
-	if s.corrald == nil {
+	mgr := s.CorraldManager()
+	if mgr == nil {
 		return nil, &agyACPWorkerErr{Code: "corrald_not_running", Detail: "corrald helper daemon is not running"}
 	}
-	avail, reason := s.corrald.AgyACPReadiness(ownerID, hostID)
+	avail, reason := mgr.AgyACPReadiness(ownerID, hostID)
 	if !avail {
 		return nil, &agyACPWorkerErr{Code: reason, Detail: "corrald is not ready for Antigravity ACP"}
 	}
-	target, ok := s.corrald.AgyACPWorkerTargetForHost(ownerID, hostID)
+	target, ok := mgr.AgyACPWorkerTargetForHost(ownerID, hostID)
 	if !ok {
 		return nil, &agyACPWorkerErr{Code: "corrald_not_running", Detail: "cannot resolve corrald paths on host"}
 	}
@@ -902,7 +908,7 @@ func (s *Server) spawnAgyACPWorkerRemote(
 	gotSnap := false
 	for i := 0; i < acpReconcileGetRetries; i++ {
 		gctx, gcancel := context.WithTimeout(ctx, 3*time.Second)
-		got, gerr := s.corrald.AgyACPGet(gctx, ownerID, hostID, sid)
+		got, gerr := mgr.AgyACPGet(gctx, ownerID, hostID, sid)
 		gcancel()
 		if gerr == nil && got != nil {
 			snap = *got
@@ -1026,16 +1032,18 @@ func (s *Server) replayAgyACPNewAgentRun(w http.ResponseWriter, r *http.Request,
 					alive = true
 				}
 			}
-			if !alive && s.corrald != nil {
-				gctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-				snap, err := s.corrald.AgyACPGet(gctx, ownerID, hostID, parsed.ACPSID)
-				cancel()
-				if err == nil && snap != nil {
-					alive = true
-				} else if isAgyACPNotFoundErr(err) {
-					s.newAgents.deleteRun(runKey, existing)
-					writeError(w, http.StatusGone, "gone", "the previously started Antigravity ACP session is no longer running")
-					return
+			if !alive {
+				if mgr := s.CorraldManager(); mgr != nil {
+					gctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+					snap, err := mgr.AgyACPGet(gctx, ownerID, hostID, parsed.ACPSID)
+					cancel()
+					if err == nil && snap != nil {
+						alive = true
+					} else if isAgyACPNotFoundErr(err) {
+						s.newAgents.deleteRun(runKey, existing)
+						writeError(w, http.StatusGone, "gone", "the previously started Antigravity ACP session is no longer running")
+						return
+					}
 				}
 			}
 		}
@@ -1354,9 +1362,9 @@ func (s *Server) closeACPSessionHTTP(w http.ResponseWriter, r *http.Request, own
 		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return
 	}
-	if s.corrald != nil {
+	if mgr := s.CorraldManager(); mgr != nil {
 		cctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-		_, cerr := s.corrald.AgyACPClose(cctx, ownerID, sess.HostID, proto.AgyACPCloseParams{
+		_, cerr := mgr.AgyACPClose(cctx, ownerID, sess.HostID, proto.AgyACPCloseParams{
 			SID:         acpSID,
 			ForceCancel: true,
 		})
@@ -1405,8 +1413,8 @@ func (s *Server) restartAgyACPAgent(ctx context.Context, w http.ResponseWriter, 
 		}
 	}
 	var snap proto.AgyACPSessionSnap
-	if s.corrald != nil {
-		if got, err := s.corrald.AgyACPGet(ctx, sess.OwnerID, sess.HostID, acpSID); err == nil && got != nil {
+	if mgr := s.CorraldManager(); mgr != nil {
+		if got, err := mgr.AgyACPGet(ctx, sess.OwnerID, sess.HostID, acpSID); err == nil && got != nil {
 			snap = *got
 		}
 	}
@@ -1419,7 +1427,7 @@ func (s *Server) restartAgyACPAgent(ctx context.Context, w http.ResponseWriter, 
 		snap.CWD = "~"
 	}
 
-	if s.corrald != nil {
+	if mgr := s.CorraldManager(); mgr != nil {
 		closeParams := proto.AgyACPCloseParams{
 			SID:         acpSID,
 			ForceCancel: !requireIdle,
@@ -1428,7 +1436,7 @@ func (s *Server) restartAgyACPAgent(ctx context.Context, w http.ResponseWriter, 
 		if requireIdle {
 			closeParams.ExpectedInstance = snap.WorkerInstanceID
 		}
-		if _, err := s.corrald.AgyACPClose(ctx, sess.OwnerID, sess.HostID, closeParams); err != nil {
+		if _, err := mgr.AgyACPClose(ctx, sess.OwnerID, sess.HostID, closeParams); err != nil {
 			if requireIdle && isAgyACPBusyErr(err) {
 				writeErrorExtra(w, http.StatusConflict, "agent_busy_confirm",
 					"Antigravity session has active work or uses a shared CLI server; confirm before restarting",
@@ -1479,18 +1487,19 @@ func (s *Server) apiConversationACPRetryAuth(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusConflict, "unsupported", "session is not running in Antigravity ACP mode")
 		return
 	}
-	if s.corrald == nil {
+	mgr := s.CorraldManager()
+	if mgr == nil {
 		writeError(w, http.StatusConflict, "corrald_not_running", "helper daemon is not running")
 		return
 	}
 	acpSID := strings.TrimSpace(sess.IdentityTuple.SessionID)
-	res, err := s.corrald.AgyACPRetryAuth(r.Context(), sess.OwnerID, sess.HostID, proto.AgyACPRetryAuthParams{SID: acpSID})
+	res, err := mgr.AgyACPRetryAuth(r.Context(), sess.OwnerID, sess.HostID, proto.AgyACPRetryAuthParams{SID: acpSID})
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "host_error", "could not retry authentication on host")
 		return
 	}
 	if s.observer != nil {
-		if snap, gerr := s.corrald.AgyACPGet(r.Context(), sess.OwnerID, sess.HostID, acpSID); gerr == nil && snap != nil {
+		if snap, gerr := mgr.AgyACPGet(r.Context(), sess.OwnerID, sess.HostID, acpSID); gerr == nil && snap != nil {
 			s.observer.UpsertACPSession(sess.OwnerID, sess.HostID, sess.HostName, *snap, nil)
 		}
 	}
@@ -1515,9 +1524,9 @@ func (s *Server) readConversationAgyACP(w http.ResponseWriter, r *http.Request, 
 	}
 
 	var snap *proto.AgyACPSessionSnap
-	if s.corrald != nil {
+	if mgr := s.CorraldManager(); mgr != nil {
 		gctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		got, err := s.corrald.AgyACPGet(gctx, sess.OwnerID, sess.HostID, acpSID)
+		got, err := mgr.AgyACPGet(gctx, sess.OwnerID, sess.HostID, acpSID)
 		cancel()
 		if err == nil && got != nil {
 			snap = got
@@ -1537,8 +1546,8 @@ func (s *Server) readConversationAgyACP(w http.ResponseWriter, r *http.Request, 
 
 	// Determine transcript_full.jsonl path from corrald's known remote home dir.
 	homeDir := ""
-	if s.corrald != nil {
-		if tgt, ok := s.corrald.AgyACPWorkerTargetForHost(sess.OwnerID, sess.HostID); ok {
+	if mgr := s.CorraldManager(); mgr != nil {
+		if tgt, ok := mgr.AgyACPWorkerTargetForHost(sess.OwnerID, sess.HostID); ok {
 			homeDir = strings.TrimRight(strings.TrimSpace(tgt.HomeDir), "/")
 		}
 	}
@@ -1848,7 +1857,8 @@ func (s *Server) convoPressAgyACP(w http.ResponseWriter, r *http.Request, what s
 		return
 	}
 
-	if s.corrald == nil {
+	mgr := s.CorraldManager()
+	if mgr == nil {
 		writeError(w, http.StatusConflict, "corrald_not_running", "helper daemon is not running")
 		return
 	}
@@ -1879,7 +1889,7 @@ func (s *Server) convoPressAgyACP(w http.ResponseWriter, r *http.Request, what s
 			sendStartedAtMs = s.store.Now().UnixMilli()
 		}
 		blocks := s.buildACPPromptBlocks(text)
-		res, err := s.corrald.AgyACPPrompt(ctx, sess.OwnerID, sess.HostID, proto.AgyACPPromptParams{
+		res, err := mgr.AgyACPPrompt(ctx, sess.OwnerID, sess.HostID, proto.AgyACPPromptParams{
 			SID:          acpSID,
 			OperationID:  randomUUIDv4(),
 			PromptBlocks: blocks,
@@ -1905,7 +1915,7 @@ func (s *Server) convoPressAgyACP(w http.ResponseWriter, r *http.Request, what s
 		})
 
 	case "interrupt":
-		res, err := s.corrald.AgyACPCancel(ctx, sess.OwnerID, sess.HostID, proto.AgyACPCancelParams{
+		res, err := mgr.AgyACPCancel(ctx, sess.OwnerID, sess.HostID, proto.AgyACPCancelParams{
 			SID: acpSID,
 		})
 		if err != nil {
@@ -1925,7 +1935,7 @@ func (s *Server) convoPressAgyACP(w http.ResponseWriter, r *http.Request, what s
 			writeError(w, http.StatusBadRequest, "bad_request", "unsupported mode")
 			return
 		}
-		res, err := s.corrald.AgyACPSetMode(ctx, sess.OwnerID, sess.HostID, proto.AgyACPSetModeParams{
+		res, err := mgr.AgyACPSetMode(ctx, sess.OwnerID, sess.HostID, proto.AgyACPSetModeParams{
 			SID:    acpSID,
 			ModeID: acpMode,
 		})
@@ -1944,7 +1954,7 @@ func (s *Server) convoPressAgyACP(w http.ResponseWriter, r *http.Request, what s
 		})
 
 	case "models":
-		snap, err := s.corrald.AgyACPGet(ctx, sess.OwnerID, sess.HostID, acpSID)
+		snap, err := mgr.AgyACPGet(ctx, sess.OwnerID, sess.HostID, acpSID)
 		if err != nil || snap == nil {
 			writeError(w, http.StatusBadGateway, "host_error", "could not list models from Antigravity ACP")
 			return
@@ -1985,7 +1995,7 @@ func (s *Server) convoPressAgyACP(w http.ResponseWriter, r *http.Request, what s
 			return
 		}
 		// Allow matching by display Name or ModelID.
-		if snap, err := s.corrald.AgyACPGet(ctx, sess.OwnerID, sess.HostID, acpSID); err == nil && snap != nil {
+		if snap, err := mgr.AgyACPGet(ctx, sess.OwnerID, sess.HostID, acpSID); err == nil && snap != nil {
 			for _, m := range snap.AvailableModels {
 				if strings.EqualFold(m.ModelID, targetModel) || strings.EqualFold(m.Name, targetModel) {
 					targetModel = m.ModelID
@@ -1993,7 +2003,7 @@ func (s *Server) convoPressAgyACP(w http.ResponseWriter, r *http.Request, what s
 				}
 			}
 		}
-		res, err := s.corrald.AgyACPSetModel(ctx, sess.OwnerID, sess.HostID, proto.AgyACPSetModelParams{
+		res, err := mgr.AgyACPSetModel(ctx, sess.OwnerID, sess.HostID, proto.AgyACPSetModelParams{
 			SID:     acpSID,
 			ModelID: targetModel,
 		})
@@ -2006,7 +2016,7 @@ func (s *Server) convoPressAgyACP(w http.ResponseWriter, r *http.Request, what s
 			"model": res.CurrentModelID,
 		}
 		if eff := strings.TrimSpace(b.Effort); eff != "" {
-			if eres, eerr := s.corrald.AgyACPSetEffort(ctx, sess.OwnerID, sess.HostID, proto.AgyACPSetEffortParams{
+			if eres, eerr := mgr.AgyACPSetEffort(ctx, sess.OwnerID, sess.HostID, proto.AgyACPSetEffortParams{
 				SID:    acpSID,
 				Effort: eff,
 			}); eerr == nil && eres != nil {
@@ -2021,7 +2031,7 @@ func (s *Server) convoPressAgyACP(w http.ResponseWriter, r *http.Request, what s
 			writeError(w, http.StatusBadRequest, "bad_request", "effort is required")
 			return
 		}
-		res, err := s.corrald.AgyACPSetEffort(ctx, sess.OwnerID, sess.HostID, proto.AgyACPSetEffortParams{
+		res, err := mgr.AgyACPSetEffort(ctx, sess.OwnerID, sess.HostID, proto.AgyACPSetEffortParams{
 			SID:    acpSID,
 			Effort: eff,
 		})

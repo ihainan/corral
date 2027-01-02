@@ -592,7 +592,10 @@ func TestBug3_AgyNoLogAndOpenCodeZeroTurnRebind(t *testing.T) {
 		if err := os.WriteFile(tfPath, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		old := time.Now().Add(-120 * time.Second)
+		old := time.Now().Add(-24 * time.Hour)
+		if fi, err := os.Stat(fmt.Sprintf("/proc/%d", myPID)); err == nil {
+			old = fi.ModTime().Add(-120 * time.Second)
+		}
 		if err := os.Chtimes(tfPath, old, old); err != nil {
 			t.Fatal(err)
 		}

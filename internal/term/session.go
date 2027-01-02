@@ -2229,6 +2229,13 @@ func (s *Session) CurrentPersistence() string {
 	return s.Persistence
 }
 
+// SetPersistence updates the session's active persistence mode safely under mu.
+func (s *Session) SetPersistence(p string) {
+	s.mu.Lock()
+	s.Persistence = p
+	s.mu.Unlock()
+}
+
 // CurrentNoMux reports whether the session fell back to (or was opened as) a
 // plain shell because tmux/herdr is unavailable on the host.
 func (s *Session) CurrentNoMux() bool {

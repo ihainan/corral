@@ -129,7 +129,7 @@ func newPhase4ReplyFixture(
 		}
 	})
 	if !withCorrald {
-		f.env.srv.corrald = nil
+		f.env.srv.setCorraldManager(nil)
 	}
 	f.env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
 		return func(ch ssh.Channel) {
@@ -162,7 +162,7 @@ func newPhase4ReplyFixture(
 	})
 
 	sess := f.env.sess
-	sess.Persistence = "tmux"
+	sess.SetPersistence("tmux")
 	sess.TmuxSession = "s1"
 	sess.SetTmuxIdentity("$0", "99", "")
 	f.env.srv.cfg = &config.Config{}
@@ -755,7 +755,7 @@ func TestScreenMatchPhase4StructuredRPCToolUseIDPassthrough(t *testing.T) {
 			_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
 		}
 	})
-	env.sess.Persistence = "tmux"
+	env.sess.SetPersistence("tmux")
 	env.sess.TmuxSession = "s1"
 	env.sess.SetTmuxIdentity("$0", "99", "")
 	env.srv.cfg = &config.Config{}
@@ -1414,7 +1414,7 @@ func TestRound3UnconditionalDigestGuardV2OffSpaceHerdrTwoStepAndPermissionRegist
 				_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
 			}
 		})
-		env.sess.Persistence = "tmux"
+		env.sess.SetPersistence("tmux")
 		env.sess.TmuxSession = "s1"
 		env.srv.cfg = &config.Config{}
 		env.srv.approvalReceiptsEnabled = true

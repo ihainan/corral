@@ -211,7 +211,7 @@ func TestRound5Item3_ClaudeRPCTmuxPaneMustMatchLiveClaudeSession(t *testing.T) {
 			}
 		})
 		env.srv.approvalReceiptsEnabled = true
-		env.sess.Persistence = store.PersistTmux
+		env.sess.SetPersistence(store.PersistTmux)
 		env.sess.TmuxSession = "corral-test"
 		env.sess.SetTmuxIdentity("$1", "99", "/tmp/tmux-1000/default")
 		env.srv.cfg = &config.Config{}
@@ -481,7 +481,7 @@ func TestRound5Item6_DefaultOffClaudeRPCSkipsRemoteTmuxPaneVerification(t *testi
 	// Switches explicitly OFF (default)!
 	env.srv.approvalReceiptsEnabled = false
 	env.srv.screenMatchV2Enabled = false
-	env.sess.Persistence = store.PersistTmux
+	env.sess.SetPersistence(store.PersistTmux)
 	env.sess.TmuxSession = "corral-test"
 	env.sess.SetTmuxIdentity("$1", "99", "/tmp/tmux-1000/default")
 	env.srv.cfg = &config.Config{}

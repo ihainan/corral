@@ -215,7 +215,7 @@ type Server struct {
 	loginRevokeMu       sync.RWMutex    // orders last-login revocation against Reattach installation
 	perf                *perf.Tracker
 	perfDaily           *corraldPerfDaily
-	corrald             *gw.Manager
+	corrald             atomic.Pointer[gw.Manager]
 	corraldHints        corraldHintTracker
 	corraldNotify       corraldNotifier
 	onCorraldNotifySend func(userID int64, note notify.Note) // test hook, nil in production
@@ -408,7 +408,7 @@ func New(d Deps) *Server {
 			prevDisabled(userID)
 		}
 		s.dropCorraldUser(userID)
-		if mgr := s.corrald; mgr != nil {
+		if mgr := s.CorraldManager(); mgr != nil {
 			go func(m *gw.Manager, uid int64) {
 				cctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				defer cancel()

@@ -623,8 +623,8 @@ func (s *Server) Close() {
 		if s.events != nil {
 			s.events.Close()
 		}
-		if s.corrald != nil {
-			s.corrald.Close()
+		if mgr := s.CorraldManager(); mgr != nil {
+			mgr.Close()
 		}
 		if s.perfDaily != nil {
 			s.perfDaily.Close()

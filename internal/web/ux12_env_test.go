@@ -539,7 +539,7 @@ func TestUX12EnvCorraldPreconditionAndBootstrap(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "corrald-linux-amd64")
 	_ = os.WriteFile(bin, []byte("fake"), 0o755)
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store: h.srv.store,
 		Dist: &gw.Dist{
 			Version:      "0.5.0",
@@ -547,7 +547,7 @@ func TestUX12EnvCorraldPreconditionAndBootstrap(t *testing.T) {
 			ManifestHash: "abc123",
 		},
 		SSH: &webSSHProvider{s: h.srv},
-	})
+	}))
 
 	// Create a new host with NO pinned host key and NO open terminal session.
 	srv := h.sshServer(t.TempDir())
@@ -599,12 +599,12 @@ func TestUX12EnvCorraldPreconditionAndBootstrap(t *testing.T) {
 		HostID: askHost.ID, State: gw.StateRunning, BoundFingerprint: "fp-online", BoundUsername: "alice",
 		ManifestJSON: string(baseJSON), Version: "0.4.0", Release: 400,
 	})
-	h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+	h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 		Store: h.srv.store,
 		Dist:  &gw.Dist{Version: "0.5.0", Release: 500, Manifest: targetM, ManifestHash: targetHash},
 		SSH:   &stubWebSSH{bindings: map[int64][2]string{askHost.ID: {"alice", "fp-online"}}},
-	})
-	t.Cleanup(func() { h.srv.corrald.Close() })
+	}))
+	t.Cleanup(func() { h.srv.CorraldManager().Close() })
 
 	// replace=false on an online corrald reaches StartUpdateWithBase (202 Accepted), not 409 corrald_needs_session.
 	rUpd := alice.do("POST", fmt.Sprintf("/api/hosts/%d/corrald/update", askHost.ID), map[string]any{
@@ -613,7 +613,7 @@ func TestUX12EnvCorraldPreconditionAndBootstrap(t *testing.T) {
 		"replace":            false,
 	})
 	mustStatus(t, rUpd, http.StatusAccepted, "online corrald update bypasses SSH precondition")
-	_ = h.srv.corrald.WaitOpsIdle(ctx)
+	_ = h.srv.CorraldManager().WaitOpsIdle(ctx)
 
 	// replace=true still triggers checkCorraldSSHPrecondition (409 corrald_needs_session).
 	rRep := alice.do("POST", fmt.Sprintf("/api/hosts/%d/corrald/update", askHost.ID), map[string]any{

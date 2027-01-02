@@ -310,7 +310,7 @@ func TestCodexPermissionAuditAndValidationHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.Persistence = store.PersistTmux
+	s.SetPersistence(store.PersistTmux)
 	s.TmuxSession = "codex-work"
 	s.TmuxSocket = "/tmp/tmux-1000/default"
 	s.SetTmuxSessionID("$42")

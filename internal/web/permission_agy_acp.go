@@ -26,10 +26,11 @@ func (s *Server) agyACPPermissionAllowed(ownerID, hostID int64) bool {
 	if s == nil || ownerID <= 0 || hostID <= 0 {
 		return false
 	}
-	if s.corrald == nil {
+	mgr := s.CorraldManager()
+	if mgr == nil {
 		return true // tests without corrald manager
 	}
-	return s.corrald.SupportsAgyACP(ownerID, hostID)
+	return mgr.SupportsAgyACP(ownerID, hostID)
 }
 
 // matchesAgyACPSessionCtx verifies that ctx is an observed ACP session whose

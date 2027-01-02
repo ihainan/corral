@@ -1478,8 +1478,8 @@ func (s *Server) switchHostToKey(w http.ResponseWriter, r *http.Request, u *stor
 		if endpointChanged || usernameChanged {
 			_ = s.store.ClearHostCapabilities(bg, u.ID, h.ID)
 			_ = s.store.MarkCorraldRebind(bg, h.ID)
-			if s.corrald != nil {
-				s.corrald.DetachHost(h.ID)
+			if mgr := s.CorraldManager(); mgr != nil {
+				mgr.DetachHost(h.ID)
 			}
 			s.corraldHints.forgetHost(u.ID, h.ID)
 			s.permHooks.invalidateHostBackend(u.ID, h.ID)

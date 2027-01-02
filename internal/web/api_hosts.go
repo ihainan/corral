@@ -863,8 +863,8 @@ func (s *Server) updateHost(w http.ResponseWriter, r *http.Request, b *hostBody)
 	if endpointChanged || usernameChanged {
 		_ = s.store.ClearHostCapabilities(bg, u.ID, h.ID)
 		_ = s.store.MarkCorraldRebind(bg, h.ID)
-		if s.corrald != nil {
-			s.corrald.DetachHost(h.ID)
+		if mgr := s.CorraldManager(); mgr != nil {
+			mgr.DetachHost(h.ID)
 		}
 		s.corraldHints.forgetHost(u.ID, h.ID)
 		s.permHooks.invalidateHostBackend(u.ID, h.ID)
@@ -977,30 +977,30 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) {
 			if sshClient == nil {
 				reachable = false
 			}
-			if s.corrald != nil && opts.RemoveCorrald {
+			if mgr := s.CorraldManager(); mgr != nil && opts.RemoveCorrald {
 				if sshClient != nil {
 					s.bestEffortUninstallDevinHook(r.Context(), u.ID, h.ID, sshClient)
 				}
-				co := s.corrald.DeleteHostCleanup(r.Context(), u.ID, h.ID, u.Username, fp, h.Username, true, sshClient)
+				co := mgr.DeleteHostCleanup(r.Context(), u.ID, h.ID, u.Username, fp, h.Username, true, sshClient)
 				corraldOutcome = co
 				if co != nil && co.State == "removed" {
 					s.audit(r, "corrald.remove", hostTarget(h), map[string]any{"via": "host.delete"})
 				}
-			} else if s.corrald != nil {
-				_ = s.corrald.DeleteHostCleanup(r.Context(), u.ID, h.ID, u.Username, fp, h.Username, false, nil)
+			} else if mgr != nil {
+				_ = mgr.DeleteHostCleanup(r.Context(), u.ID, h.ID, u.Username, fp, h.Username, false, nil)
 			}
 			if opts.StopVSCode || opts.RemoveVSCode {
 				vscodeOutcome = s.deleteHostCodeCleanup(r.Context(), sshClient, opts.StopVSCode, opts.RemoveVSCode)
 			}
 			release()
-		} else if s.corrald != nil {
+		} else if mgr := s.CorraldManager(); mgr != nil {
 			// All three options explicitly false: cancel any in-progress op and unregister without remote cleanup.
-			_ = s.corrald.DeleteHostCleanup(r.Context(), u.ID, h.ID, u.Username, fp, h.Username, false, nil)
+			_ = mgr.DeleteHostCleanup(r.Context(), u.ID, h.ID, u.Username, fp, h.Username, false, nil)
 		}
 	} else {
 		// Legacy DELETE without request body: unregister corrald best-effort and stop VS Code async.
-		if s.corrald != nil {
-			_ = s.corrald.DeleteHostCleanup(r.Context(), u.ID, h.ID, u.Username, fp, h.Username, false, nil)
+		if mgr := s.CorraldManager(); mgr != nil {
+			_ = mgr.DeleteHostCleanup(r.Context(), u.ID, h.ID, u.Username, fp, h.Username, false, nil)
 		}
 		stopCode = s.codeStopperFor(r.Context(), h)
 	}
@@ -1015,7 +1015,7 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Deleted first, then closed: a connect finishing now fails its host re-check.
-	if s.corrald != nil {
+	if mgr := s.CorraldManager(); mgr != nil {
 		detachFP := acct.fingerprint
 		if detachFP == "" {
 			detachFP = fp
@@ -1024,7 +1024,7 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) {
 		if detachUser == "" {
 			detachUser = h.Username
 		}
-		s.corrald.DetachHostAccount(h.ID, detachFP, detachUser)
+		mgr.DetachHostAccount(h.ID, detachFP, detachUser)
 	}
 	s.exitedAgents.forgetHost(u.ID, h.ID)
 	s.onCorraldHostRemoved(r.Context(), u.ID, acct)

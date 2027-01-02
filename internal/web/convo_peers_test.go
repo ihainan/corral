@@ -585,7 +585,7 @@ func TestPeerFix3AndFix4Scenarios(t *testing.T) {
 
 		// Seed convoScans with a completed full scan result so refreshCodexClaims
 		// consumes it synchronously without any SSH/remote command.
-		fullCmd := convoLocateCommand(sess.Persistence, sess.CurrentTmuxSession(), "")
+		fullCmd := convoLocateCommand(sess.CurrentPersistence(), sess.CurrentTmuxSession(), "")
 		scanOut := convoRec(
 			"pid=700", "start=7700", "procstart=7700", "agent=claude",
 			"sid="+sid, "HERDR_PANE_ID=w1:p1", "HERDR_SOCKET_PATH="+sock,

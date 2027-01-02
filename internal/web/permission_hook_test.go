@@ -616,7 +616,7 @@ func TestConversationPermissionFailClosedOwnershipAndAuditHygiene(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.Persistence = store.PersistHerdr
+		s.SetPersistence(store.PersistHerdr)
 		s.SetHerdrIdentity(pair.sock, "/tmp/herdr-dir")
 		h.srv.herdrSocks.set(pair.sid, pair.sock)
 	}
@@ -753,7 +753,7 @@ func TestConversationPermissionTmuxSessionsAndAudit(t *testing.T) {
 		if err != nil {
 			t.Fatalf("terms.Get(%d, %s): %v", ownerID, sid, err)
 		}
-		sess.Persistence = store.PersistTmux
+		sess.SetPersistence(store.PersistTmux)
 		sess.TmuxSession = tmuxName
 		sess.TmuxSocket = tmuxSock
 		if tmuxID != "" {

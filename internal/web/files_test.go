@@ -776,7 +776,7 @@ func TestCodexTmuxNamedNowInteractiveAndBusy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = "tmux"
+	sess.SetPersistence("tmux")
 	sess.TmuxSession = "s1"
 
 	var (
@@ -965,7 +965,7 @@ func TestInteractiveEndpointsReturn429SSHChannelsBusyWhenFull(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = "tmux"
+	sess.SetPersistence("tmux")
 	sess.TmuxSession = "s1"
 
 	// Fill all remaining 8 slots (4 Pane + 4 SFTP on top of 1 Terminal = 9/9).
@@ -1161,7 +1161,7 @@ func TestConversationOlderPreReadUsesInteractivePriority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = "tmux"
+	sess.SetPersistence("tmux")
 	sess.TmuxSession = "s1"
 
 	const sid = "11111111-2222-3333-4444-555555555555"
@@ -1243,7 +1243,7 @@ func TestCodexStillFreshBackgroundVsInteractive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = "tmux"
+	sess.SetPersistence("tmux")
 	sess.TmuxSession = "s1"
 
 	freshRecord := strings.Join([]string{
@@ -1310,7 +1310,7 @@ func TestOpenCodeModelSettingsRewindAndSentEnterBusyMapping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = "tmux"
+	sess.SetPersistence("tmux")
 	sess.TmuxSession = "s1"
 
 	// Fill all remaining 8 slots -> 9/9 full.
@@ -1383,7 +1383,7 @@ func TestOpenCodePollBusyPreservesExistingBindAndHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = "tmux"
+	sess.SetPersistence("tmux")
 	sess.TmuxSession = "s1"
 
 	const (
@@ -1418,7 +1418,7 @@ func TestOpenCodePollBusyPreservesExistingBindAndHistory(t *testing.T) {
 		"panetty=/dev/pts/3",
 		"pid=2222\nstart=33333\nprocstart=33333\nsid=" + convoNoSession + "\nfg=1\nagent=opencode\ncwd=/tmp/proj\nlog=" + ocPath + "\nTMUX=/tmp/tmux-1000/default,999,0\nTMUX_PANE=%3\ntty=/dev/pts/3",
 	}, "\x00")
-	scanKey := sess.ID + "\x00" + convoLocateCommand(sess.Persistence, sess.TmuxSession, "")
+	scanKey := sess.ID + "\x00" + convoLocateCommand(sess.CurrentPersistence(), sess.CurrentTmuxSession(), "")
 	cached := &convoScan{done: make(chan struct{}), began: time.Now(), at: time.Now(), out: []byte(scanOut)}
 	close(cached.done)
 	e.h.srv.convoScans.mu.Lock()
@@ -1483,7 +1483,7 @@ func TestReadScreenBusyReturns429SSHChannelsBusy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = "tmux"
+	sess.SetPersistence("tmux")
 	sess.TmuxSession = "s1"
 
 	// Hold 7/9 slots so background reads (Interactive: false) fail immediately with ErrBusy.
@@ -1557,7 +1557,7 @@ func TestConvoModelLineBusyReturns429AndReleasesLocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = "tmux"
+	sess.SetPersistence("tmux")
 	sess.TmuxSession = "s1"
 
 	// Fill all remaining 8 slots -> 9/9 full so readSettings hits ErrBusy.

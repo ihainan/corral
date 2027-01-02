@@ -437,10 +437,11 @@ func (s *Server) syncHostDevinPolicy(ctx context.Context, ownerID, hostID int64,
 }
 
 func (s *Server) syncHostDevinPolicyWithManaged(ctx context.Context, ownerID, hostID int64, revokeReason string, managed []proto.DevinManagedDecision) {
-	if s == nil || s.corrald == nil || s.store == nil || ownerID <= 0 || hostID <= 0 {
+	mgr := s.CorraldManager()
+	if s == nil || mgr == nil || s.store == nil || ownerID <= 0 || hostID <= 0 {
 		return
 	}
-	if !s.corrald.SupportsDevinPermission(ownerID, hostID) {
+	if !mgr.SupportsDevinPermission(ownerID, hostID) {
 		return
 	}
 	// Round 3 §4: Serialize snapshot generation + seq assignment + RPC per (ownerID, hostID).
@@ -476,7 +477,7 @@ func (s *Server) syncHostDevinPolicyWithManaged(ctx context.Context, ownerID, ho
 	seq := devinPolicySeqCounter.Add(1)
 	pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	_, _ = s.corrald.DevinPolicy(pctx, ownerID, hostID, proto.DevinPolicyParams{
+	_, _ = mgr.DevinPolicy(pctx, ownerID, hostID, proto.DevinPolicyParams{
 		Scope:             proto.DevinScopeKey(ownerID, hostID),
 		GatewayInstanceID: s.devinGatewayInstanceID(),
 		PolicySeq:         seq,
@@ -498,7 +499,8 @@ func (s *Server) syncHostDevinPolicyWithManaged(ctx context.Context, ownerID, ho
 // surviving pinned launch bindings whenever a gateway connects or reconnects
 // to corrald (P1-06, P2-04, Round 3 §3/§11/§13).
 func (s *Server) resyncDevinOnCorraldConnect(ctx context.Context, refs []gw.HostUserRef) {
-	if s == nil || s.store == nil || s.corrald == nil || len(refs) == 0 {
+	mgr := s.CorraldManager()
+	if s == nil || s.store == nil || mgr == nil || len(refs) == 0 {
 		return
 	}
 	gwID := s.devinGatewayInstanceID()
@@ -507,7 +509,7 @@ func (s *Server) resyncDevinOnCorraldConnect(ctx context.Context, refs []gw.Host
 		if ref.UserID <= 0 || ref.HostID <= 0 {
 			continue
 		}
-		if !s.corrald.SupportsDevinPermission(ref.UserID, ref.HostID) {
+		if !mgr.SupportsDevinPermission(ref.UserID, ref.HostID) {
 			continue
 		}
 		scope := proto.DevinScopeKey(ref.UserID, ref.HostID)
@@ -527,7 +529,7 @@ func (s *Server) resyncDevinOnCorraldConnect(ctx context.Context, refs []gw.Host
 				}
 			}
 			bctx, bcancel := context.WithTimeout(ctx, 2*time.Second)
-			res, berr := s.corrald.DevinBind(bctx, ref.UserID, ref.HostID, proto.DevinBindParams{
+			res, berr := mgr.DevinBind(bctx, ref.UserID, ref.HostID, proto.DevinBindParams{
 				LaunchToken:       b.LaunchToken,
 				Scope:             scope,
 				GatewayInstanceID: gwID,
@@ -618,7 +620,7 @@ func (s *Server) lookupDevinLaunch(ctx context.Context, tok string) (permLaunchT
 // browser client count transitions between 0 and >=1 so Devin hooks immediately
 // release when no web client is online (v4 三, P1-06).
 func (s *Server) onWebClientPresenceChanged(userID int64, online bool) {
-	if s == nil || s.store == nil || s.corrald == nil || s.closed.Load() || userID <= 0 {
+	if s == nil || s.store == nil || s.CorraldManager() == nil || s.closed.Load() || userID <= 0 {
 		return
 	}
 	go func() {
@@ -1074,7 +1076,7 @@ func (s *Server) registerDevinLaunchBinding(
 		})
 		bcancel()
 	}
-	if s.corrald != nil {
+	if mgr := s.CorraldManager(); mgr != nil {
 		params := proto.DevinBindParams{
 			LaunchToken:       how.permHookLaunch,
 			Scope:             scope,
@@ -1106,7 +1108,7 @@ func (s *Server) registerDevinLaunchBinding(
 				}
 			}
 			pctx, pcancel := context.WithTimeout(context.Background(), 3*time.Second)
-			res, err := s.corrald.DevinBind(pctx, sess.OwnerID, sess.HostID, params)
+			res, err := mgr.DevinBind(pctx, sess.OwnerID, sess.HostID, params)
 			pcancel()
 			if err == nil && res != nil && res.ProcBound {
 				pinned = res
@@ -1142,9 +1144,9 @@ func (s *Server) cleanupDevinLaunch(ctx context.Context, ownerID, hostID int64, 
 		_ = s.store.DeleteDevinLaunchBinding(dctx, tok)
 		dcancel()
 	}
-	if s.corrald != nil {
+	if mgr := s.CorraldManager(); mgr != nil {
 		uctx, ucancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, _ = s.corrald.DevinBind(uctx, ownerID, hostID, proto.DevinBindParams{
+		_, _ = mgr.DevinBind(uctx, ownerID, hostID, proto.DevinBindParams{
 			LaunchToken: tok,
 			Scope:       proto.DevinScopeKey(ownerID, hostID),
 			Unbind:      true,

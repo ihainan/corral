@@ -152,7 +152,7 @@ func TestCorraldHintEligibilityAllBranches(t *testing.T) {
 	h.srv.corraldHints.now = func() time.Time { return now }
 
 	// 1. No problem recorded -> hint is null even when corrald is available.
-	h.srv.corrald.SetDist(makeFakeCorraldDist())
+	h.srv.CorraldManager().SetDist(makeFakeCorraldDist())
 	r := alice.do("GET", "/api/corrald/hints", nil)
 	mustStatus(t, r, http.StatusOK, "hints with no problems")
 	if r.json()["hint"] != nil {
@@ -168,7 +168,7 @@ func TestCorraldHintEligibilityAllBranches(t *testing.T) {
 	}
 
 	// 3. Corrald unavailable (no Dist) -> hint is null even with recorded problem.
-	h.srv.corrald.SetDist(nil)
+	h.srv.CorraldManager().SetDist(nil)
 	if !h.srv.recordCorraldHintError(aliceID, host1, HintOpStatus, sshx.ErrBusy) {
 		t.Fatal("expected ErrBusy to be recorded")
 	}
@@ -186,7 +186,7 @@ func TestCorraldHintEligibilityAllBranches(t *testing.T) {
 	}
 
 	// 4. Enable Dist -> host1 becomes eligible with count=2, op="status".
-	h.srv.corrald.SetDist(makeFakeCorraldDist())
+	h.srv.CorraldManager().SetDist(makeFakeCorraldDist())
 	h.srv.recordCorraldHintError(aliceID, host1, HintOpStatus, &ssh.OpenChannelError{Reason: ssh.Prohibited, Message: "no more sessions"})
 	r = alice.do("GET", "/api/corrald/hints", nil)
 	mustStatus(t, r, http.StatusOK, "eligible hint")
@@ -312,7 +312,7 @@ func TestCorraldHintTargetBindingInvalidatesOnHostEdit(t *testing.T) {
 	h := newHarness(t, func(c *config.Config) {
 		c.GatewayID = "gw-hint-target.local"
 	})
-	h.srv.corrald.SetDist(makeFakeCorraldDist())
+	h.srv.CorraldManager().SetDist(makeFakeCorraldDist())
 	admin := h.admin()
 	alice := h.member(admin, "alice")
 	aliceID := userIDOf(t, alice)
@@ -402,7 +402,7 @@ func TestCorraldHintResetGenerationTrueToTrueStalePostAndAtomicNoDelete(t *testi
 	h := newHarness(t, func(c *config.Config) {
 		c.GatewayID = "gw-hint-gen.local"
 	})
-	h.srv.corrald.SetDist(makeFakeCorraldDist())
+	h.srv.CorraldManager().SetDist(makeFakeCorraldDist())
 	admin := h.admin()
 	alice := h.member(admin, "alice")
 	aliceID := userIDOf(t, alice)
@@ -596,7 +596,7 @@ func TestCorraldHintSettingsWhitelist(t *testing.T) {
 
 func TestCorraldHintDeleteHostAndUserCleanup(t *testing.T) {
 	h := newHarness(t)
-	h.srv.corrald.SetDist(makeFakeCorraldDist())
+	h.srv.CorraldManager().SetDist(makeFakeCorraldDist())
 	admin := h.admin()
 	alice := h.member(admin, "alice")
 	aliceID := userIDOf(t, alice)
@@ -637,7 +637,7 @@ func TestCorraldHintEndToEndOnBusyConversationRead(t *testing.T) {
 	h := newHarness(t, func(c *config.Config) {
 		c.GatewayID = "gw-hint-e2e.local"
 	})
-	h.srv.corrald.SetDist(makeFakeCorraldDist())
+	h.srv.CorraldManager().SetDist(makeFakeCorraldDist())
 	admin := h.admin()
 	alice := h.member(admin, "alice")
 	aliceID := userIDOf(t, alice)
@@ -702,7 +702,7 @@ func TestCorraldHintConcurrentClaimsExactlyOneWins(t *testing.T) {
 	h := newHarness(t, func(c *config.Config) {
 		c.GatewayID = "gw-hint-race.local"
 	})
-	h.srv.corrald.SetDist(makeFakeCorraldDist())
+	h.srv.CorraldManager().SetDist(makeFakeCorraldDist())
 	admin := h.admin()
 	alice := h.member(admin, "alice")
 	aliceID := userIDOf(t, alice)
@@ -773,7 +773,7 @@ func TestCorraldHintClaimRefusedWhenIneligibleForEachReason(t *testing.T) {
 	h := newHarness(t, func(c *config.Config) {
 		c.GatewayID = "gw-hint-claim-elig.local"
 	})
-	h.srv.corrald.SetDist(makeFakeCorraldDist())
+	h.srv.CorraldManager().SetDist(makeFakeCorraldDist())
 	admin := h.admin()
 	alice := h.member(admin, "alice")
 	bob := h.member(admin, "bob")
@@ -821,9 +821,9 @@ func TestCorraldHintClaimRefusedWhenIneligibleForEachReason(t *testing.T) {
 	h.srv.recordCorraldHintError(aliceID, hostID, HintOpStatus, sshx.ErrBusy)
 
 	// 3. Corrald unavailable -> claimed:false.
-	h.srv.corrald.SetDist(nil)
+	h.srv.CorraldManager().SetDist(nil)
 	assertClaimed("corrald unavailable", hostID, 0, false)
-	h.srv.corrald.SetDist(makeFakeCorraldDist())
+	h.srv.CorraldManager().SetDist(makeFakeCorraldDist())
 
 	// 4. Admin disabled -> claimed:false.
 	mustStatus(t, admin.do("PUT", "/api/admin/corrald", map[string]any{"allowed": false}), http.StatusOK, "admin off")
@@ -941,13 +941,13 @@ func TestCorraldHintClaimRevalidatesAfterStatusLookup(t *testing.T) {
 				entered: make(chan struct{}),
 				release: make(chan struct{}),
 			}
-			h.srv.corrald.Close()
-			h.srv.corrald = gw.NewManager(gw.ManagerConfig{
+			h.srv.CorraldManager().Close()
+			h.srv.setCorraldManager(gw.NewManager(gw.ManagerConfig{
 				Store:     h.store,
 				Dist:      makeFakeCorraldDist(),
 				GatewayID: h.cfg.GatewayID,
 				SSH:       gate,
-			})
+			}))
 
 			done := make(chan resp, 1)
 			go func() {
@@ -1006,7 +1006,7 @@ func TestCorraldHintClaimedReportedWhileEligibleAndClearedWhenIneligible(t *test
 	h := newHarness(t, func(c *config.Config) {
 		c.GatewayID = "gw-hint-fix5.local"
 	})
-	h.srv.corrald.SetDist(makeFakeCorraldDist())
+	h.srv.CorraldManager().SetDist(makeFakeCorraldDist())
 	admin := h.admin()
 	alice := h.member(admin, "alice")
 	aliceID := userIDOf(t, alice)

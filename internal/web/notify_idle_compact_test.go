@@ -587,7 +587,7 @@ func TestIdleCompactRealFixturesTmux(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start session: %v", err)
 	}
-	sess.Persistence = store.PersistTmux
+	sess.SetPersistence(store.PersistTmux)
 	host := &store.Host{ID: 21, Name: "box21"}
 	tracker := newTmuxSessionTracker()
 	w := &tmuxHostWatcher{
@@ -928,7 +928,7 @@ func TestIdleCompactReview1_UnknownRecordWithContentNotSuppressed(t *testing.T) 
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	tmuxSess.Persistence = store.PersistTmux
+	tmuxSess.SetPersistence(store.PersistTmux)
 	tmuxHost := &store.Host{ID: 31, Name: "box31"}
 	tracker := newTmuxSessionTracker()
 	w := &tmuxHostWatcher{
@@ -1108,7 +1108,7 @@ func TestIdleCompactReview2_RealTurnWithToolCallAndMissingBaselineNotCompactFail
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	tmuxSess.Persistence = store.PersistTmux
+	tmuxSess.SetPersistence(store.PersistTmux)
 	tmuxHost := &store.Host{ID: 32, Name: "box32"}
 	tracker := newTmuxSessionTracker()
 	w := &tmuxHostWatcher{
@@ -1291,7 +1291,7 @@ func TestIdleCompactReview3_ContentlessQueueOperationIsNeutral(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	tmuxSess.Persistence = store.PersistTmux
+	tmuxSess.SetPersistence(store.PersistTmux)
 	tmuxHost := &store.Host{ID: 33, Name: "box33"}
 	tracker := newTmuxSessionTracker()
 	w := &tmuxHostWatcher{
@@ -1529,7 +1529,7 @@ func TestIdleCompactReview4_SecondCompactionUnderSameBaselineSuppressed(t *testi
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	tmuxSess.Persistence = store.PersistTmux
+	tmuxSess.SetPersistence(store.PersistTmux)
 	tmuxHost := &store.Host{ID: 34, Name: "box34"}
 	tracker := newTmuxSessionTracker()
 	w := &tmuxHostWatcher{
@@ -1684,7 +1684,7 @@ func TestIdleCompactReview5_TmuxWidenedReadPerAttemptTimeoutAndFailureParity(t *
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	tmuxSess.Persistence = store.PersistTmux
+	tmuxSess.SetPersistence(store.PersistTmux)
 	tmuxHost := &store.Host{ID: 35, Name: "box35"}
 	tracker := newTmuxSessionTracker()
 	w := &tmuxHostWatcher{

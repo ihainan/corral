@@ -632,8 +632,8 @@ func (s *Server) reconcileCorraldWatchForUser(userID int64) {
 	if !s.userHasCorraldNotifyDemand(userID) {
 		s.dropCorraldUser(userID)
 	}
-	if s.corrald != nil {
-		s.corrald.ReconcileWatchForUser(userID)
+	if mgr := s.CorraldManager(); mgr != nil {
+		mgr.ReconcileWatchForUser(userID)
 	}
 }
 
@@ -807,11 +807,12 @@ func (s *Server) isCorraldAgentWatched(userID int64, acct hostAccountID, socket,
 }
 
 func (s *Server) corraldEligibleAny(userID int64, hostIDs []int64) bool {
-	if s == nil || s.corrald == nil || userID <= 0 {
+	mgr := s.CorraldManager()
+	if s == nil || mgr == nil || userID <= 0 {
 		return false
 	}
 	for _, hid := range hostIDs {
-		if s.corrald.IsAgentStatusEligible(userID, hid) {
+		if mgr.IsAgentStatusEligible(userID, hid) {
 			return true
 		}
 	}
@@ -855,8 +856,8 @@ func (s *Server) onCorraldHostRemoved(ctx context.Context, userID int64, acct ho
 	if s == nil || userID <= 0 || acct.fingerprint == "" {
 		return
 	}
-	if s.corrald != nil && acct.username != "" &&
-		s.corrald.HasEligibleAgentStatusForAccount(userID, acct.fingerprint, acct.username) {
+	if mgr := s.CorraldManager(); mgr != nil && acct.username != "" &&
+		mgr.HasEligibleAgentStatusForAccount(userID, acct.fingerprint, acct.username) {
 		return
 	}
 	if s.store != nil {
@@ -899,8 +900,8 @@ func (s *Server) onCorraldHostDisconnected(refs []gw.HostUserRef) {
 		}
 	}
 	for _, ua := range order {
-		if !connLostByUA[ua] && s.corrald != nil && ua.acct.fingerprint != "" && ua.acct.username != "" &&
-			s.corrald.HasEligibleAgentStatusForAccount(ua.userID, ua.acct.fingerprint, ua.acct.username) {
+		if mgr := s.CorraldManager(); !connLostByUA[ua] && mgr != nil && ua.acct.fingerprint != "" && ua.acct.username != "" &&
+			mgr.HasEligibleAgentStatusForAccount(ua.userID, ua.acct.fingerprint, ua.acct.username) {
 			continue
 		}
 		s.dropCorraldAccount(ua.userID, ua.acct)
@@ -912,7 +913,8 @@ func (s *Server) onCorraldHostDisconnected(refs []gw.HostUserRef) {
 // user's socket, and clears in-memory blocked records when a pane leaves
 // blocked or goes away (without sending any replacement push).
 func (s *Server) onCorraldAgentStatus(refs []gw.HostUserRef, ev proto.AgentStatusEventData) {
-	if s == nil || s.notifier == nil || s.corrald == nil || s.corraldNotify.isClosed() || s.closed.Load() || len(refs) == 0 || ev.PaneID == "" || ev.To == "" {
+	mgr := s.CorraldManager()
+	if s == nil || s.notifier == nil || mgr == nil || s.corraldNotify.isClosed() || s.closed.Load() || len(refs) == 0 || ev.PaneID == "" || ev.To == "" {
 		return
 	}
 
@@ -940,7 +942,7 @@ func (s *Server) onCorraldAgentStatus(refs []gw.HostUserRef, ev proto.AgentStatu
 		hostIDs := byUserAcct[ua]
 		var eligible []int64
 		for _, hid := range hostIDs {
-			if s.corrald.IsAgentStatusEligible(ua.userID, hid) {
+			if mgr.IsAgentStatusEligible(ua.userID, hid) {
 				eligible = append(eligible, hid)
 			}
 		}

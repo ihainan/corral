@@ -54,7 +54,7 @@ func newUXStep2TestEnv(
 		out, status := sshFn(cmd)
 		return sshExecReply(out, status)
 	})
-	env.sess.Persistence = "tmux"
+	env.sess.SetPersistence("tmux")
 	env.sess.TmuxSession = "s1"
 	env.sess.SetTmuxIdentity("$0", "99", "")
 	env.srv.cfg = &config.Config{}
@@ -708,7 +708,7 @@ func TestUXStep2_PreTypeScreenChangedRetry(t *testing.T) {
 				return res
 			},
 		)
-		env.sess.Persistence = store.PersistHerdr
+		env.sess.SetPersistence(store.PersistHerdr)
 		env.srv.herdrSocks = herdrSockets{path: map[string]string{env.sess.ID: sock}}
 
 		// 1) Transient chrome redraw (14% -> 15%, box still empty):

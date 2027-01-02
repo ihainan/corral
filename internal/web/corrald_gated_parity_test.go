@@ -2972,12 +2972,13 @@ func TestCorraldGatedLatencyComparison(t *testing.T) {
 	mgr.OnHostConnected(ctx, u.ID, hostRec.ID, "alice", "fp-b", "alice", sshClient)
 
 	sess := newTestTermSession(t, u.ID, hostRec.ID, "tmux", sshClient)
-	sess.Persistence = "tmux"
+	sess.SetPersistence("tmux")
 	sess.TmuxSession = h.session
 	sess.SetTmuxIdentity(h.sessionID, h.serverPID, "")
 
-	srvCorrald := &Server{store: st, corrald: mgr, perf: perf.New(perf.Options{})}
-	srvSSH := &Server{store: st, corrald: nil, perf: perf.New(perf.Options{})}
+	srvCorrald := &Server{store: st, perf: perf.New(perf.Options{})}
+	srvCorrald.setCorraldManager(mgr)
+	srvSSH := &Server{store: st, perf: perf.New(perf.Options{})}
 
 	const iters = 5
 	measure := func(label string, srv *Server, setup func(), req gatedReq) (avgMs, p50Ms float64) {

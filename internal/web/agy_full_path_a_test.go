@@ -355,7 +355,7 @@ func TestAgyWaitingSubagentsDiscoveryCacheAndPaneResolution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess.Persistence = "herdr"
+	sess.SetPersistence("herdr")
 
 	parentSID := "aaaaaaaa-1111-4111-8111-111111111111"
 	child1SID := "bbbbbbbb-2222-4222-8222-222222222222"
