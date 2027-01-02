@@ -1,7 +1,7 @@
 import { useTaskAsked } from '../terminal/bgTaskOpen'
 import { memo, useCallback, useContext, Activity, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { ArrowDown, ArrowLeft, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, Check, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, ExternalLink, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, RotateCcw, RotateCw, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Trash2, Unlink, X } from 'lucide-react'
+import { ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpDown, ArrowUpToLine, Check, ChevronLeft, CircleDot, CircleStop, Code2, Columns2, Copy, CornerRightUp, ExternalLink, Eye, FoldVertical, GitBranch, GitFork, Globe, History, Languages, ListPlus, Maximize2, MessageSquarePlus, Paperclip, Pencil, Pin, PinOff, Plus, Power, RotateCcw, RotateCw, Rows2, Square, SquareSlash, SquareTerminal, Link2, TextCursorInput, Trash2, Unlink } from 'lucide-react'
 import { isBusyErrorCode, isPaneOwnershipErrorCode, NOTHING_PRESSED } from '../terminal/busyCode'
 import { showClaudeBangHint } from '../terminal/bangHint'
 import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKeys'
@@ -23,6 +23,7 @@ import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRe
 import { estimateSize, useConnect } from '../connect'
 import { isObservedSession, observedSourceLabel } from '../terminal/observerDeltaLogic'
 import type { InboxLiveBinding } from '../terminal/InboxDetailPane'
+import type { InboxReturnOrigin } from '../terminal/InboxReturnBar'
 import type { InboxOpenWorkbenchMeta, InboxReturnExpectedItem } from '../terminal/InboxWorkspaceView'
 import { HostProjectTree } from '../terminal/HostProjectTree'
 import {
@@ -37,7 +38,7 @@ import {
   type InboxTabKind,
 } from '../terminal/inboxPolicy'
 import type { HostTreeAgentInput } from '../terminal/hostTreePolicy'
-import { refreshInboxState, snoozeInboxAgent, updateInboxDeliveries, useInboxStore } from '../terminal/inboxStore'
+import { refreshInboxState, snoozeInboxAgent, useInboxStore } from '../terminal/inboxStore'
 import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptyState, pickHerdrReadyHosts, pickInstallHerdrTarget, pickPlainSessionHostIds, plainOnlyNeedsMuxInstall } from '../terminal/accessHint'
 import { filterWorkbenchSessions } from './m1HostAccessLogic'
 import { classifyMissingAgentView } from '../terminal/agentMissingState'
@@ -86,7 +87,6 @@ import { geminiPath, shellPath, type LineSpan } from '../terminal/paths'
 import type { DockSink } from '../terminal/dock'
 import { useCompletion } from '../terminal/Completion'
 import { PanelWindow } from '../terminal/PanelWindow'
-import { DraftCard } from '../terminal/DraftCard'
 import { AgyProactiveFeedbackCard, AgyWorkspaceTrustCard, type AgySurveyChoice } from '../terminal/AgyNativeCards'
 import { convoTarget, herdrTarget, InlineReply } from '../terminal/ReplyDialog'
 import { classifyAgySlashCommand, type AgyRunsKind } from '../terminal/agySlash'
@@ -147,6 +147,19 @@ const HostHistoryDialog = lazyRetry(() => import('../terminal/hostHistory').then
 const LazyInboxWorkspaceView = lazyRetry(() =>
   import('../terminal/InboxWorkspaceView').then((m) => ({ default: m.InboxWorkspaceView })),
 )
+const LazyInboxReturnBar = lazyRetry(() =>
+  import('../terminal/InboxReturnBar').then((m) => ({ default: m.InboxReturnBar })),
+)
+const SpeechNoticeDialog = lazyRetry(() =>
+  import('../speech/NoticeDialog').then((m) => ({ default: m.SpeechNoticeDialog })),
+)
+const DictationBar = lazyRetry(() =>
+  import('../speech/DictationBar').then((m) => ({ default: m.DictationBar })),
+)
+const DraftCard = lazyRetry(() => import('../terminal/DraftCard').then((m) => ({ default: m.DraftCard })))
+const WorkerAutoCloseBanner = lazyRetry(() =>
+  import('../terminal/WorkerAutoCloseBanner').then((m) => ({ default: m.WorkerAutoCloseBanner })),
+)
 import { isLogPic, logPic, lookAt, useDownload } from '../terminal/pictureMeta'
 import { IMAGE_EXT, isDockImagePath, isSvgPath } from '../terminal/filePreviewMeta'
 import { CORRAL_FILE_DRAG_MIME, decodeCorralFileDrag, hasCorralFileDrag } from '../terminal/fileDragPayload'
@@ -174,7 +187,6 @@ import {
   type WorkerSplitAutoCloseState,
   type WorkerSplitWorkspaceSnapshot,
 } from '../terminal/workerSplitAutoClose'
-import { WorkerAutoCloseBanner } from '../terminal/WorkerAutoCloseBanner'
 import { attach, ATTACH_LABEL, attachHostImages, AttachStrip, PICTURE_PATH, takeOut, type Going } from '../terminal/attach'
 import { answerable, asking, callOut, fetchConversationBind, keptConvoState, keptEndedCmds, keptEntries, keptScreen, noteOptimisticConvoTitle, onForgetConversations, useConversation, useKeptConvoVersion, type ConvoBind, type ConvoEntry, type ConvoPermissionRequest } from '../terminal/conversation'
 import { extractChildReceiptSummary } from '../terminal/childReceipts'
@@ -291,8 +303,6 @@ import { firstShown, hideBox, keptBox, KeptView, letGoBox, modalShown, useEffect
 import { hasActiveUnsavedDictation, useDictation } from '../speech/useDictation'
 import { isDictationShortcut } from '../speech/logic'
 import { MicButton } from '../speech/MicButton'
-import { DictationBar } from '../speech/DictationBar'
-import { SpeechNoticeDialog } from '../speech/NoticeDialog'
 import { PhoneTabBar } from '../app'
 import { Rail, StatusBar, StatusItem, useWorkbench } from '../workbench'
 import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
@@ -4647,13 +4657,7 @@ export function AgentsChat({
   const inboxScrollTopRef = useRef(0)
   const inboxAutoDrillCounterRef = useRef(0)
   const [inboxAutoDrillSeq, setInboxAutoDrillSeq] = useState(0)
-  const [inboxReturnOrigin, setInboxReturnOrigin] = useState<{
-    targetKey: string
-    agentSession: string
-    expectedItems: InboxReturnExpectedItem[]
-    nextItemKey: string | null
-  } | null>(null)
-  const [inboxReturnBusy, setInboxReturnBusy] = useState(false)
+  const [inboxReturnOrigin, setInboxReturnOrigin] = useState<InboxReturnOrigin | null>(null)
 
   useEffect(() => {
     setInboxTab('pending')
@@ -5081,55 +5085,6 @@ export function AgentsChat({
     [resolveInboxLiveBinding, entryByKey, displayEntries, stack, toast],
   )
 
-  const currentWorkbenchAgentSession = cur?.row?.a.session || ''
-  const inboxReturnMatchesCurrent = Boolean(
-    inboxReturnOrigin &&
-      cur?.key === inboxReturnOrigin.targetKey &&
-      (!inboxReturnOrigin.agentSession ||
-        !currentWorkbenchAgentSession ||
-        currentWorkbenchAgentSession === inboxReturnOrigin.agentSession),
-  )
-
-  const resolveVerifiedReturnItems = useCallback(
-    (
-      origin: {
-        targetKey: string
-        agentSession: string
-        expectedItems: InboxReturnExpectedItem[]
-      } | null,
-      sessionMatches: boolean,
-    ): { id: number; expected_version: number }[] => {
-      if (!origin || !sessionMatches || origin.expectedItems.length === 0) return []
-      const pendingById = new Map<number, (typeof inboxV2.pendingDeliveries)[number]>()
-      for (const d of inboxV2.pendingDeliveries) {
-        if (!d.pinnedCompleted && d.state === 'pending' && d.id > 0) {
-          pendingById.set(d.id, d)
-        }
-      }
-      const verified: { id: number; expected_version: number }[] = []
-      for (const exp of origin.expectedItems) {
-        const live = pendingById.get(exp.id)
-        if (!live) return []
-        if (live.outcomeKind !== exp.outcomeKind) return []
-        if (live.agentSession !== exp.agentSession) return []
-        // Only tolerate a single unread->read (+1) version bump; reject reopen/other mutations.
-        if (live.version !== exp.initialVersion) {
-          if (!(exp.initialReadAt === 0 && live.readAt > 0 && live.version === exp.initialVersion + 1)) {
-            return []
-          }
-        }
-        verified.push({ id: live.id, expected_version: live.version })
-      }
-      return verified
-    },
-    [inboxV2.pendingDeliveries],
-  )
-
-  const inboxReturnPendingItems = useMemo(
-    () => resolveVerifiedReturnItems(inboxReturnOrigin, inboxReturnMatchesCurrent),
-    [inboxReturnOrigin, inboxReturnMatchesCurrent, resolveVerifiedReturnItems],
-  )
-
   const handleReturnToInbox = useCallback(() => {
     setInboxReturnOrigin(null)
     if (stack) {
@@ -5140,96 +5095,44 @@ export function AgentsChat({
     }
   }, [stack, setMobileView])
 
-  const handleReturnDoneAndNext = useCallback(() => {
-    if (!inboxReturnOrigin || inboxReturnBusy) return
-    const verifiedItems = resolveVerifiedReturnItems(inboxReturnOrigin, inboxReturnMatchesCurrent)
-    if (verifiedItems.length === 0) {
-      toast(t('inbox.updateConflict'), true)
-      void refreshInboxState()
-      return
-    }
-    const origin = inboxReturnOrigin
-    setInboxReturnBusy(true)
-    void updateInboxDeliveries({
-      action: 'mark_done',
-      atomic: verifiedItems.length > 1,
-      items: verifiedItems,
-    })
-      .then(
-        (res) => {
-          readSessionsNow()
-          if (res.skipped_conflict.length > 0 && res.updated.length === 0) {
-            toast(t('inbox.updateConflict'), true)
-            void refreshInboxState()
-            return
-          }
-          if (res.updated.length > 0) {
-            toast(
-              res.updated.length > 1
-                ? t('inbox.markedGroupDoneToast', { n: res.updated.length })
-                : t('inbox.markedDoneOne'),
-            )
-          }
-          setOpenedInboxItemKey(origin.nextItemKey)
-          if (stack && origin.nextItemKey) {
-            inboxAutoDrillCounterRef.current += 1
-            setInboxAutoDrillSeq(inboxAutoDrillCounterRef.current)
-          }
-          setInboxReturnOrigin(null)
-          if (stack) {
-            setMobileView('inbox')
-            setScreen('list')
-          } else {
-            navigate('/inbox')
-          }
-        },
-        (err) => toast(errorText(err), true),
-      )
-      .finally(() => setInboxReturnBusy(false))
-  }, [inboxReturnOrigin, inboxReturnMatchesCurrent, inboxReturnBusy, resolveVerifiedReturnItems, stack, setMobileView, toast])
+  const handleCompleteInboxReturn = useCallback(
+    (nextItemKey: string | null) => {
+      setOpenedInboxItemKey(nextItemKey)
+      if (stack && nextItemKey) {
+        inboxAutoDrillCounterRef.current += 1
+        setInboxAutoDrillSeq(inboxAutoDrillCounterRef.current)
+      }
+      setInboxReturnOrigin(null)
+      if (stack) {
+        setMobileView('inbox')
+        setScreen('list')
+      } else {
+        navigate('/inbox')
+      }
+    },
+    [stack, setMobileView],
+  )
+
+  const handleCloseInboxReturn = useCallback(() => {
+    setInboxReturnOrigin(null)
+  }, [])
 
   const inboxReturnBar =
     inboxReturnOrigin && workbenchActive ? (
-      <div className={'wb-inbox-return-bar' + (stack ? ' is-phone' : '')} role="region" aria-label={t('inbox.returnToInbox')}>
-        <button
-          type="button"
-          className="wb-inbox-return-back"
-          onClick={handleReturnToInbox}
-        >
-          <ArrowLeft size={14} aria-hidden="true" />
-          <span>
-            {stack
-              ? inboxV2.pendingTotal > 0
-                ? t('inbox.returnToInboxShortN', { n: inboxV2.pendingTotal })
-                : t('inbox.returnToInboxShort')
-              : inboxV2.pendingTotal > 0
-                ? t('inbox.returnToInboxRemaining', { n: inboxV2.pendingTotal })
-                : t('inbox.returnToInbox')}
-          </span>
-        </button>
-        <div className="wb-inbox-return-acts">
-          {inboxReturnMatchesCurrent && inboxReturnPendingItems.length > 0 && (
-            <button
-              type="button"
-              className="btn btn-sm btn-primary wb-inbox-return-done"
-              disabled={inboxReturnBusy}
-              onClick={handleReturnDoneAndNext}
-            >
-              <Check size={13} aria-hidden="true" />
-              <span>{stack ? t('inbox.doneAndNextShort') : t('inbox.doneAndNext')}</span>
-            </button>
-          )}
-          <button
-            type="button"
-            className="icon-btn wb-inbox-return-close"
-            aria-label={t('common.close')}
-            title={t('common.close')}
-            onClick={() => setInboxReturnOrigin(null)}
-          >
-            <X size={14} aria-hidden="true" />
-          </button>
-        </div>
-      </div>
+      <LazyDialogSlot reset={LazyInboxReturnBar.reset} fallback={null}>
+        <LazyInboxReturnBar
+          origin={inboxReturnOrigin}
+          isPhone={stack}
+          currentKey={cur?.key}
+          currentAgentSession={cur?.row?.a.session || ''}
+          pendingDeliveries={inboxV2.pendingDeliveries}
+          pendingTotal={inboxV2.pendingTotal}
+          onReturnToInbox={handleReturnToInbox}
+          onCompleteAndReturn={handleCompleteInboxReturn}
+          onClose={handleCloseInboxReturn}
+          toast={toast}
+        />
+      </LazyDialogSlot>
     ) : null
 
   const handleSelectTreeKey = useCallback(
@@ -6403,17 +6306,19 @@ export function AgentsChat({
       : null
     const workerAutoCloseBanner =
       workerBannerView && secondaryWorkerEntry ? (
-        <WorkerAutoCloseBanner
-          mode={workerBannerView.mode}
-          remainingMs={workerBannerView.remainingMs}
-          onKeepOpen={() => setWorkerSplitState((prev) => keepWorkerSplitOpen(prev, secondaryWorkerEntry.identity))}
-          onCloseNow={() => {
-            setWorkerSplitState((prev) =>
-              removeWorkerSplitEntry(prev, secondaryWorkerEntry.identity.tabId, secondaryWorkerEntry.identity.childKey),
-            )
-            closeTabs(new Set([secondaryWorkerEntry.identity.tabId]))
-          }}
-        />
+        <LazyDialogSlot reset={WorkerAutoCloseBanner.reset} fallback={null}>
+          <WorkerAutoCloseBanner
+            mode={workerBannerView.mode}
+            remainingMs={workerBannerView.remainingMs}
+            onKeepOpen={() => setWorkerSplitState((prev) => keepWorkerSplitOpen(prev, secondaryWorkerEntry.identity))}
+            onCloseNow={() => {
+              setWorkerSplitState((prev) =>
+                removeWorkerSplitEntry(prev, secondaryWorkerEntry.identity.tabId, secondaryWorkerEntry.identity.childKey),
+              )
+              closeTabs(new Set([secondaryWorkerEntry.identity.tabId]))
+            }}
+          />
+        </LazyDialogSlot>
       ) : undefined
     const statusBarShowsCurHost = Boolean(wbOn && surface === 'workbench' && cur)
     const splitCrossHost =
@@ -14823,20 +14728,22 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
         />
       )}
       {showDraftCard && activeBlocker?.draft && (
-        <DraftCard
-          draft={activeBlocker.draft}
-          busy={draftActionBusy}
-          error={draftCardError}
-          hasComposerText={hasComposerText}
-          onClearAndSend={onClearDraftAndSend}
-          onSend={() => onActOnDraft('send')}
-          onClear={() => onActOnDraft('clear')}
-          onTerminal={() => {
-            if (convoBindAgent === 'agy' && herdr && onOpenInlineTermView?.()) return
-            onSetBlockerMode('terminal')
-          }}
-          onClose={onDismissBlocker}
-        />
+        <LazyDialogSlot reset={DraftCard.reset} fallback={null}>
+          <DraftCard
+            draft={activeBlocker.draft}
+            busy={draftActionBusy}
+            error={draftCardError}
+            hasComposerText={hasComposerText}
+            onClearAndSend={onClearDraftAndSend}
+            onSend={() => onActOnDraft('send')}
+            onClear={() => onActOnDraft('clear')}
+            onTerminal={() => {
+              if (convoBindAgent === 'agy' && herdr && onOpenInlineTermView?.()) return
+              onSetBlockerMode('terminal')
+            }}
+            onClose={onDismissBlocker}
+          />
+        </LazyDialogSlot>
       )}
       {showSurveyCard && activeBlocker?.surveyDigest && (
         <AgyProactiveFeedbackCard
@@ -14888,9 +14795,19 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
         />
       )}
       <div className="composer-speech-anchor">
-        <DictationBar dictation={dictation} isTouch={isTouch} floatingDesktop={!isTouch} />
+        {dictationShown ? (
+          <LazyDialogSlot reset={DictationBar.reset} fallback={<span className="sr-only" aria-live="polite" />}>
+            <DictationBar dictation={dictation} isTouch={isTouch} floatingDesktop={!isTouch} />
+          </LazyDialogSlot>
+        ) : (
+          <span className="sr-only" aria-live="polite" />
+        )}
       </div>
-      <SpeechNoticeDialog dictation={dictation} />
+      {dictation.state.phase === 'notice' && (
+        <LazyDialogSlot reset={SpeechNoticeDialog.reset} fallback={null}>
+          <SpeechNoticeDialog dictation={dictation} />
+        </LazyDialogSlot>
+      )}
       <div
         className={
           'composer-box' +

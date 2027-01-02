@@ -16535,6 +16535,8 @@ html.kb-open .new-agent-mascot-wrap {
 }
 
 /* Mobile & Narrow Width Refinements */
+/* Edge-to-edge phone Inbox container even when .wb-side-top is hidden in detail drill-down. */
+.agents-list.agents-phone:has(> .inbox-ws) { padding: 0; }
 @media (max-width: 759.98px) {
   .inbox-detail-head {
     padding: 8px 10px;
