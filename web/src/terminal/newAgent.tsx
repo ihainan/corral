@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type HTMLAttributes, type KeyboardEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type HTMLAttributes, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { ArrowLeft, Bot, Check, ChevronDown, Copy, Download, Folder, Gauge, GitBranch, GitFork, History, Lightbulb, Monitor, MoreHorizontal, Plus, RefreshCw, RotateCw, Search, Shield, X } from 'lucide-react'
+import { ArrowLeft, Bot, Check, ChevronDown, Copy, Download, Folder, FolderPlus, Gauge, GitBranch, GitFork, History, Loader2, Monitor, MoreHorizontal, Paperclip, Plus, RefreshCw, RotateCw, Search, Shield, Square, X } from 'lucide-react'
 import { api, ApiError, authGen, errorText, type DiscoveredShell, type Host, type HostChoices, type SessionInfo } from '../api'
 import { createMuxSession } from '../connect'
 
@@ -21,12 +21,12 @@ function localRandomUUID(): string {
   })
 }
 import { effortName, formatShortDate, t, type I18nKey } from '../i18n'
-import { Confirm, copyText, Dialog, Menu, MenuLayer, useToast, type MenuItem } from '../components/ui'
+import { Confirm, copyText, Dialog, isCoarse, Menu, MenuLayer, useToast, type MenuItem } from '../components/ui'
 import { CorralMascot } from '../components/CorralMascot'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { ListboxSelect, type ListboxOption } from '../components/ListboxSelect'
-import { local } from '../storage'
-import { isDark } from '../prefs'
+import { local, storageUser } from '../storage'
+import { isDark, usePrefs } from '../prefs'
 import { AgentGlyph, ModelGlyph } from './agentIcons'
 import { NewAgentHarnessModelPicker, type HarnessModelCatalogEntry } from './NewAgentHarnessModelPicker'
 import { SafeMarkdown } from './markdown'
@@ -46,6 +46,21 @@ const WorktreePickerDialog = lazyRetry(() =>
 const AgyCorraldSetupDialog = lazyRetry(() =>
   import('./AgyCorraldSetupDialog').then((m) => ({ default: m.AgyCorraldSetupDialog })),
 )
+const PictureDialog = lazyRetry(() =>
+  import('./picture').then((m) => ({ default: m.PictureDialog })),
+)
+import { ATTACH_LABEL, AttachStrip, takeOut } from './attach'
+import { useComposerFit } from './autosize'
+import { prepareConversationSendText } from './conversationSend'
+import { attachedIn, keepPaste, unsendable } from './drafts'
+import { CORRAL_FILE_DRAG_MIME, decodeCorralFileDrag, hasCorralFileDrag } from './fileDragPayload'
+import { geminiPath, shellPath } from './paths'
+import { DRAFT_PASTE_CHARS, DRAFT_PASTE_LINES, extractClipboardFiles, resolveDraftUploadTarget, useDraftUploads } from './useComposerUploads'
+import { DictationBar } from '../speech/DictationBar'
+import { hasUnsavedDictation, isDictationShortcut } from '../speech/logic'
+import { MicButton } from '../speech/MicButton'
+import { SpeechNoticeDialog } from '../speech/NoticeDialog'
+import { useDictation } from '../speech/useDictation'
 import {
   fetchHostWorktrees,
   getCachedWorktreeForDir,
@@ -141,15 +156,17 @@ import {
   type UncertainNewAgentRef,
 } from './newAgentPolicy'
 import { pickInstallHerdrTarget } from './accessHint'
-import { normalizeSendText } from './sendText'
+import { MAX_SEND_TEXT, needsPasteNormalize, normalizeSendText } from './sendText'
 import { resolveInitialAgentSession } from '../paletteLogic'
 import {
+  decideDraftComposerEnterAction,
   getCliDraftCapabilities,
   resetHighRiskPermissionOnContextChange,
   resolveLaunchButtonCopyKey,
   resolveLaunchIntentRecoveryUi,
   type DraftPermissionMode,
   type DraftTabSnapshot,
+  hasSubstantialDraftInput,
   type LaunchIntentRecoveryUi,
   type LaunchIntentStatusResponse,
 } from './draftTabPolicy'
@@ -355,6 +372,7 @@ function renderHighlighted(text: string, query: string) {
 
 export function NewAgentDialog({
   mode = 'dialog',
+  composerSheet = false,
   initialDraft,
   onDraftChange,
   sessions,
@@ -383,6 +401,7 @@ export function NewAgentDialog({
   onClose,
 }: {
   mode?: 'dialog' | 'tab'
+  composerSheet?: boolean
   initialDraft?: DraftTabSnapshot
   onDraftChange?: (snap: DraftTabSnapshot) => void
   sessions: SessionInfo[]
@@ -410,6 +429,8 @@ export function NewAgentDialog({
   onInstallHerdr?: (host: Host) => void
   onClose: () => void
 }) {
+  const isComposerSheet = Boolean(composerSheet) && mode !== 'tab' && !parent
+  const isDraftComposer = (mode === 'tab' || isComposerSheet) && !parent
   const [createdSessions, setCreatedSessions] = useState<SessionInfo[]>(() =>
     initialDraft?.createdSessions ? [...initialDraft.createdSessions] : [],
   )
@@ -918,7 +939,7 @@ export function NewAgentDialog({
   const [corraldSetup, setCorraldSetup] = useState<{ hostId: number; hostName: string; reason: string } | null>(null)
   const agyRunModeTriggerRef = useRef<HTMLButtonElement>(null)
   const agyRunModePopRef = useRef<HTMLDivElement>(null)
-  const [agyRunModePopPos, setAgyRunModePopPos] = useState<{ left: number; top?: number; bottom?: number; width: number } | null>(null)
+  const [agyRunModePopPos, setAgyRunModePopPos] = useState<{ left: number; top?: number; bottom?: number; width: number; maxHeight: number } | null>(null)
   const [acpHostId, setAcpHostId] = useState<number>(() => {
     const seed = hostLock ?? draftHostId ?? initialHostId ?? 0
     return seed > 0 ? seed : 0
@@ -956,9 +977,11 @@ export function NewAgentDialog({
     const initResolved = resolveHostAgentKinds(seedHost?.capabilities?.agents)
     return pickDefaultAgentKind(initResolved.kinds, readLastKindForHost(local, seedHostId || undefined), initResolved.unknownKinds) ?? 'claude'
   })
-  const isAgyAcpLaunch = tab === 'new' && kind === 'agy' && !parent && !inSession && agyTransport === 'acp'
+  const effectiveAgyTransport: 'terminal' | 'acp' = !parent && !inSession && agyTransport === 'acp' ? 'acp' : 'terminal'
+  const isAgyAcpLaunch = tab === 'new' && kind === 'agy' && effectiveAgyTransport === 'acp'
   const sess = isAgyAcpLaunch ? undefined : termSess
   const effectiveAgySandbox = isAgyAcpLaunch ? agyAcpSandbox : agySandbox
+  const pickerAgySandbox = effectiveAgyTransport === 'acp' ? agyAcpSandbox : agySandbox
   const currentHost = isAgyAcpLaunch ? acpHost : terminalCurrentHost
   const activeHostId = isAgyAcpLaunch
     ? (acpHost?.id ?? (acpHostMissing ? 0 : acpHostId > 0 ? acpHostId : 0))
@@ -990,16 +1013,28 @@ export function NewAgentDialog({
       const trig = agyRunModeTriggerRef.current
       if (!trig) return
       const rect = trig.getBoundingClientRect()
-      const vw = window.innerWidth
-      const vh = window.innerHeight
-      const width = Math.min(360, Math.max(240, vw - 32))
-      const left = Math.max(16, Math.min(rect.left, vw - width - 16))
-      const spaceAbove = rect.top - 16
-      const spaceBelow = vh - rect.bottom - 16
+      const vv = window.visualViewport
+      const vl = vv && Number.isFinite(vv.offsetLeft) ? vv.offsetLeft : 0
+      const vt = vv && Number.isFinite(vv.offsetTop) ? vv.offsetTop : 0
+      const vw = vv && Number.isFinite(vv.width) && vv.width > 0 ? vv.width : window.innerWidth
+      const vh = vv && Number.isFinite(vv.height) && vv.height > 0 ? vv.height : window.innerHeight
+      const vr = vl + vw
+      const vb = Math.min(vt + vh, window.innerHeight - 16)
+      const paneEl = trig.closest('.new-agent-draft-pane') as HTMLElement | null
+      const paneRect = paneEl ? paneEl.getBoundingClientRect() : null
+      const boundLeft = paneRect ? Math.max(vl, paneRect.left) : vl
+      const boundRight = paneRect ? Math.min(vr, paneRect.right) : vr
+      const boundW = Math.max(240, boundRight - boundLeft)
+      const width = Math.min(360, Math.max(240, boundW - 24))
+      const left = Math.max(boundLeft + 12, Math.min(rect.left, boundRight - width - 12))
+      const spaceAbove = Math.max(0, rect.top - vt - 16)
+      const spaceBelow = Math.max(0, vb - rect.bottom - 16)
       if (spaceAbove >= 280 || spaceAbove >= spaceBelow) {
-        setAgyRunModePopPos({ left, bottom: Math.max(16, vh - rect.top + 6), width })
+        const maxHeight = Math.max(120, Math.min(420, spaceAbove - 6))
+        setAgyRunModePopPos({ left, bottom: Math.max(window.innerHeight - vb + 12, window.innerHeight - rect.top + 6), width, maxHeight })
       } else {
-        setAgyRunModePopPos({ left, top: Math.min(vh - 80, rect.bottom + 6), width })
+        const maxHeight = Math.max(120, Math.min(420, spaceBelow - 6))
+        setAgyRunModePopPos({ left, top: Math.max(vt + 12, Math.min(vb - Math.min(maxHeight, 120) - 12, rect.bottom + 6)), width, maxHeight })
       }
     }
     updatePos()
@@ -1473,7 +1508,7 @@ export function NewAgentDialog({
     }
   }, [wtMenuOpen, canBrowseRemote, browseSessionId, activeHostId, dir, wtTargetKey])
   useEffect(() => {
-    if (mode !== 'tab' || parent || tab !== 'new' || wtMenuOpen) return
+    if (!isDraftComposer || tab !== 'new' || wtMenuOpen) return
     const checkDir = dir.trim() || '~/'
     if (!canBrowseRemote || activeHostId <= 0 || !isValidAgentDir(checkDir)) return
     if (peekCachedWorktrees(activeHostId, checkDir, browseSessionId)) return
@@ -1511,7 +1546,7 @@ export function NewAgentDialog({
     }
   }, [wtMenuOpen])
   useEffect(() => {
-    if (mode !== 'tab' || parent || !wtMenuOpen) {
+    if (!isDraftComposer || !wtMenuOpen) {
       setWtPopPos(null)
       return
     }
@@ -1971,17 +2006,17 @@ export function NewAgentDialog({
   )
   const [label, setLabel] = useState<string>(() => initialDraft?.label ?? '')
   const [first, setFirst] = useState<string>(() => initialDraft?.first ?? initialFirst ?? '')
+  const firstRef = useRef(first)
+  firstRef.current = first
   const draftInputRef = useRef<HTMLTextAreaElement>(null)
-  useEffect(() => {
-    if (mode !== 'tab' || parent || tab !== 'new') return
-    const el = draftInputRef.current
-    if (!el) return
-    el.style.height = ''
-    if (first) {
-      el.style.height = `${Math.min(el.scrollHeight, 260)}px`
-    }
-  }, [first, mode, parent, tab])
+  const attachFileRef = useRef<HTMLInputElement>(null)
   const [moreOpen, setMoreOpen] = useState(false)
+  const [dialogFirstFocused, setDialogFirstFocused] = useState(false)
+  const [viewingPic, setViewingPic] = useState<string | null>(null)
+  const [isFileDropping, setIsFileDropping] = useState(false)
+  const dragDepthRef = useRef(0)
+  const [creatingDir, setCreatingDir] = useState(false)
+  const [expandedGuides, setExpandedGuides] = useState<Record<string, boolean>>({})
   const [historyHostScope, setHistoryHostScope] = useState<'current' | 'all'>(() => initialDraft?.historyHostScope ?? 'current')
   const [activeIntentId, setActiveIntentId] = useState<string>(() => initialDraft?.activeIntentId ?? '')
   const [pendingReqKey, setPendingReqKey] = useState<string>(() => initialDraft?.pendingReqKey ?? '')
@@ -2028,92 +2063,6 @@ export function NewAgentDialog({
       setAgyMode('')
     }
   }, [activeHostId, dir, worktree, kind, permissionMode, agyMode])
-
-  // Keep draft snapshot synced upward in tab mode so switching away to copy
-  // logs and switching back preserves every field and any pending launch intent
-  // with zero remote overhead.
-  useEffect(() => {
-    if (mode !== 'tab' || !onDraftChange) return
-    const pendingShell = selectedDiscoveredShell ?? (isDiscoveredShellChoice(sid) ? savedDiscoveredTarget : null)
-    const draftSavedHostId =
-      agyTransport === 'acp' && !parent && !inSession && acpHostId > 0
-        ? acpHostId
-        : activeHostId > 0
-          ? activeHostId
-          : undefined
-    onDraftChange({
-      tabMode: tab,
-      hostId: draftSavedHostId,
-      sessionId: sid || undefined,
-      newSessionName: newSessionName || undefined,
-      userPickedSession: terminalUserPicked || undefined,
-      discoveredShellTarget: pendingShell
-        ? {
-            host_id: pendingShell.host_id,
-            host_name: pendingShell.host_name,
-            mux_kind: pendingShell.mux_kind,
-            session_name: pendingShell.session_name,
-            ...(pendingShell.session_id ? { session_id: pendingShell.session_id } : {}),
-            ...(pendingShell.socket_path ? { socket_path: pendingShell.socket_path } : {}),
-          }
-        : null,
-      inSessionTargetIds: inSessionTargetIds.length > 0 ? inSessionTargetIds : undefined,
-      createdSessions: createdSessions.length > 0 ? createdSessions : undefined,
-      dir,
-      defaultDir,
-      kind,
-      modelChoice,
-      customModel,
-      effortChoice,
-      permissionMode,
-      worktree,
-      worktreeBranch,
-      agyTransport,
-      agySandbox,
-      agyAcpSandbox,
-      label,
-      first,
-      historyHostScope,
-      activeIntentId: activeIntentId || undefined,
-      pendingReqKey: pendingReqKey || undefined,
-      pendingReqSig: pendingReqSig || undefined,
-      launchRecovery,
-    })
-  }, [
-    mode,
-    onDraftChange,
-    tab,
-    activeHostId,
-    acpHostId,
-    parent,
-    inSession,
-    sid,
-    newSessionName,
-    terminalUserPicked,
-    selectedDiscoveredShell,
-    savedDiscoveredTarget,
-    inSessionTargetIds,
-    createdSessions,
-    dir,
-    defaultDir,
-    kind,
-    modelChoice,
-    customModel,
-    effortChoice,
-    permissionMode,
-    worktree,
-    worktreeBranch,
-    agyTransport,
-    agySandbox,
-    agyAcpSandbox,
-    label,
-    first,
-    historyHostScope,
-    activeIntentId,
-    pendingReqKey,
-    pendingReqSig,
-    launchRecovery,
-  ])
 
   // On remount of a draft tab that has an unresolved pending launch intent,
   // reconcile its status via GET /api/launch-intents/{id} to restore lock_resend
@@ -2317,6 +2266,177 @@ export function NewAgentDialog({
   const kindRefs = useRef<(HTMLButtonElement | null)[]>([])
 
   const toast = useToast()
+  const { composerEnter } = usePrefs()
+  const isCoarsePointer = isCoarse()
+  const isMacPlatform = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform)
+  const insertIntoFirst = useCallback((inserted: string) => {
+    cancelPendingStart()
+    const el = draftInputRef.current
+    const cur = firstRef.current
+    const focused = Boolean(el && document.activeElement === el)
+    const start = focused && el ? el.selectionStart : cur.length
+    const end = focused && el ? el.selectionEnd : start
+    const next = cur.slice(0, start) + inserted + cur.slice(end)
+    firstRef.current = next
+    setFirst(next)
+    requestAnimationFrame(() => {
+      const f = draftInputRef.current
+      if (!f) return
+      const at = document.activeElement
+      if (at && at !== document.body && !f.closest('.new-agent')?.contains(at)) return
+      f.focus()
+      const caret = start + inserted.length
+      f.setSelectionRange(caret, caret)
+    })
+  }, [])
+  const draftUploadTarget = useMemo(
+    () => resolveDraftUploadTarget({ sess, activeHostId, hostVersion: currentHost?.version }),
+    [sess, activeHostId, currentHost?.version],
+  )
+  const draftUploads = useDraftUploads({
+    target: draftUploadTarget,
+    kind,
+    agyTransport,
+    onAttached: insertIntoFirst,
+    onToast: toast,
+  })
+  const hasActiveUploadsRef = useRef(false)
+  hasActiveUploadsRef.current = draftUploads.hasInFlight
+  const retryDraftUpload = useCallback(
+    (id: number) => {
+      cancelPendingStart()
+      draftUploads.retry(id)
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [draftUploads.retry],
+  )
+  const dictationDraftKeyRef = useRef('')
+  if (!dictationDraftKeyRef.current) {
+    dictationDraftKeyRef.current = 'new-agent:' + localRandomUUID()
+  }
+  const dictation = useDictation({
+    target: 'chat',
+    enabled: tab === 'new' && !noneInstalled,
+    shortcutsEnabled: tab === 'new' && !noneInstalled && !dirPickerOpen && !wtPickerOpen && !wtMenuOpen && !hmPickerOpen && !agyRunModePopOpen && !confirmDiscard && !inlineInstallHost && !viewingPic,
+    userId: storageUser(),
+    draftKey: dictationDraftKeyRef.current,
+    draft: first,
+    readLiveDraft: () => firstRef.current,
+    setDraft: (next) => {
+      cancelPendingStart()
+      firstRef.current = next
+      setFirst(next)
+    },
+    fieldRef: draftInputRef,
+    onToast: toast,
+  })
+  const dictationBusyRef = useRef(false)
+  dictationBusyRef.current = dictation.busy
+  const micDictation = {
+    ...dictation,
+    toggle: () => {
+      cancelPendingStart()
+      dictation.toggle()
+    },
+  }
+  useEffect(() => {
+    if (dictation.busy || dictation.state.phase === 'notice') cancelPendingStart()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dictation.busy, dictation.state.phase])
+  useEffect(() => {
+    setViewingPic(null)
+  }, [activeHostId])
+  const firstPlaceholderText = t(kind === 'devin' && tab === 'new' ? 'newAgent.firstPlaceholderDevin' : 'newAgent.firstHint')
+  const firstInputVisible = tab === 'new' && !noneInstalled && (isDraftComposer || moreOpen || Boolean(parent))
+  useComposerFit(draftInputRef, first, firstPlaceholderText, firstInputVisible)
+
+  // Keep draft snapshot synced upward in tab mode so switching away to copy
+  // logs and switching back preserves every field, in-flight uploads, and any
+  // pending launch intent with zero remote overhead.
+  useEffect(() => {
+    if (mode !== 'tab' || !onDraftChange) return
+    const pendingShell = selectedDiscoveredShell ?? (isDiscoveredShellChoice(sid) ? savedDiscoveredTarget : null)
+    const draftSavedHostId =
+      agyTransport === 'acp' && !parent && !inSession && acpHostId > 0
+        ? acpHostId
+        : activeHostId > 0
+          ? activeHostId
+          : undefined
+    onDraftChange({
+      tabMode: tab,
+      hostId: draftSavedHostId,
+      sessionId: sid || undefined,
+      newSessionName: newSessionName || undefined,
+      userPickedSession: terminalUserPicked || undefined,
+      discoveredShellTarget: pendingShell
+        ? {
+            host_id: pendingShell.host_id,
+            host_name: pendingShell.host_name,
+            mux_kind: pendingShell.mux_kind,
+            session_name: pendingShell.session_name,
+            ...(pendingShell.session_id ? { session_id: pendingShell.session_id } : {}),
+            ...(pendingShell.socket_path ? { socket_path: pendingShell.socket_path } : {}),
+          }
+        : null,
+      inSessionTargetIds: inSessionTargetIds.length > 0 ? inSessionTargetIds : undefined,
+      createdSessions: createdSessions.length > 0 ? createdSessions : undefined,
+      dir,
+      defaultDir,
+      kind,
+      modelChoice,
+      customModel,
+      effortChoice,
+      permissionMode,
+      worktree,
+      worktreeBranch,
+      agyTransport,
+      agySandbox,
+      agyAcpSandbox,
+      label,
+      first,
+      uploadingCount: draftUploads.inFlightCount || undefined,
+      historyHostScope,
+      activeIntentId: activeIntentId || undefined,
+      pendingReqKey: pendingReqKey || undefined,
+      pendingReqSig: pendingReqSig || undefined,
+      launchRecovery,
+    })
+  }, [
+    mode,
+    onDraftChange,
+    tab,
+    activeHostId,
+    acpHostId,
+    parent,
+    inSession,
+    sid,
+    newSessionName,
+    terminalUserPicked,
+    selectedDiscoveredShell,
+    savedDiscoveredTarget,
+    inSessionTargetIds,
+    createdSessions,
+    dir,
+    defaultDir,
+    kind,
+    modelChoice,
+    customModel,
+    effortChoice,
+    permissionMode,
+    worktree,
+    worktreeBranch,
+    agyTransport,
+    agySandbox,
+    agyAcpSandbox,
+    label,
+    first,
+    draftUploads.inFlightCount,
+    historyHostScope,
+    activeIntentId,
+    pendingReqKey,
+    pendingReqSig,
+    launchRecovery,
+  ])
   const [busy, setBusy] = useState(false)
   const [checkingUncertain, setCheckingUncertain] = useState(false)
   useEffect(() => {
@@ -2808,9 +2928,9 @@ export function NewAgentDialog({
       }
       return
     }
-    if (mode === 'tab' && !parent) {
+    if (isDraftComposer) {
       const isTouch = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)')?.matches)
-      if (isTouch) {
+      if (isTouch || isComposerSheet) {
         focusedInitialKindRef.current = true
         return
       }
@@ -3036,14 +3156,29 @@ export function NewAgentDialog({
   const tmuxNewNamePreview =
     createKind === 'tmux_new' && !effectiveNewNameErr ? tmuxNormalizedPreview(newSessionName) : null
 
-  const hasUnsavedInput = !!(
-    first.trim() ||
-    label.trim() ||
-    newSessionName.trim() ||
-    worktree ||
-    worktreeBranch.trim() ||
-    fork ||
-    dir.trim() !== defaultDir.trim() ||
+  const hasActiveOrUnsavedDictation = dictation.busy || hasUnsavedDictation(dictation.state)
+  const hasSubstantialSheetInput = hasSubstantialDraftInput({
+    first,
+    label,
+    newSessionName,
+    worktreeBranch,
+    uploadingCount: draftUploads.inFlightCount || undefined,
+    activeIntentId: activeIntentId || undefined,
+    pendingReqKey: pendingReqKey || undefined,
+    launchRecovery,
+  })
+  const hasUnsavedInput = isComposerSheet
+    ? hasSubstantialSheetInput || hasActiveOrUnsavedDictation
+    : !!(
+        first.trim() ||
+        draftUploads.hasInFlight ||
+        hasActiveOrUnsavedDictation ||
+        label.trim() ||
+        newSessionName.trim() ||
+        worktree ||
+        worktreeBranch.trim() ||
+        fork ||
+        dir.trim() !== defaultDir.trim() ||
     (modelChoice !== '' && (modelChoice !== CUSTOM_MODEL || customModel.trim() !== '')) ||
     effortChoice !== '' ||
     (kind === 'agy' && (agyMode !== '' || agySandbox || agyTransport === 'acp' || !agyAcpSandbox))
@@ -3608,6 +3743,7 @@ export function NewAgentDialog({
   ) => {
     if (intentLockResend) return
     if (submittingRef.current || busy || waitingPreflightRef.current !== null) return
+    if (dictationBusyRef.current || hasActiveUploadsRef.current) return
     if (!isAgyAcpLaunch && (terminalPending || terminalHostUnavailable)) return
     if (!hasLaunchTarget) return
     if (acpTargetBlocked) return
@@ -3626,7 +3762,7 @@ export function NewAgentDialog({
       // fresh body-search results for the active filter (#1/#2/#9).
       if (!isFreshBodyHit(target) && (!historyListSynced || flushListTimerRef.current !== null)) return
     }
-    if (tab === 'new' && (noneInstalled || preflightBlocksSubmit)) return
+    if (tab === 'new' && (noneInstalled || preflightBlocksSubmit || draftUploads.hasInFlight)) return
     const wantFork = opts?.forceFork !== undefined ? opts.forceFork : fork
     if (target) {
       const open = matchRunningAgentSession(target, running, runningOpenCodeDirs)
@@ -3764,6 +3900,9 @@ export function NewAgentDialog({
         }
         waitingPreflightRef.current = null
         setWaitingPreflight(false)
+        if (hasActiveUploadsRef.current || dictationBusyRef.current) {
+          return
+        }
         if (raced.kind === 'ok') {
           const pre = raced.data?.preflight
           if (pre && !pre.preflight_failed) {
@@ -3816,6 +3955,32 @@ export function NewAgentDialog({
     setNewSessionNameErr('')
 
     const intentHostId = snap.sess?.host_id ?? snap.selectedDiscoveredShell?.host_id ?? snap.selectedNewHost?.id ?? snap.hostId
+    // Cross-host / lost attachment guard & Devin prompt expansion before launch.
+    let devinExpandedPrompt = ''
+    if (!snap.useResume && snap.useFirst.trim()) {
+      const badAttach = unsendable(snap.useFirst, intentHostId, ATTACH_LABEL, MAX_SEND_TEXT, true)
+      if (badAttach) {
+        const msg = badAttach.other
+          ? t('attach.wrongHost', { name: badAttach.other.name })
+          : t('attach.lost', { label: badAttach.lost! })
+        setError(msg)
+        toast(msg, true)
+        setBusy(false)
+        submittingRef.current = false
+        return
+      }
+      if (snap.useKind === 'devin') {
+        const prep = prepareConversationSendText({ rawText: snap.useFirst, hostId: intentHostId, agent: 'devin' })
+        if (!prep.ok) {
+          setError(prep.message)
+          toast(prep.message, true)
+          setBusy(false)
+          submittingRef.current = false
+          return
+        }
+        devinExpandedPrompt = prep.text
+      }
+    }
     const intentMuxKind: '' | 'herdr' | 'tmux' = snap.sess
       ? snap.sess.persistence === 'herdr' || snap.sess.persistence === 'tmux'
         ? snap.sess.persistence
@@ -3849,7 +4014,7 @@ export function NewAgentDialog({
       mode: snap.useMode,
       agy_transport: snap.useTransport ?? '',
       sandbox: snap.useSandbox,
-      prompt: snap.useKind === 'devin' && !snap.useResume && snap.useFirst.trim() ? snap.useFirst.trim() : '',
+      prompt: snap.useKind === 'devin' && !snap.useResume ? devinExpandedPrompt : '',
       create_kind: snap.createKind ?? '',
       new_session_name: snap.createKind ? snap.newSessionName.trim() : '',
     }
@@ -4149,7 +4314,7 @@ export function NewAgentDialog({
         : snap.useSandbox
           ? { sandbox: true }
           : {}),
-      ...(snap.useKind === 'devin' && !snap.useResume && snap.useFirst.trim() ? { prompt: snap.useFirst.trim() } : {}),
+      ...(snap.useKind === 'devin' && !snap.useResume && devinExpandedPrompt ? { prompt: devinExpandedPrompt } : {}),
       ...(useInSession ? { in_session: true } : {}),
       ...(confirmDuplicate ? { confirm_duplicate: true } : {}),
     }
@@ -4424,6 +4589,8 @@ export function NewAgentDialog({
     intentLockResend ||
     busy ||
     waitingPreflight ||
+    draftUploads.hasInFlight ||
+    dictation.busy ||
     (!isAgyAcpLaunch && (terminalPending || terminalHostUnavailable)) ||
     !hasLaunchTarget ||
     acpTargetBlocked ||
@@ -4435,7 +4602,7 @@ export function NewAgentDialog({
     const form = formRef.current
     if (!form) return false
     if (form.querySelector('[aria-haspopup][aria-expanded="true"]')) return true
-    if (dirPickerOpen || wtPickerOpen || wtMenuOpen || hmPickerOpen || agyRunModePopOpen || !!corraldSetup || confirmDiscard || !!inlineInstallHost || !!histCtxMenu) return true
+    if (dirPickerOpen || wtPickerOpen || wtMenuOpen || hmPickerOpen || agyRunModePopOpen || !!corraldSetup || confirmDiscard || !!inlineInstallHost || !!histCtxMenu || !!viewingPic) return true
     return false
   }
 
@@ -4515,7 +4682,353 @@ export function NewAgentDialog({
       }
     })
   }
-  const isDraftComposer = mode === 'tab' && !parent
+  const hasAttachStrip = Boolean(
+    draftUploads.items.length > 0 || attachedIn(first).length > 0 || (first.includes('[') && /\[(?:粘贴|Pasted) /.test(first)),
+  )
+  const canCreateMissingDir = Boolean(
+    launchInfo?.preflight &&
+      !launchInfo.preflight.preflight_failed &&
+      !launchInfo.preflight.dir_ok &&
+      launchInfo.preflight.dir_error === 'not_found' &&
+      canBrowseRemote &&
+      (() => {
+        const cleaned = dir.trim().replace(/\/+$/, '')
+        if (!cleaned || cleaned === '/' || cleaned === '~') return false
+        const base = cleaned.slice(cleaned.lastIndexOf('/') + 1)
+        return Boolean(base && base !== '.' && base !== '..')
+      })(),
+  )
+  const handleCreateMissingDir = async () => {
+    if (creatingDir || !canCreateMissingDir) return
+    let cleaned = dir.trim().replace(/\/+$/, '')
+    const needsHomeLookup = cleaned === '~' || cleaned.startsWith('~/')
+    if (!needsHomeLookup && !cleaned.startsWith('/')) {
+      cancelPendingStart()
+      setDirPickerOpen(true)
+      return
+    }
+    const targetHostId = browseHostId ?? activeHostId
+    const useHostFilesApi = (preferHostBrowseApi && targetHostId > 0) || (!browseSessionId && targetHostId > 0)
+    if (!useHostFilesApi && !browseSessionId) {
+      cancelPendingStart()
+      setDirPickerOpen(true)
+      return
+    }
+    const sessionFilesId = browseSessionId ?? ''
+    setCreatingDir(true)
+    const startAuthGen = authGen()
+    try {
+      if (needsHomeLookup) {
+        const preHome = (launchInfo?.preflight as { home?: string } | undefined)?.home?.trim()
+        let remoteHome = preHome && preHome.startsWith('/') ? preHome.replace(/\/+$/, '') || '/' : ''
+        if (!remoteHome) {
+          const filesPath = useHostFilesApi
+            ? `/api/hosts/${encodeURIComponent(String(targetHostId))}/files`
+            : `/api/sessions/${encodeURIComponent(sessionFilesId)}/files`
+          const res = await api<{ path?: string; dir?: string }>('GET', filesPath, undefined, { timeoutMs: 20000 })
+          if (!mountedRef.current || authGen() !== startAuthGen) return
+          const fetchedHome = (res?.path || res?.dir || '').trim()
+          if (fetchedHome.startsWith('/')) {
+            remoteHome = fetchedHome.replace(/\/+$/, '') || '/'
+          }
+        }
+        if (!remoteHome) {
+          cancelPendingStart()
+          setDirPickerOpen(true)
+          return
+        }
+        cleaned = cleaned === '~' ? remoteHome : `${remoteHome}/${cleaned.slice(2)}`.replace(/\/+/g, '/')
+      }
+      if (!cleaned.startsWith('/')) {
+        cancelPendingStart()
+        setDirPickerOpen(true)
+        return
+      }
+      const slashIdx = cleaned.lastIndexOf('/')
+      const parentDir = slashIdx <= 0 ? '/' : cleaned.slice(0, slashIdx)
+      const baseName = cleaned.slice(slashIdx + 1)
+      if (!baseName || baseName === '.' || baseName === '..') return
+      const mkdirPath = useHostFilesApi
+        ? `/api/hosts/${encodeURIComponent(String(targetHostId))}/files/mkdir`
+        : `/api/sessions/${encodeURIComponent(sessionFilesId)}/files/mkdir`
+      await api('POST', mkdirPath, { dir: parentDir, name: baseName }, { timeoutMs: 20000 })
+      if (!mountedRef.current || authGen() !== startAuthGen) return
+      setLaunchInfoRefreshTick((n) => n + 1)
+    } catch (err) {
+      if (!mountedRef.current || authGen() !== startAuthGen) return
+      toast(t('newAgent.createDirFailed', { why: errorText(err) }), true)
+    } finally {
+      if (mountedRef.current) setCreatingDir(false)
+    }
+  }
+  const handleFirstChange = (raw: string) => {
+    cancelPendingStart()
+    const next = needsPasteNormalize(raw) || raw.includes('\r') ? normalizeSendText(raw) : raw
+    firstRef.current = next
+    setFirst(next)
+  }
+  const handleFirstPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = extractClipboardFiles(e.clipboardData)
+    if (files.length > 0) {
+      e.preventDefault()
+      cancelPendingStart()
+      draftUploads.enqueue(files)
+      return
+    }
+    const raw = e.clipboardData?.getData('text/plain') ?? ''
+    if (!raw) return
+    const text = normalizeSendText(raw)
+    const fold =
+      (text.split('\n').length > DRAFT_PASTE_LINES || text.length > DRAFT_PASTE_CHARS) && !attachedIn(text).length
+    if (!fold && !needsPasteNormalize(raw)) return
+    e.preventDefault()
+    cancelPendingStart()
+    const el = e.currentTarget
+    const inserted = fold ? keepPaste(text, (n) => t('term.pasteLabel', { n, lines: text.split('\n').length })) : text
+    const s = el.selectionStart
+    const next = firstRef.current.slice(0, s) + inserted + firstRef.current.slice(el.selectionEnd)
+    firstRef.current = next
+    setFirst(next)
+    requestAnimationFrame(() => {
+      draftInputRef.current?.setSelectionRange(s + inserted.length, s + inserted.length)
+    })
+  }
+  const handleFormPaste = (e: ClipboardEvent<HTMLFormElement>) => {
+    if (tab !== 'new' || noneInstalled || busy) return
+    const targetEl = e.target instanceof Element ? e.target : null
+    if (targetEl?.closest?.('input, textarea, [contenteditable]:not([contenteditable="false"])')) return
+    const files = extractClipboardFiles(e.clipboardData)
+    if (files.length === 0) return
+    e.preventDefault()
+    cancelPendingStart()
+    if (!isDraftComposer && !moreOpen) setMoreOpen(true)
+    draftUploads.enqueue(files)
+    requestAnimationFrame(() => draftInputRef.current?.focus())
+  }
+  const handleFirstKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent?.isComposing || e.keyCode === 229) return
+    if (dictation.visible && isDictationShortcut(e)) {
+      e.preventDefault()
+      dictation.toggle()
+      return
+    }
+    if (e.key === 'Escape' && dictation.handleEscape()) {
+      e.preventDefault()
+      e.stopPropagation()
+      return
+    }
+    const act = decideDraftComposerEnterAction({
+      isDraftComposer,
+      isCoarsePointer,
+      composerEnter,
+      key: e.key,
+      ctrlKey: e.ctrlKey,
+      metaKey: e.metaKey,
+      shiftKey: e.shiftKey,
+      altKey: e.altKey,
+      isComposing: Boolean(e.nativeEvent?.isComposing || e.keyCode === 229),
+      dictationBusy: dictation.busy,
+      hasText: first.trim().length > 0,
+      submitDisabled: submitDisabled || intentLockResend,
+    })
+    if (act === 'submit') {
+      e.preventDefault()
+      e.stopPropagation()
+      void startSession()
+    } else if (act === 'block') {
+      e.preventDefault()
+      e.stopPropagation()
+    }
+  }
+  const acceptsDrop = (dt: DataTransfer | null | undefined): boolean => {
+    if (!dt || tab !== 'new' || noneInstalled || busy) return false
+    if (hasCorralFileDrag(dt)) return true
+    return Array.from(dt.types ?? []).includes('Files')
+  }
+  const handleDropDragEnter = (e: DragEvent<HTMLElement>) => {
+    if (!acceptsDrop(e.dataTransfer)) return
+    e.preventDefault()
+    dragDepthRef.current++
+    setIsFileDropping(true)
+  }
+  const handleDropDragOver = (e: DragEvent<HTMLElement>) => {
+    if (!acceptsDrop(e.dataTransfer)) return
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'copy'
+    if (!isFileDropping) setIsFileDropping(true)
+  }
+  const handleDropDragLeave = (e: DragEvent<HTMLElement>) => {
+    if (dragDepthRef.current <= 0) return
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      dragDepthRef.current = 0
+      setIsFileDropping(false)
+    } else {
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+      if (dragDepthRef.current === 0) setIsFileDropping(false)
+    }
+  }
+  const handleDropFiles = (e: DragEvent<HTMLElement>) => {
+    const dt = e.dataTransfer
+    dragDepthRef.current = 0
+    setIsFileDropping(false)
+    if (!acceptsDrop(dt)) return
+    e.preventDefault()
+    e.stopPropagation()
+    if (hasCorralFileDrag(dt)) {
+      const payload = decodeCorralFileDrag(dt.getData(CORRAL_FILE_DRAG_MIME))
+      if (!payload) return
+      if (
+        (payload.hostId !== undefined && activeHostId > 0 && payload.hostId !== activeHostId) ||
+        (payload.hostId === undefined && sess?.id && payload.sessionId !== sess.id)
+      ) {
+        toast(t('files.dragCrossHostErr'), true)
+        return
+      }
+      const cleanCwd = dir.trim().replace(/\/+$/, '')
+      const relOrFull =
+        cleanCwd && payload.fullPath.startsWith(cleanCwd + '/')
+          ? payload.fullPath.slice(cleanCwd.length + 1)
+          : payload.fullPath
+      const quoted = kind === 'agy' && agyTransport !== 'acp' ? geminiPath(relOrFull) : shellPath(relOrFull)
+      if (quoted) {
+        cancelPendingStart()
+        if (!isDraftComposer && !moreOpen) setMoreOpen(true)
+        insertIntoFirst(quoted + ' ')
+      }
+      return
+    }
+    const files = [...(dt.files ?? [])]
+    if (files.length > 0) {
+      cancelPendingStart()
+      if (!isDraftComposer && !moreOpen) setMoreOpen(true)
+      draftUploads.enqueue(files)
+    }
+  }
+  const handleOpenAttachment = (a: { path: string; image: boolean }) => {
+    if (a.image) {
+      setViewingPic(a.path)
+    } else {
+      void copyText(a.path).then((ok) => {
+        if (ok) toast(t('convo.copiedPath'))
+      })
+    }
+  }
+  const renderPreflightDirWarn = () =>
+    preflightDirWarn ? (
+      <div className="new-agent-dir-err-row" role="status">
+        <p className="err new-agent-field-err">{preflightDirWarn}</p>
+        {canCreateMissingDir && (
+          <span className="new-agent-dir-err-acts">
+            <button
+              type="button"
+              className="btn btn-sm new-agent-dir-quick-btn"
+              disabled={creatingDir || busy}
+              onClick={() => void handleCreateMissingDir()}
+            >
+              <FolderPlus size={13} aria-hidden="true" />
+              <span>{t(creatingDir ? 'newAgent.creatingDir' : 'newAgent.createDir')}</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost new-agent-dir-quick-btn"
+              disabled={busy}
+              onClick={() => {
+                cancelPendingStart()
+                setDirPickerOpen(true)
+              }}
+            >
+              <span>{t('newAgent.browseDirShort')}</span>
+            </button>
+          </span>
+        )}
+      </div>
+    ) : null
+  const renderNoneInstalledBox = () => {
+    const primaryGuide = AGENT_INSTALL_GUIDES[0]
+    const secondaryGuides = AGENT_INSTALL_GUIDES.slice(1)
+    return (
+      <div ref={noneBoxRef} className="new-agent-none-box" role="status">
+        <div className="new-agent-none-head">
+          <div className="new-agent-none-lead">
+            <p>{t(piInstalled ? 'newAgent.piOnlyInstalled' : 'newAgent.noneInstalled')}</p>
+            <p className="hint">{t('newAgent.installOnServerHint')}</p>
+          </div>
+          <button
+            ref={recheckAgentsBtnRef}
+            type="button"
+            className="btn btn-sm new-agent-none-recheck"
+            disabled={!activeHostId}
+            aria-disabled={recheckingAgents || !activeHostId || undefined}
+            aria-busy={recheckingAgents || undefined}
+            onClick={() => {
+              if (recheckingAgents || !activeHostId) return
+              void recheckHostAgents()
+            }}
+          >
+            <RefreshCw size={13.5} className={recheckingAgents ? 'herdr-install-spin' : undefined} aria-hidden="true" />
+            <span>{recheckingAgents ? t('hostCaps.checking') : t('newAgent.recheck')}</span>
+          </button>
+        </div>
+        {recheckErr && (
+          <p className="err" role="alert">
+            {recheckErr}
+          </p>
+        )}
+        <div className="access-tier-cmds">
+          {primaryGuide && (
+            <div className="access-tier-cmd">
+              <span className="access-tier-cmd-label">{t(`newAgent.kind.${primaryGuide.kind}`)}</span>
+              <div className="access-tier-cmd-box">
+                <code>{primaryGuide.cmd}</code>
+                <button
+                  type="button"
+                  className="btn access-tier-copy"
+                  aria-label={copiedGuide === primaryGuide.kind ? t('common.copied') : t('common.copy')}
+                  onClick={() => void copyGuideCmd(primaryGuide.kind, primaryGuide.cmd)}
+                >
+                  {copiedGuide === primaryGuide.kind ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                </button>
+              </div>
+            </div>
+          )}
+          {secondaryGuides.length > 0 && (
+            <div className="new-agent-none-more-list">
+              {secondaryGuides.map((g) => {
+                const isExp = Boolean(expandedGuides[g.kind])
+                return (
+                  <div key={g.kind} className="new-agent-none-guide-item">
+                    <button
+                      type="button"
+                      className="new-agent-none-guide-toggle"
+                      aria-expanded={isExp}
+                      onClick={() => setExpandedGuides((prev) => ({ ...prev, [g.kind]: !prev[g.kind] }))}
+                    >
+                      <ChevronDown size={13} className={'new-agent-none-guide-chev' + (isExp ? ' is-open' : '')} aria-hidden="true" />
+                      <AgentGlyph program={g.kind} size={14} />
+                      <span>{t(`newAgent.kind.${g.kind}`)}</span>
+                    </button>
+                    {isExp && (
+                      <div className="access-tier-cmd-box">
+                        <code>{g.cmd}</code>
+                        <button
+                          type="button"
+                          className="btn access-tier-copy"
+                          aria-label={copiedGuide === g.kind ? t('common.copied') : t('common.copy')}
+                          onClick={() => void copyGuideCmd(g.kind, g.cmd)}
+                        >
+                          {copiedGuide === g.kind ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    )
+  }
   const wtResolvedData = activeWtPopData ?? cachedWtList
   const wtExplicitNoRepo = Boolean(
     wtResolvedData && !wtResolvedData.repo && wtResolvedData.reason !== 'timeout' && wtResolvedData.reason !== 'oldgit',
@@ -4770,8 +5283,8 @@ export function NewAgentDialog({
       )}
     </div>
   ) : null
-  const draftBottomStrip = (
-    <div className="new-agent-draft-bottom">
+  const draftFolderChip = (
+    <>
       <label htmlFor="new-agent-dir-input" className="sr-only">{t('newAgent.dir')}</label>
       <div className={'new-agent-draft-folder-chip' + (dirFocused ? ' is-focused' : '') + (preflightDirWarn ? ' is-invalid' : '')}>
         <button
@@ -4786,7 +5299,7 @@ export function NewAgentDialog({
             setDirPickerOpen(true)
           }}
         >
-          <Folder size={14} aria-hidden="true" />
+          <Folder size={13.5} aria-hidden="true" />
         </button>
         <div className="new-agent-dir-field">
           <input
@@ -4831,41 +5344,38 @@ export function NewAgentDialog({
                 disabled={busy}
                 onClick={toggle}
               >
-                <ChevronDown size={13} aria-hidden="true" />
+                <ChevronDown size={12.5} aria-hidden="true" />
               </button>
             )}
           />
         )}
       </div>
-      {showDraftBranchChip && (
-        <>
-          <span className="new-agent-dot-sep" aria-hidden="true">·</span>
-          <div className="new-agent-draft-wt-wrap">
-            <button
-              ref={wtTriggerRef}
-              id="new-agent-worktree-trigger"
-              type="button"
-              className={'new-agent-ghost-chip new-agent-dir-wt-trigger' + (isWtActive ? ' is-active' : '') + (wtMenuOpen ? ' is-open' : '')}
-              aria-haspopup="menu"
-              aria-expanded={wtMenuOpen}
-              title={wtTriggerLabel}
-              disabled={busy}
-              onClick={() => setWtMenuOpen((v) => !v)}
-            >
-              {isLinkedWt ? (
-                <GitFork size={13} aria-hidden="true" />
-              ) : (
-                <GitBranch size={13} aria-hidden="true" />
-              )}
-              <span className="new-agent-dir-wt-label">{wtTriggerLabel}</span>
-              <ChevronDown size={12} aria-hidden="true" />
-            </button>
-            {wtPopNode}
-          </div>
-        </>
-      )}
-    </div>
+    </>
   )
+  const draftWtChip = showDraftBranchChip ? (
+    <div className="new-agent-draft-wt-wrap">
+      <button
+        ref={wtTriggerRef}
+        id="new-agent-worktree-trigger"
+        type="button"
+        className={'new-agent-ghost-chip new-agent-dir-wt-trigger' + (isWtActive ? ' is-active' : '') + (wtMenuOpen ? ' is-open' : '')}
+        aria-haspopup="menu"
+        aria-expanded={wtMenuOpen}
+        title={wtTriggerLabel}
+        disabled={busy}
+        onClick={() => setWtMenuOpen((v) => !v)}
+      >
+        {isLinkedWt ? (
+          <GitFork size={13} aria-hidden="true" />
+        ) : (
+          <GitBranch size={13} aria-hidden="true" />
+        )}
+        <span className="new-agent-dir-wt-label">{wtTriggerLabel}</span>
+        <ChevronDown size={12} aria-hidden="true" />
+      </button>
+      {wtPopNode}
+    </div>
+  ) : null
   const dirField = (
     <div className="field">
       <div className="new-agent-field-head">
@@ -4954,11 +5464,7 @@ export function NewAgentDialog({
         </div>
       </div>
       {crossHostDirSuggestNode}
-      {preflightDirWarn && (
-        <p className="err new-agent-field-err" role="status">
-          {preflightDirWarn}
-        </p>
-      )}
+      {renderPreflightDirWarn()}
       {parent && !preflightDirWarn && preflightBackendWarn && (
         <p className="err new-agent-field-err" role="status">
           {preflightBackendWarn}
@@ -5010,50 +5516,7 @@ export function NewAgentDialog({
     <div className="field">
       <span className={isDraftComposer ? 'sr-only' : undefined}>{t('newAgent.kind')}</span>
       {noneInstalled ? (
-        <div ref={noneBoxRef} className="new-agent-none-box" role="status">
-          <p>{t(piInstalled ? 'newAgent.piOnlyInstalled' : 'newAgent.noneInstalled')}</p>
-          <p className="hint">{t('newAgent.installOnServerHint')}</p>
-          <div className="access-tier-cmds">
-            {AGENT_INSTALL_GUIDES.map((g) => (
-              <div key={g.kind} className="access-tier-cmd">
-                <span className="access-tier-cmd-label">{t(`newAgent.kind.${g.kind}`)}</span>
-                <div className="access-tier-cmd-box">
-                  <code>{g.cmd}</code>
-                  <button
-                    type="button"
-                    className="btn access-tier-copy"
-                    aria-label={copiedGuide === g.kind ? t('common.copied') : t('common.copy')}
-                    onClick={() => void copyGuideCmd(g.kind, g.cmd)}
-                  >
-                    {copiedGuide === g.kind ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-          {recheckErr && (
-            <p className="err" role="alert">
-              {recheckErr}
-            </p>
-          )}
-          <div className="access-tier-acts">
-            <button
-              ref={recheckAgentsBtnRef}
-              type="button"
-              className="btn"
-              disabled={!activeHostId}
-              aria-disabled={recheckingAgents || !activeHostId || undefined}
-              aria-busy={recheckingAgents || undefined}
-              onClick={() => {
-                if (recheckingAgents || !activeHostId) return
-                void recheckHostAgents()
-              }}
-            >
-              <RefreshCw size={14} className={recheckingAgents ? 'herdr-install-spin' : undefined} aria-hidden="true" />
-              {recheckingAgents ? t('hostCaps.checking') : t('newAgent.recheck')}
-            </button>
-          </div>
-        </div>
+        renderNoneInstalledBox()
       ) : (
         <div
           className="new-agent-kinds"
@@ -6066,7 +6529,7 @@ export function NewAgentDialog({
           {acpSetupAction && acpHost && (
             <button
               type="button"
-              className="btn btn-sm btn-primary new-agent-acp-setup-btn"
+              className="btn btn-sm new-agent-acp-setup-btn"
               disabled={busy}
               onClick={() => openCorraldSetup(acpHost, acpAvailability.reason)}
             >
@@ -6075,7 +6538,7 @@ export function NewAgentDialog({
           )}
           <button
             type="button"
-            className="btn btn-sm new-agent-acp-switch-btn"
+            className="btn btn-sm btn-primary new-agent-acp-switch-btn"
             disabled={busy}
             onClick={() => selectAgyTransport('terminal')}
           >
@@ -6164,21 +6627,63 @@ export function NewAgentDialog({
   ) : null
   const isDevinNew = kind === 'devin' && tab === 'new'
   const firstField = (
-    <label className="field">
-      <span>{t('newAgent.first')}</span>
-      <textarea
-        id="new-agent-first-input"
-        className="input"
-        rows={3}
-        value={first}
-        placeholder={t(isDevinNew ? 'newAgent.firstPlaceholderDevin' : 'newAgent.firstHint')}
-        onChange={(e) => {
-          cancelPendingStart()
-          setFirst(normalizeSendText(e.target.value))
-        }}
-      />
+    <div className="field new-agent-first-field">
+      <label htmlFor="new-agent-first-input">{t('newAgent.first')}</label>
+      <div className="new-agent-speech-anchor">
+        <DictationBar dictation={dictation} isTouch={isCoarsePointer} floatingDesktop={!isCoarsePointer} />
+      </div>
+      <SpeechNoticeDialog dictation={dictation} />
+      <div className={'new-agent-first-box' + (isFileDropping ? ' is-dropping' : '') + (hasAttachStrip ? ' has-attach' : '')}>
+        <AttachStrip
+          draft={first}
+          sid={sess?.id ?? ''}
+          host={activeHostId}
+          onRemove={(l) => {
+            cancelPendingStart()
+            const next = takeOut(firstRef.current, l)
+            firstRef.current = next
+            setFirst(next)
+          }}
+          onOpen={handleOpenAttachment}
+          going={draftUploads.items}
+          onRetry={retryDraftUpload}
+          onCancel={draftUploads.cancel}
+        />
+        <textarea
+          ref={draftInputRef}
+          id="new-agent-first-input"
+          className="input new-agent-first-textarea"
+          rows={3}
+          value={first}
+          readOnly={busy}
+          placeholder={firstPlaceholderText}
+          onFocus={() => setDialogFirstFocused(true)}
+          onBlur={() => setDialogFirstFocused(false)}
+          onChange={(e) => handleFirstChange(e.target.value)}
+          onPaste={handleFirstPaste}
+          onKeyDown={handleFirstKeyDown}
+        />
+        <div className="new-agent-first-tools">
+          <button
+            type="button"
+            className="icon-btn new-agent-attach-btn"
+            disabled={busy || !draftUploadTarget}
+            aria-label={t('newAgent.attachFiles')}
+            title={t('newAgent.attachFiles')}
+            onClick={() => attachFileRef.current?.click()}
+          >
+            <Paperclip size={15} aria-hidden="true" />
+          </button>
+          <MicButton dictation={micDictation} isTouch={isCoarsePointer} disabled={busy} />
+        </div>
+        {isFileDropping && (
+          <div className="new-agent-drop-overlay" aria-hidden="true">
+            {t('newAgent.dropToAttach')}
+          </div>
+        )}
+      </div>
       {isDevinNew && <p className="hint">{t('newAgent.firstHintDevin')}</p>}
-    </label>
+    </div>
   )
 
   const searchErrorBox = poolError ? (
@@ -7456,36 +7961,83 @@ export function NewAgentDialog({
       : modelChoice === CUSTOM_MODEL
         ? undefined
         : selectedModelIconDesc
-  const draftEffortValText = effortState.disabled
-    ? effortState.disabledReason === 'unsupported'
-      ? t('newAgent.effortUnsupported')
-      : t('newAgent.effortPickModelFirst')
-    : effortChoice !== ''
-      ? effortName(effortChoice)
-      : effortState.defaultEffort
-        ? effortName(effortState.defaultEffort)
-        : t('newAgent.thinkingValDefault')
-  const draftEffortTriggerContent = effortState.disabled ? (
-    <span className="new-agent-effort-val">
-      <Lightbulb size={13.5} className="new-agent-trigger-ic" aria-hidden="true" />
-      <span className="new-agent-chip-val">{draftEffortValText}</span>
-    </span>
-  ) : (
-    <span className="new-agent-effort-val">
-      <Lightbulb size={13.5} className="new-agent-trigger-ic" aria-hidden="true" />
-      <span className="new-agent-chip-cat">{t('newAgent.thinkingPrefix')}</span>
-      <span className="new-agent-chip-val">{draftEffortValText}</span>
-    </span>
-  )
+  const closedDraftEffortText =
+    !effortState.visible || effortState.disabled
+      ? ''
+      : effortChoice !== ''
+        ? effortName(effortChoice)
+        : effortState.defaultEffort
+          ? effortName(effortState.defaultEffort)
+          : ''
+  const draftEffortSegOptions = effortState.visible
+    ? [
+        { value: '', label: t('newAgent.hmDefaultTag') },
+        ...effortState.efforts.map((e) => ({ value: e.level, label: effortName(e.level) })),
+      ]
+    : []
+  const draftModelTriggerTitle = [
+    `${t(`newAgent.kind.${kind}`)} · ${closedDraftModelText}${closedDraftEffortText ? ` · ${closedDraftEffortText}` : ''}`,
+    modelTriggerTitle && modelTriggerTitle !== closedDraftModelText ? modelTriggerTitle : '',
+  ]
+    .filter(Boolean)
+    .join(' — ')
+  const draftSendHintText =
+    composerEnter === 'send' && first.trim().length > 0
+      ? '↵'
+      : isMacPlatform
+        ? '⌘↵'
+        : 'Ctrl+↵'
+  const canCancelWaitingPreflight = waitingPreflight && !busy && !creatingSession
+  const draftLaunchBtnTitle = draftUploads.hasInFlight
+    ? t('newAgent.uploadingAttachments')
+    : canCancelWaitingPreflight
+      ? t('newAgent.cancelLaunch')
+      : !busy && !terminalPending && !checkingUncertain && !creatingSession
+        ? composerEnter === 'send' && first.trim().length > 0
+          ? t('newAgent.launchWithEnter', { label: draftLaunchLabel })
+          : t('newAgent.launchWithModEnter', { label: draftLaunchLabel, mod: isMacPlatform ? '⌘' : 'Ctrl+' })
+        : draftLaunchLabel
   const formNode = (
-      <form ref={formRef} className={'new-agent' + (isHistoryTab ? ' is-history' : '') + (mode === 'tab' ? ' is-draft-tab' : '')} data-hosts-loaded={hostsLoaded ? '1' : '0'} onSubmit={submit} onKeyDown={onFormKeyDown}>
+      <form
+        ref={formRef}
+        className={
+          'new-agent' +
+          (isHistoryTab ? ' is-history' : '') +
+          (isDraftComposer ? ' is-draft-tab' : '') +
+          (isComposerSheet ? ' is-composer-sheet-form' : '') +
+          (mode !== 'tab' && isFileDropping ? ' is-dropping' : '')
+        }
+        data-hosts-loaded={hostsLoaded ? '1' : '0'}
+        onSubmit={submit}
+        onKeyDown={onFormKeyDown}
+        onPaste={handleFormPaste}
+        onDragEnter={mode !== 'tab' ? handleDropDragEnter : undefined}
+        onDragOver={mode !== 'tab' ? handleDropDragOver : undefined}
+        onDragLeave={mode !== 'tab' ? handleDropDragLeave : undefined}
+        onDrop={mode !== 'tab' ? handleDropFiles : undefined}
+      >
+        <input
+          ref={attachFileRef}
+          type="file"
+          multiple
+          className="sr-only"
+          tabIndex={-1}
+          onChange={(e) => {
+            const list = [...(e.currentTarget.files ?? [])]
+            e.currentTarget.value = ''
+            if (list.length > 0) {
+              cancelPendingStart()
+              draftUploads.enqueue(list)
+            }
+          }}
+        />
         {parent && (
           <p className="new-agent-parent">
             <GitFork size={14} aria-hidden="true" />
             <span>{t('newAgent.subagentUnder', { name: parent.title })}</span>
           </p>
         )}
-        {mode === 'tab' && !parent ? (
+        {isDraftComposer ? (
           isHistoryTab ? (
             <div className="new-agent-draft-subbar">
               {showNarrowPreview ? (
@@ -7518,6 +8070,52 @@ export function NewAgentDialog({
                   <span className="new-agent-draft-back-title">{t('newAgent.tab.resume')}</span>
                 </div>
               )}
+              {isComposerSheet && (
+                <button
+                  type="button"
+                  className="icon-btn dialog-x new-agent-sheet-close"
+                  onClick={close}
+                  disabled={busy}
+                  aria-label={t('common.close')}
+                  title={t('common.close')}
+                >
+                  <X size={18} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          ) : isComposerSheet ? (
+            <div className="new-agent-sheet-head">
+              <h2 className="new-agent-sheet-title">
+                <Bot size={16} aria-hidden="true" />
+                <span>{t('newAgent.draftTabTitle')}</span>
+              </h2>
+              <div className="new-agent-sheet-head-acts">
+                <button
+                  id="new-agent-history-btn"
+                  type="button"
+                  className="new-agent-ghost-chip new-agent-history-btn"
+                  aria-label={t('newAgent.tab.resume')}
+                  title={t('newAgent.tab.resume')}
+                  disabled={busy}
+                  onClick={() => {
+                    cancelPendingStart()
+                    setTab('resume')
+                  }}
+                >
+                  <History size={14} aria-hidden="true" />
+                  <span>{t('newAgent.tab.resume')}</span>
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn dialog-x new-agent-sheet-close"
+                  onClick={close}
+                  disabled={busy}
+                  aria-label={t('common.close')}
+                  title={t('common.close')}
+                >
+                  <X size={18} aria-hidden="true" />
+                </button>
+              </div>
             </div>
           ) : null
         ) : isHistoryTab ? (
@@ -7604,7 +8202,7 @@ export function NewAgentDialog({
             </button>
           </div>
         ) : null}
-        {mode !== 'tab' && sessionTargetField}
+        {!isDraftComposer && sessionTargetField}
         {parent && (
           <div className="field">
             <span>{t('newAgent.placement')}</span>
@@ -7630,19 +8228,20 @@ export function NewAgentDialog({
         )}
 
         {tab === 'new' ? (
-          mode === 'tab' && !parent ? (
+          isDraftComposer ? (
             <div className="new-agent-draft-body">
-              <div className="new-agent-draft-center">
-                {!noneInstalled && (
+              <div className="new-agent-draft-center" data-none-installed={noneInstalled ? '1' : undefined}>
+                {mode === 'tab' && !noneInstalled && (
                   <div className="new-agent-draft-mascot-row">
                     <span
                       className={
                         'new-agent-draft-mascot-stage' +
                         (busy || waitingPreflight
                           ? ' is-launching'
-                          : (draftPromptFocused && first.length > 0) || hmPickerOpen || agyRunModePopOpen
+                          : dictation.busy || (draftPromptFocused && first.length > 0) || hmPickerOpen || agyRunModePopOpen
                             ? ' is-listening'
                             : '') +
+                        (dictation.busy ? ' is-dictating' : '') +
                         (first.trim().length > 0 ? ' has-prompt' : '')
                       }
                       title={t('settings.about.petHint')}
@@ -7652,349 +8251,367 @@ export function NewAgentDialog({
                         <CorralMascot
                           variant="chibi"
                           mood={draftMascotPetted || busy || waitingPreflight ? 'petted' : 'alert'}
-                          height={98}
+                          height={72}
                         />
                       </span>
                       <span className="new-agent-draft-mascot-shadow" aria-hidden="true" />
                     </span>
                   </div>
                 )}
-                {/* Zone 1: Borderless Top Execution Bar */}
+                {/* Zone 1: Borderless Top Execution Context Row */}
                 <div className="new-agent-draft-top">
                   <div className="new-agent-draft-top-left">
                     {draftSessionChipAndExtra.chip}
-                    {kind === 'agy' && !parent && !inSession && (
-                      <>
-                        {draftSessionChipAndExtra.chip && <span className="new-agent-dot-sep" aria-hidden="true">·</span>}
-                        <button
-                          ref={agyRunModeTriggerRef}
-                          id="new-agent-agy-transport-trigger"
-                          type="button"
-                          className={
-                            'new-agent-ghost-chip new-agent-acp-trigger' +
-                            (agyTransport === 'acp' ? ' is-acp' : '') +
-                            (agyRunModePopOpen ? ' is-open' : '')
-                          }
-                          aria-haspopup="dialog"
-                          aria-expanded={agyRunModePopOpen}
-                          disabled={busy}
-                          onClick={() => setAgyRunModePopOpen((v) => !v)}
-                        >
-                          <span className="new-agent-chip-cat">{t('newAgent.runtimePrefix')}</span>
-                          <span className="new-agent-chip-val">
-                            {t(agyTransport === 'acp' ? 'newAgent.runtimeVal.acp' : 'newAgent.runtimeVal.terminal')}
-                          </span>
-                          {agyTransport === 'acp' && !effectiveAgySandbox && (
-                            <span
-                              className="new-agent-acp-nosb-badge"
-                              title={t('newAgent.agyAcpNoSandboxHint')}
-                              aria-label={t('newAgent.agyAcpNoSandboxHint')}
-                            >
-                              !
-                            </span>
-                          )}
-                          <ChevronDown size={12} className="new-agent-acp-trigger-chev" aria-hidden="true" />
-                        </button>
-                      </>
-                    )}
+                    {!noneInstalled && draftFolderChip}
+                    {!noneInstalled && draftWtChip}
                   </div>
-                  <div className="new-agent-draft-top-right">
-                    <button
-                      id="new-agent-history-btn"
-                      type="button"
-                      className="new-agent-ghost-chip new-agent-history-btn"
-                      disabled={busy}
-                      onClick={() => {
-                        cancelPendingStart()
-                        setTab('resume')
-                      }}
-                    >
-                      <History size={13.5} aria-hidden="true" />
-                      <span>{t('newAgent.tab.resume')}</span>
-                    </button>
-                  </div>
+                  {!isComposerSheet && (
+                    <div className="new-agent-draft-top-right">
+                      <button
+                        id="new-agent-history-btn"
+                        type="button"
+                        className="new-agent-ghost-chip new-agent-history-btn"
+                        aria-label={t('newAgent.tab.resume')}
+                        title={t('newAgent.tab.resume')}
+                        disabled={busy}
+                        onClick={() => {
+                          cancelPendingStart()
+                          setTab('resume')
+                        }}
+                      >
+                        <History size={13.5} aria-hidden="true" />
+                        <span>{t('newAgent.tab.resume')}</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
                 {draftSessionChipAndExtra.extra}
 
                 {/* Zone 2: Center Hero Composer Card (sole bordered surface) */}
                 {noneInstalled ? (
-                  <div ref={noneBoxRef} className="new-agent-none-box" role="status">
-                    <p>{t(piInstalled ? 'newAgent.piOnlyInstalled' : 'newAgent.noneInstalled')}</p>
-                    <p className="hint">{t('newAgent.installOnServerHint')}</p>
-                    <div className="access-tier-cmds">
-                      {AGENT_INSTALL_GUIDES.map((g) => (
-                        <div key={g.kind} className="access-tier-cmd">
-                          <span className="access-tier-cmd-label">{t(`newAgent.kind.${g.kind}`)}</span>
-                          <div className="access-tier-cmd-box">
-                            <code>{g.cmd}</code>
-                            <button
-                              type="button"
-                              className="btn access-tier-copy"
-                              aria-label={copiedGuide === g.kind ? t('common.copied') : t('common.copy')}
-                              onClick={() => void copyGuideCmd(g.kind, g.cmd)}
-                            >
-                              {copiedGuide === g.kind ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-                            </button>
-                          </div>
-                        </div>
-                      ))}
+                  renderNoneInstalledBox()
+                ) : (
+                  <>
+                    <div className="new-agent-speech-anchor">
+                      <DictationBar dictation={dictation} isTouch={isCoarsePointer} floatingDesktop={!isCoarsePointer} />
                     </div>
-                    {recheckErr && (
-                      <p className="err" role="alert">
-                        {recheckErr}
+                    <SpeechNoticeDialog dictation={dictation} />
+                    <div
+                      className={
+                        'new-agent-draft-composer' +
+                        (isFileDropping ? ' is-dropping' : '') +
+                        (busy || waitingPreflight ? ' is-busy' : '') +
+                        (hasAttachStrip ? ' has-attach' : '')
+                      }
+                    >
+                      <AttachStrip
+                        draft={first}
+                        sid={sess?.id ?? ''}
+                        host={activeHostId}
+                        onRemove={(l) => {
+                          cancelPendingStart()
+                          const next = takeOut(firstRef.current, l)
+                          firstRef.current = next
+                          setFirst(next)
+                        }}
+                        onOpen={handleOpenAttachment}
+                        going={draftUploads.items}
+                        onRetry={retryDraftUpload}
+                        onCancel={draftUploads.cancel}
+                      />
+                      <textarea
+                        ref={draftInputRef}
+                        id="new-agent-first-input"
+                        className="new-agent-draft-input"
+                        rows={1}
+                        value={first}
+                        readOnly={busy}
+                        aria-label={t('newAgent.first')}
+                        placeholder={firstPlaceholderText}
+                        onFocus={() => setDraftPromptFocused(true)}
+                        onBlur={() => setDraftPromptFocused(false)}
+                        onChange={(e) => handleFirstChange(e.target.value)}
+                        onPaste={handleFirstPaste}
+                        onKeyDown={handleFirstKeyDown}
+                      />
+                      <div className="new-agent-draft-toolbar">
+                        <div className="new-agent-draft-triggers">
+                          <button
+                            type="button"
+                            className="new-agent-attach-btn"
+                            disabled={busy || !draftUploadTarget}
+                            aria-label={t('newAgent.attachFiles')}
+                            title={t('newAgent.attachFiles')}
+                            onClick={() => attachFileRef.current?.click()}
+                          >
+                            <Paperclip size={15} aria-hidden="true" />
+                          </button>
+                          <NewAgentHarnessModelPicker
+                            kind={kind}
+                            installedCount={visibleKinds.length}
+                            modelChoice={modelChoice}
+                            customModel={customModel}
+                            disabled={busy}
+                            inSession={inSession}
+                            parent={Boolean(parent)}
+                            effectiveHostAgents={effectiveHostAgents}
+                            unknownKindSet={unknownKindSet}
+                            launchInfo={launchInfo}
+                            catalogs={hmCatalogsByKind}
+                            agyTransport={effectiveAgyTransport}
+                            acpAvailability={acpAvailability}
+                            otherHostHasAcp={otherHostHasAcp}
+                            acpSetupAction={acpSetupAction}
+                            canOpenCorraldSetup={Boolean(acpSetupHost)}
+                            recheckingAgents={recheckingAgents}
+                            recheckErr={recheckErr}
+                            activeHostId={activeHostId}
+                            copiedGuide={copiedGuide}
+                            triggerTitle={draftModelTriggerTitle}
+                            closedModelText={closedDraftModelText}
+                            closedEffortText={closedDraftEffortText}
+                            effortVisible={effortState.visible}
+                            effortDisabled={effortState.disabled}
+                            effortDisabledReason={effortDisabledReasonText}
+                            effortChoice={effortChoice}
+                            effortOptions={draftEffortSegOptions}
+                            onSelectEffort={(v) => {
+                              cancelPendingStart()
+                              if (v !== '') markKindPickedManually(kind)
+                              setEffortChoice(v)
+                            }}
+                            agySandbox={pickerAgySandbox}
+                            onToggleAgySandbox={(next) => {
+                              cancelPendingStart()
+                              if (effectiveAgyTransport === 'acp') setAgyAcpSandbox(next)
+                              else setAgySandbox(next)
+                            }}
+                            acpUnavailableText={
+                              !acpAvailability.available
+                                ? t(agyAcpReasonI18nKey(acpAvailability.reason) as I18nKey)
+                                : undefined
+                            }
+                            acpSetupBtnLabel={
+                              acpSetupAction ? t(agyCorraldSetupCtaI18nKey(acpSetupAction) as I18nKey) : undefined
+                            }
+                            iconModelStr={closedDraftIconModelStr}
+                            iconDescStr={closedDraftIconDescStr}
+                            fetchingCurrentModels={fetchingModels && modelChoice === '' && cachedModels.length === 0}
+                            onCopyGuide={(k, cmd) => void copyGuideCmd(k, cmd)}
+                            onRecheckAgents={() => void recheckHostAgents()}
+                            onPreviewKind={(k) => loadHarnessCatalog(k)}
+                            onSearchAllHarnesses={() => {
+                              for (const k of STARTABLE_AGENT_KINDS) loadHarnessCatalog(k)
+                            }}
+                            onRefreshKind={(k) => loadHarnessCatalog(k, { forceRefresh: true })}
+                            onSelectAgyTransport={selectAgyTransport}
+                            onOpenCorraldSetup={() => openCorraldSetup(acpSetupHost, acpAvailability.reason)}
+                            onCommit={handlePickerCommit}
+                            onOpenChange={setHmPickerOpen}
+                          />
+                          {kind === 'agy' ? (
+                            <div className="field new-agent-perm-field">
+                              <span id="new-agent-agy-mode-label" className="sr-only">{t('newAgent.agyMode')}</span>
+                              <ListboxSelect
+                                id="new-agent-agy-mode-select"
+                                label={t('newAgent.agyMode')}
+                                labelledBy="new-agent-agy-mode-label"
+                                title={t(`newAgent.permission.${agyMode || 'default'}` as 'newAgent.permission.default')}
+                                className={
+                                  'new-agent-perm-trigger' +
+                                  (!agyMode ? ' is-default-icon' : agyMode === 'plan' ? ' is-plan' : ' is-elevated')
+                                }
+                                value={agyMode}
+                                options={agyModeOptions}
+                                triggerContent={
+                                  !agyMode ? (
+                                    <span className="new-agent-agy-mode-val is-icon-only">
+                                      <Shield size={15} className="new-agent-trigger-ic" aria-hidden="true" />
+                                    </span>
+                                  ) : (
+                                    <span className="new-agent-agy-mode-val">
+                                      <Shield size={13.5} className="new-agent-trigger-ic" aria-hidden="true" />
+                                      <span className="new-agent-chip-val">
+                                        {t(`newAgent.permPill.${agyMode}` as I18nKey)}
+                                      </span>
+                                    </span>
+                                  )
+                                }
+                                disabled={busy}
+                                onChange={(v) => {
+                                  cancelPendingStart()
+                                  const nextMode = (v === 'accept-edits' || v === 'auto' || v === 'plan' ? v : '') as AgyStartupMode
+                                  setAgyMode(nextMode)
+                                  setPermissionMode((nextMode || 'default') as DraftPermissionMode)
+                                  setPermissionResetNotice(false)
+                                }}
+                              />
+                            </div>
+                          ) : cliDraftCaps.permissionModes.length > 1 ? (
+                            <div className="field new-agent-perm-field">
+                              <span id="new-agent-perm-mode-label" className="sr-only">{t('newAgent.permissionMode')}</span>
+                              <ListboxSelect
+                                id="new-agent-perm-mode-select"
+                                label={t('newAgent.permissionMode')}
+                                labelledBy="new-agent-perm-mode-label"
+                                title={t(`newAgent.permission.${permissionMode || 'default'}` as 'newAgent.permission.default')}
+                                className={
+                                  'new-agent-perm-trigger' +
+                                  (!permissionMode || permissionMode === 'default'
+                                    ? ' is-default-icon'
+                                    : permissionMode === 'plan'
+                                      ? ' is-plan'
+                                      : ' is-elevated')
+                                }
+                                value={permissionMode}
+                                disabled={busy}
+                                triggerContent={
+                                  !permissionMode || permissionMode === 'default' ? (
+                                    <span className="new-agent-agy-mode-val is-icon-only">
+                                      <Shield size={15} className="new-agent-trigger-ic" aria-hidden="true" />
+                                    </span>
+                                  ) : (
+                                    <span className="new-agent-agy-mode-val">
+                                      <Shield size={13.5} className="new-agent-trigger-ic" aria-hidden="true" />
+                                      <span className="new-agent-chip-val">
+                                        {t(`newAgent.permPill.${permissionMode}` as I18nKey)}
+                                      </span>
+                                    </span>
+                                  )
+                                }
+                                options={cliDraftCaps.permissionModes.map((pm) => ({
+                                  value: pm,
+                                  text: t(`newAgent.permission.${pm}` as 'newAgent.permission.default'),
+                                }))}
+                                onChange={(v) => {
+                                  cancelPendingStart()
+                                  setPermissionMode(v as DraftPermissionMode)
+                                  setPermissionResetNotice(false)
+                                }}
+                              />
+                            </div>
+                          ) : null}
+                          <button
+                            type="button"
+                            className={'new-agent-more-toggle new-agent-draft-more-btn' + (label.trim() ? ' has-value' : '')}
+                            title={t('newAgent.more')}
+                            aria-label={t('newAgent.more')}
+                            aria-expanded={moreOpen}
+                            aria-controls="new-agent-more-panel"
+                            onClick={() => setMoreOpen((v) => !v)}
+                          >
+                            <MoreHorizontal size={15} aria-hidden="true" />
+                            {label.trim() && <span className="new-agent-more-dot" aria-hidden="true" />}
+                          </button>
+                        </div>
+                        <div className="new-agent-draft-actions dialog-actions">
+                          <MicButton dictation={micDictation} isTouch={isCoarsePointer} disabled={busy} />
+                          <span className="new-agent-send-hint" aria-hidden="true">
+                            {draftSendHintText}
+                          </span>
+                          <button
+                            type="submit"
+                            className={
+                              'new-agent-launch-circle' +
+                              (busy || waitingPreflight ? ' is-busy' : '') +
+                              (canCancelWaitingPreflight ? ' is-cancelable' : '')
+                            }
+                            title={draftLaunchBtnTitle}
+                            aria-label={canCancelWaitingPreflight ? t('newAgent.cancelLaunch') : draftLaunchLabel}
+                            aria-busy={busy || waitingPreflight || undefined}
+                            disabled={busy || creatingSession || (!canCancelWaitingPreflight && submitDisabled) || intentLockResend}
+                            onClick={
+                              canCancelWaitingPreflight
+                                ? (e) => {
+                                    e.preventDefault()
+                                    cancelPendingStart()
+                                  }
+                                : undefined
+                            }
+                          >
+                            {canCancelWaitingPreflight ? (
+                              <span className="new-agent-launch-busy" aria-hidden="true">
+                                <Loader2 size={16} className="spin new-agent-launch-spin" />
+                                <Square size={7} fill="currentColor" strokeWidth={0} className="new-agent-launch-stop" />
+                              </span>
+                            ) : busy || creatingSession ? (
+                              <Loader2 size={16} className="spin" aria-hidden="true" />
+                            ) : (
+                              <svg
+                                width="16"
+                                height="16"
+                                viewBox="0 0 20 20"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="2.1"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                aria-hidden="true"
+                              >
+                                <path d="M10 15V5M5.8 9.2L10 5l4.2 4.2" />
+                              </svg>
+                            )}
+                            <span className="sr-only">{canCancelWaitingPreflight ? t('newAgent.cancelLaunch') : draftLaunchLabel}</span>
+                          </button>
+                        </div>
+                      </div>
+                      <div className="new-agent-draft-more-panel" id="new-agent-more-panel" hidden={!moreOpen}>
+                        {labelField}
+                        {isComposerSheet && worktreeField(true)}
+                        {kind === 'agy' && (Boolean(parent) || inSession) && (
+                          <label className="check">
+                            <input
+                              type="checkbox"
+                              checked={effectiveAgySandbox}
+                              disabled={busy}
+                              onChange={(e) => {
+                                cancelPendingStart()
+                                if (isAgyAcpLaunch) setAgyAcpSandbox(e.target.checked)
+                                else setAgySandbox(e.target.checked)
+                              }}
+                            />
+                            <span>{t(isAgyAcpLaunch ? 'newAgent.agyAcpSandbox' : 'newAgent.agySandbox')}</span>
+                          </label>
+                        )}
+                        {kind !== 'agy' && cliDraftCaps.permissionModes.length <= 1 && (
+                          <p className="hint new-agent-more-perm-note">{t('newAgent.permissionPostLaunch')}</p>
+                        )}
+                      </div>
+                      {isFileDropping && (
+                        <div className="new-agent-drop-overlay" aria-hidden="true">
+                          {t('newAgent.dropToAttach')}
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+
+                {/* Conditional feedback strip below card (only mounted when feedback is active) */}
+                {Boolean(
+                  crossHostDirSuggestNode ||
+                    preflightDirWarn ||
+                    (!noneInstalled && (preflightKindMissing || preflightBlockedKind)) ||
+                    agyAcpUnavailableNotice ||
+                    launchStageBarNode ||
+                    (!noneInstalled && agentSupportsStartupModel(kind) && modelRefreshNoticeNode) ||
+                    isDevinNew ||
+                    permissionResetBanner,
+                ) && (
+                  <div className="new-agent-draft-bottom">
+                    {crossHostDirSuggestNode}
+                    {renderPreflightDirWarn()}
+                    {!noneInstalled && (preflightKindMissing || preflightBlockedKind) && (
+                      <p className="err new-agent-field-err" role="status">
+                        {t('newAgent.kindNotInstalled', { agent: t(`newAgent.kind.${preflightKindMissing ? kind : preflightBlockedKind!}`) })}
                       </p>
                     )}
-                    <div className="access-tier-acts">
-                      <button
-                        ref={recheckAgentsBtnRef}
-                        type="button"
-                        className="btn"
-                        disabled={!activeHostId}
-                        aria-disabled={recheckingAgents || !activeHostId || undefined}
-                        aria-busy={recheckingAgents || undefined}
-                        onClick={() => {
-                          if (recheckingAgents || !activeHostId) return
-                          void recheckHostAgents()
-                        }}
-                      >
-                        <RefreshCw size={14} className={recheckingAgents ? 'herdr-install-spin' : undefined} aria-hidden="true" />
-                        {recheckingAgents ? t('hostCaps.checking') : t('newAgent.recheck')}
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="new-agent-draft-composer">
-                    <textarea
-                      ref={draftInputRef}
-                      id="new-agent-first-input"
-                      className="new-agent-draft-input"
-                      rows={3}
-                      value={first}
-                      aria-label={t('newAgent.first')}
-                      placeholder={t(isDevinNew ? 'newAgent.firstPlaceholderDevin' : 'newAgent.firstHint')}
-                      onFocus={() => setDraftPromptFocused(true)}
-                      onBlur={() => setDraftPromptFocused(false)}
-                      onChange={(e) => {
-                        cancelPendingStart()
-                        setFirst(normalizeSendText(e.target.value))
-                      }}
-                    />
-                    <div className="new-agent-draft-toolbar">
-                      <div className="new-agent-draft-triggers">
-                        <NewAgentHarnessModelPicker
-                          kind={kind}
-                          installedCount={visibleKinds.length}
-                          modelChoice={modelChoice}
-                          customModel={customModel}
-                          disabled={busy}
-                          inSession={inSession}
-                          parent={Boolean(parent)}
-                          effectiveHostAgents={effectiveHostAgents}
-                          unknownKindSet={unknownKindSet}
-                          launchInfo={launchInfo}
-                          catalogs={hmCatalogsByKind}
-                          agyTransport={agyTransport}
-                          acpAvailability={acpAvailability}
-                          otherHostHasAcp={otherHostHasAcp}
-                          acpSetupAction={acpSetupAction}
-                          canOpenCorraldSetup={Boolean(acpSetupHost)}
-                          recheckingAgents={recheckingAgents}
-                          recheckErr={recheckErr}
-                          activeHostId={activeHostId}
-                          copiedGuide={copiedGuide}
-                          triggerTitle={modelTriggerTitle}
-                          closedModelText={closedDraftModelText}
-                          iconModelStr={closedDraftIconModelStr}
-                          iconDescStr={closedDraftIconDescStr}
-                          fetchingCurrentModels={fetchingModels && modelChoice === '' && cachedModels.length === 0}
-                          onCopyGuide={(k, cmd) => void copyGuideCmd(k, cmd)}
-                          onRecheckAgents={() => void recheckHostAgents()}
-                          onPreviewKind={(k) => loadHarnessCatalog(k)}
-                          onSearchAllHarnesses={() => {
-                            for (const k of STARTABLE_AGENT_KINDS) loadHarnessCatalog(k)
-                          }}
-                          onRefreshKind={(k) => loadHarnessCatalog(k, { forceRefresh: true })}
-                          onSelectAgyTransport={selectAgyTransport}
-                          onOpenCorraldSetup={() => openCorraldSetup(acpSetupHost, acpAvailability.reason)}
-                          onCommit={handlePickerCommit}
-                          onOpenChange={setHmPickerOpen}
-                        />
-                        {effortState.visible && (
-                          <div className="new-agent-effort-col">
-                            <span id="new-agent-effort-label" className="sr-only">{t('newAgent.effort')}</span>
-                            <ListboxSelect
-                              id="new-agent-effort-select"
-                              label={t('newAgent.effort')}
-                              labelledBy="new-agent-effort-label"
-                              describedBy={effortDisabledReasonText ? 'new-agent-effort-hint' : undefined}
-                              title={effortTriggerTitle}
-                              value={effortChoice}
-                              options={effortListboxOptions}
-                              triggerContent={draftEffortTriggerContent}
-                              disabled={busy || effortState.disabled}
-                              className="new-agent-effort-trigger"
-                              popClassName="new-agent-effort-pop"
-                              popMinWidth={280}
-                              onChange={(v) => {
-                                cancelPendingStart()
-                                if (v !== '') markKindPickedManually(kind)
-                                setEffortChoice(v)
-                              }}
-                            />
-                            {effortDisabledReasonText && (
-                              <span id="new-agent-effort-hint" className="sr-only">{effortDisabledReasonText}</span>
-                            )}
-                          </div>
-                        )}
-                        {kind === 'agy' ? (
-                          <div className="field new-agent-perm-field">
-                            <span id="new-agent-agy-mode-label" className="sr-only">{t('newAgent.agyMode')}</span>
-                            <ListboxSelect
-                              id="new-agent-agy-mode-select"
-                              label={t('newAgent.agyMode')}
-                              labelledBy="new-agent-agy-mode-label"
-                              value={agyMode}
-                              options={agyModeOptions}
-                              triggerContent={
-                                <span className="new-agent-agy-mode-val">
-                                  <Shield size={13.5} className="new-agent-trigger-ic" aria-hidden="true" />
-                                  <span className="new-agent-chip-val">
-                                    {t(`newAgent.permPill.${agyMode || 'default'}` as I18nKey)}
-                                  </span>
-                                </span>
-                              }
-                              disabled={busy}
-                              onChange={(v) => {
-                                cancelPendingStart()
-                                const nextMode = (v === 'accept-edits' || v === 'auto' || v === 'plan' ? v : '') as AgyStartupMode
-                                setAgyMode(nextMode)
-                                setPermissionMode((nextMode || 'default') as DraftPermissionMode)
-                                setPermissionResetNotice(false)
-                              }}
-                            />
-                          </div>
-                        ) : cliDraftCaps.permissionModes.length > 1 ? (
-                          <div className="field new-agent-perm-field">
-                            <span id="new-agent-perm-mode-label" className="sr-only">{t('newAgent.permissionMode')}</span>
-                            <ListboxSelect
-                              id="new-agent-perm-mode-select"
-                              label={t('newAgent.permissionMode')}
-                              labelledBy="new-agent-perm-mode-label"
-                              value={permissionMode}
-                              disabled={busy}
-                              triggerContent={
-                                <span className="new-agent-agy-mode-val">
-                                  <Shield size={13.5} className="new-agent-trigger-ic" aria-hidden="true" />
-                                  <span className="new-agent-chip-val">
-                                    {t(`newAgent.permPill.${permissionMode || 'default'}` as I18nKey)}
-                                  </span>
-                                </span>
-                              }
-                              options={cliDraftCaps.permissionModes.map((pm) => ({
-                                value: pm,
-                                text: t(`newAgent.permission.${pm}` as 'newAgent.permission.default'),
-                              }))}
-                              onChange={(v) => {
-                                cancelPendingStart()
-                                setPermissionMode(v as DraftPermissionMode)
-                                setPermissionResetNotice(false)
-                              }}
-                            />
-                          </div>
-                        ) : null}
-                        <button
-                          type="button"
-                          className={'new-agent-more-toggle new-agent-draft-more-btn' + (label.trim() ? ' has-value' : '')}
-                          title={t('newAgent.more')}
-                          aria-label={t('newAgent.more')}
-                          aria-expanded={moreOpen}
-                          aria-controls="new-agent-more-panel"
-                          onClick={() => setMoreOpen((v) => !v)}
-                        >
-                          <MoreHorizontal size={15} aria-hidden="true" />
-                          {label.trim() && <span className="new-agent-more-dot" aria-hidden="true" />}
-                        </button>
-                      </div>
-                      <div className="new-agent-draft-actions dialog-actions">
-                        <span className="new-agent-send-hint" aria-hidden="true">
-                          {typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘↵' : 'Ctrl+↵'}
-                        </span>
-                        <button
-                          type="submit"
-                          className="new-agent-launch-circle"
-                          title={
-                            !busy && !waitingPreflight && !terminalPending && !checkingUncertain && !creatingSession
-                              ? t('newAgent.launchWithEnter', { label: draftLaunchLabel })
-                              : draftLaunchLabel
-                          }
-                          aria-label={draftLaunchLabel}
-                          aria-busy={busy || waitingPreflight || undefined}
-                          disabled={submitDisabled || intentLockResend}
-                        >
-                          <svg
-                            width="16"
-                            height="16"
-                            viewBox="0 0 20 20"
-                            fill="none"
-                            stroke="currentColor"
-                            strokeWidth="2.1"
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            aria-hidden="true"
-                          >
-                            <path d="M10 15V5M5.8 9.2L10 5l4.2 4.2" />
-                          </svg>
-                          <span className="sr-only">{draftLaunchLabel}</span>
-                        </button>
-                      </div>
-                    </div>
+                    {agyAcpUnavailableNotice}
+                    {launchStageBarNode}
+                    {!noneInstalled && agentSupportsStartupModel(kind) && modelRefreshNoticeNode}
+                    {isDevinNew && <p className="hint">{t('newAgent.firstHintDevin')}</p>}
+                    {permissionResetBanner}
                   </div>
                 )}
-
-                {/* Zone 3: Borderless Bottom Workspace Context Strip */}
-                {draftBottomStrip}
-
-                {crossHostDirSuggestNode}
-                {preflightDirWarn && (
-                  <p className="err new-agent-field-err" role="status">
-                    {preflightDirWarn}
-                  </p>
-                )}
-                {!noneInstalled && (preflightKindMissing || preflightBlockedKind) && (
-                  <p className="err new-agent-field-err" role="status">
-                    {t('newAgent.kindNotInstalled', { agent: t(`newAgent.kind.${preflightKindMissing ? kind : preflightBlockedKind!}`) })}
-                  </p>
-                )}
-                {agyAcpUnavailableNotice}
-                {launchStageBarNode}
-                {!noneInstalled && agentSupportsStartupModel(kind) && modelRefreshNoticeNode}
-                {isDevinNew && <p className="hint">{t('newAgent.firstHintDevin')}</p>}
-                {permissionResetBanner}
-
-                <div className="new-agent-draft-more-panel" id="new-agent-more-panel" hidden={!moreOpen}>
-                  {labelField}
-                  {kind === 'agy' && (Boolean(parent) || inSession) && (
-                    <label className="check">
-                      <input
-                        type="checkbox"
-                        checked={effectiveAgySandbox}
-                        disabled={busy}
-                        onChange={(e) => {
-                          cancelPendingStart()
-                          if (isAgyAcpLaunch) setAgyAcpSandbox(e.target.checked)
-                          else setAgySandbox(e.target.checked)
-                        }}
-                      />
-                      <span>{t(isAgyAcpLaunch ? 'newAgent.agyAcpSandbox' : 'newAgent.agySandbox')}</span>
-                    </label>
-                  )}
-                  {kind !== 'agy' && cliDraftCaps.permissionModes.length <= 1 && (
-                    <div className="field new-agent-more-perm-note">
-                      <span>{t('newAgent.permissionMode')}</span>
-                      <p className="hint">{t('newAgent.permissionPostLaunch')}</p>
-                    </div>
-                  )}
-                </div>
               </div>
             </div>
           ) : parent ? (
@@ -8023,17 +8640,28 @@ export function NewAgentDialog({
                     <span>{t('newAgent.more')}</span>
                   </button>
                   {!moreOpen && (
-                    <span className="new-agent-more-summary" title={moreSummary || t('newAgent.morePlaceholder')}>
+                    <span
+                      className="new-agent-more-summary"
+                      title={moreSummary || t('newAgent.morePlaceholder')}
+                    >
                       {moreSummary || t('newAgent.morePlaceholder')}
                     </span>
                   )}
                 </div>
+                {!moreOpen && (
+                  <p className="hint new-agent-more-paste-hint">{t('newAgent.morePasteHint')}</p>
+                )}
                 <div className="new-agent-more-body" id="new-agent-more-panel" hidden={!moreOpen}>
                   {labelField}
                   {worktreeField(true)}
                   {firstField}
                 </div>
               </div>
+              {isFileDropping && !moreOpen && (
+                <div className="new-agent-drop-overlay" aria-hidden="true">
+                  {t('newAgent.dropToAttach')}
+                </div>
+              )}
             </>
           )
         ) : (
@@ -8589,7 +9217,7 @@ export function NewAgentDialog({
               </div>
             </div>
           )
-        ) : mode !== 'tab' || parent ? (
+        ) : !isDraftComposer ? (
           <>
             {launchStageBarNode}
             <div className="dialog-actions">
@@ -8601,12 +9229,15 @@ export function NewAgentDialog({
             <button
               type="submit"
               className="btn btn-primary"
+              title={draftUploads.hasInFlight ? t('newAgent.uploadingAttachments') : undefined}
               aria-busy={busy || waitingPreflight || undefined}
               disabled={submitDisabled || intentLockResend}
             >
               {draftLaunchLabel}
               {tab === 'new' && !busy && !waitingPreflight && !terminalPending && !checkingUncertain && !creatingSession && (
-                <kbd className="new-agent-start-kbd" aria-hidden="true">↵</kbd>
+                <kbd className="new-agent-start-kbd" aria-hidden="true">
+                  {dialogFirstFocused ? (isMacPlatform ? '⌘↵' : 'Ctrl+↵') : '↵'}
+                </kbd>
               )}
             </button>
           </div>
@@ -8618,16 +9249,37 @@ export function NewAgentDialog({
   return (
     <>
       {mode === 'tab' ? (
-        <div className={'new-agent-draft-pane' + (isHistoryTab ? ' is-history' : '')}>
+        <div
+          className={'new-agent-draft-pane' + (isHistoryTab ? ' is-history' : '')}
+          onDragEnter={handleDropDragEnter}
+          onDragOver={handleDropDragOver}
+          onDragLeave={handleDropDragLeave}
+          onDrop={handleDropFiles}
+        >
           {formNode}
         </div>
+      ) : isComposerSheet ? (
+        <Dialog
+          title={t('newAgent.draftTabTitle')}
+          onClose={handleDialogDismiss}
+          busy={busy}
+          hideTitle
+          className={'new-agent-dialog is-composer-sheet term-vars ' + (isDark() ? 'dark' : 'light') + (isHistoryTab ? ' is-history' : '')}
+          guard={hasUnsavedInput}
+          onGuardedClose={handleDialogDismiss}
+          initialFocus="#new-agent-model-select"
+          dialogProps={{ 'data-touch-nofocus': '' } as HTMLAttributes<HTMLDivElement>}
+          icon={<Bot size={18} />}
+        >
+          {formNode}
+        </Dialog>
       ) : (
         <Dialog
           title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')}
           onClose={handleDialogDismiss}
           busy={busy}
           hideTitle={isHistoryTab}
-          className={'new-agent-dialog' + (isHistoryTab ? ' is-history' : '')}
+          className={'new-agent-dialog' + ' term-vars ' + (isDark() ? 'dark' : 'light') + (isHistoryTab ? ' is-history' : '')}
           guard={hasUnsavedInput}
           onGuardedClose={handleDialogDismiss}
           initialFocus='.new-agent-kinds [role="radio"][aria-checked="true"]'
@@ -8636,6 +9288,24 @@ export function NewAgentDialog({
         >
           {formNode}
         </Dialog>
+      )}
+      {viewingPic && (
+        <LazyDialogSlot
+          reset={PictureDialog.reset}
+          onError={(err) => {
+            toast(errorText(err), true)
+            setViewingPic(null)
+          }}
+        >
+          <PictureDialog
+            sid={sess?.id ?? ''}
+            hostId={activeHostId}
+            path={viewingPic}
+            group={attachedIn(first).filter((x) => x.image && x.host === activeHostId).map((x) => x.path)}
+            onGo={setViewingPic}
+            onClose={() => setViewingPic(null)}
+          />
+        </LazyDialogSlot>
       )}
       {dirPickerOpen && canBrowseRemote && (
         <LazyDialogSlot
@@ -8788,6 +9458,7 @@ export function NewAgentDialog({
             style={{
               left: agyRunModePopPos.left,
               width: agyRunModePopPos.width,
+              maxHeight: agyRunModePopPos.maxHeight,
               ...(agyRunModePopPos.top !== undefined ? { top: agyRunModePopPos.top } : {}),
               ...(agyRunModePopPos.bottom !== undefined ? { bottom: agyRunModePopPos.bottom } : {}),
             }}

@@ -3,7 +3,7 @@ import { File as FileIcon, FileText, Image as ImageIcon, RotateCw, X } from 'luc
 import { t } from '../i18n'
 import { attachedIn, keepAttached, keepAttachedBatch, pastesIn, type Attached } from './drafts'
 import { Dialog, DialogHead } from '../components/ui'
-import { lookAt, useObjectURL } from './pictureMeta'
+import { hostPicKey, lookAt, useObjectURL } from './pictureMeta'
 import { ATTACH_GUARD_LABEL_RE } from './rewindFiles'
 
 // Files put up from a composer: a label in the draft (sent as the path),
@@ -113,7 +113,7 @@ export function AttachStrip({ draft, sid, host, onRemove, onOpen, going = [], on
   return (
     <div ref={ref} className={'attach-strip' + (more ? ' is-more' : '')} aria-label={t('attach.title')}>
       {files.map((a) => (
-        <AttachChip key={a.label} a={a} sid={sid} here={a.host === host} onRemove={() => onRemove(a.label)} onOpen={() => onOpen(a)} />
+        <AttachChip key={a.label} a={a} sid={sid} host={host} here={a.host === host} onRemove={() => onRemove(a.label)} onOpen={() => onOpen(a)} />
       ))}
       {/* (A long paste: a card of it — how many lines — to read whole, or take out.) */}
       {pasted.map((p) => (
@@ -174,19 +174,20 @@ function shownName(a: Attached): string {
   return a.image && n && GENERIC.test(a.name) ? t('convo.picN', { n }) : a.name
 }
 
-function AttachChip({ a, sid, here, onRemove, onOpen }: { a: Attached; sid: string; here: boolean; onRemove: () => void; onOpen: () => void }) {
+function AttachChip({ a, sid, host, here, onRemove, onOpen }: { a: Attached; sid: string; host: number; here: boolean; onRemove: () => void; onOpen: () => void }) {
   // (Its picture: asked of the host, after what is looked at; not of another host.)
   const [blob, setBlob] = useState<Blob | null>(null)
   const thumb = useObjectURL(blob)
+  const viewTarget = sid || (host > 0 ? hostPicKey(host) : '')
   useEffect(() => {
-    if (blob || !a.image || !here) return
+    if (blob || !a.image || !here || !viewTarget) return
     const ctl = new AbortController()
-    lookAt(sid, a.path, { signal: ctl.signal }).then(
+    lookAt(viewTarget, a.path, { signal: ctl.signal }).then(
       (b) => !ctl.signal.aborted && setBlob(b),
       () => {},
     )
     return () => ctl.abort()
-  }, [sid, a.path, a.image, here, blob])
+  }, [viewTarget, a.path, a.image, here, blob])
   // (A picture: a tile of it, its name in its title; any other file: a card, its name and size.)
   return (
     <span className={'attach-chip' + (a.image ? ' is-pic' : ' is-file') + (here ? '' : ' is-other')} title={here ? a.path : t('attach.otherHost', { path: a.path })}>

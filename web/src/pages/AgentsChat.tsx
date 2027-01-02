@@ -18,7 +18,7 @@ import {
 
 onAuthChange(() => clearActiveColdStartCorraldSteps())
 import { randomUUID } from '../lib/uuid'
-import { registerReloadBlocker } from '../leaveGuard'
+import { registerDraftCheck, registerReloadBlocker } from '../leaveGuard'
 import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRetry'
 import { estimateSize, useConnect } from '../connect'
 import { isObservedSession, observedSourceLabel } from '../terminal/observerDeltaLogic'
@@ -58,6 +58,7 @@ import {
   createFreshDraftState,
   FIRST_MSG_REFRESH_DELAYS_MS,
   FIRST_MSG_SESSION_REFRESH_DELAYS_MS,
+  hasSubstantialDraftInput,
   hasUnsavedDraftContent,
   isDraftTabKey,
   isPendingAutoSendActive,
@@ -160,7 +161,7 @@ const DraftCard = lazyRetry(() => import('../terminal/DraftCard').then((m) => ({
 const WorkerAutoCloseBanner = lazyRetry(() =>
   import('../terminal/WorkerAutoCloseBanner').then((m) => ({ default: m.WorkerAutoCloseBanner })),
 )
-import { isLogPic, logPic, lookAt, useDownload } from '../terminal/pictureMeta'
+import { hostPicKey, isLogPic, logPic, lookAt, seedPictureBlob, useDownload } from '../terminal/pictureMeta'
 import { IMAGE_EXT, isDockImagePath, isSvgPath } from '../terminal/filePreviewMeta'
 import { CORRAL_FILE_DRAG_MIME, decodeCorralFileDrag, hasCorralFileDrag } from '../terminal/fileDragPayload'
 import {
@@ -1741,7 +1742,7 @@ export function AgentsChat({
         openDraftTabRef.current(undefined, ask ?? undefined)
         return
       }
-      if (ask && (ask.hostId || ask.sessionId || ask.terminalSessionId || ask.dir || ask.kind)) {
+      if (ask && Object.keys(ask).length > 0) {
         setNewAgent(ask)
       } else {
         setNewAgent(true)
@@ -1924,11 +1925,25 @@ export function AgentsChat({
   useEffect(
     () =>
       onAuthChange(() => {
+        draftMapRef.current.clear()
+        setPendingCloseDraftIds(null)
         setClosedTabs([])
         setClosedTabsCount(0)
         closedMissingSinceRef.current.clear()
         setWorkerSplitState(createWorkerSplitAutoCloseState())
         setWorkerBlockedTabs({})
+      }),
+    [],
+  )
+  useEffect(
+    () =>
+      registerDraftCheck(() => {
+        for (const tab of flattenWorkspaceTabs(workspaceRef.current)) {
+          if (isDraftTabKey(tab.key) && hasSubstantialDraftInput(draftMapRef.current.get(tab.key)?.snap)) {
+            return true
+          }
+        }
+        return false
       }),
     [],
   )
@@ -1949,6 +1964,7 @@ export function AgentsChat({
   }, [])
   const [workerNowMs, setWorkerNowMs] = useState(() => Date.now())
   const [dictationLeaveAction, setDictationLeaveAction] = useState<(() => void) | null>(null)
+  const [pendingCloseDraftIds, setPendingCloseDraftIds] = useState<ReadonlySet<string> | null>(null)
   const guardDictationUnmount = (proceed: () => void) => {
     if (hasActiveUnsavedDictation()) {
       setDictationLeaveAction(() => proceed)
@@ -1958,6 +1974,8 @@ export function AgentsChat({
   }
   const isLiveUnsavedDraftTab = (tab: AgentTab): boolean =>
     isDraftTabKey(tab.key) && hasUnsavedDraftContent(draftMapRef.current.get(tab.key)?.snap)
+  const isSubstantialDraftTab = (tab: AgentTab): boolean =>
+    isDraftTabKey(tab.key) && hasSubstantialDraftInput(draftMapRef.current.get(tab.key)?.snap)
 
   const closeTabsNow = (ids: ReadonlySet<string>) => {
     const ws = workspaceRef.current
@@ -2108,14 +2126,22 @@ export function AgentsChat({
     const ws = workspaceRef.current
     const unmountsVisibleChat = ws.groups.some((g) => {
       if (!g.front || !ids.has(g.front)) return false
-      const front = g.tabs.find((x) => x.id === g.front)
-      return !front || !isDraftTabKey(front.key)
+      return true
     })
     if (unmountsVisibleChat && hasActiveUnsavedDictation()) {
       guardDictationUnmount(() => closeTabsNow(ids))
       return
     }
     closeTabsNow(ids)
+  }
+  const requestCloseTabs = (ids: ReadonlySet<string>) => {
+    const ws = workspaceRef.current
+    const hasProtectedDraft = flattenWorkspaceTabs(ws).some((tab) => ids.has(tab.id) && isSubstantialDraftTab(tab))
+    if (hasProtectedDraft) {
+      setPendingCloseDraftIds(new Set(ids))
+      return
+    }
+    closeTabs(ids)
   }
   // P1-R2-06: Defer closing draft tabs when an async launch finishes while the
   // user is on /inbox, and flush them once workbenchActive turns back to true.
@@ -2244,7 +2270,7 @@ export function AgentsChat({
     const targetId =
       a.tabId && findTabInWorkspace(ws, a.tabId) ? a.tabId : (getFocusedTab(ws)?.id ?? null)
     if (!targetId) return
-    if (a.type === 'close-tab') closeTabs(new Set([targetId]))
+    if (a.type === 'close-tab') requestCloseTabs(new Set([targetId]))
     else if (a.type === 'close-other-tabs') {
       const others = new Set(
         flattenWorkspaceTabs(ws)
@@ -3722,6 +3748,7 @@ export function AgentsChat({
         mark: '',
         ended: false,
         hasUnsavedDraft: hasUnsavedDraftContent(draftMapRef.current.get(x.key)?.snap),
+        hasDirtyDot: hasSubstantialDraftInput(draftMapRef.current.get(x.key)?.snap),
         address: primaryNavHref('agents', getPrefs().defaultHome),
       }
     }
@@ -5833,9 +5860,12 @@ export function AgentsChat({
               const curRec = draftMapRef.current.get(tabKey)
               const prevDirty = hasUnsavedDraftContent(curRec?.snap)
               const nextDirty = hasUnsavedDraftContent(nextSnap)
+              const prevSub = hasSubstantialDraftInput(curRec?.snap)
+              const nextSub = hasSubstantialDraftInput(nextSnap)
               if (curRec) curRec.snap = nextSnap
               else draftMapRef.current.set(tabKey, { snap: nextSnap })
               if (prevDirty !== nextDirty) setDraftDirtyEpoch((n) => n + 1)
+              else if (prevSub !== nextSub) setDraftDirtyEpoch((n) => n + 1)
               writeCurrentWindowDraftTabs(user, workspaceRef.current, collectDraftTabForms(workspaceRef.current))
             }}
             sessions={sessions ?? []}
@@ -6676,7 +6706,7 @@ export function AgentsChat({
           onToggleTruePin={(tab) => toggleTruePinTab(tab.id)}
           onRename={(tab, customTitle) => renameTab(tab.id, customTitle)}
           onSetColor={(tab, color) => setTabColor(tab.id, color)}
-          onClose={(tab) => closeTabs(new Set([tab.id]))}
+          onClose={(tab) => requestCloseTabs(new Set([tab.id]))}
           onCloseMany={(list) => {
             const safe = list.filter((x) => !isLiveUnsavedDraftTab(x))
             if (safe.length) closeTabs(new Set(safe.map((x) => x.id)))
@@ -6935,6 +6965,7 @@ export function AgentsChat({
           }}
         >
           <NewAgentDialog
+            composerSheet={!(typeof newAgent === 'object' && 'pane' in newAgent)}
             sessions={sessions ?? []}
             sessionsLoaded={sessions !== null}
             initialHosts={emptyHosts.length > 0 ? emptyHosts : readCachedHosts()}
@@ -7037,6 +7068,20 @@ export function AgentsChat({
             onClose={() => setInstallHerdrHost(null)}
           />
         </LazyDialogSlot>
+      )}
+      {pendingCloseDraftIds && (
+        <Confirm
+          title={t('newAgent.discardTitle')}
+          body={t('newAgent.discardBody')}
+          confirm={t('newAgent.discardConfirm')}
+          danger
+          onConfirm={() => {
+            const ids = pendingCloseDraftIds
+            setPendingCloseDraftIds(null)
+            closeTabs(ids)
+          }}
+          onClose={() => setPendingCloseDraftIds(null)}
+        />
       )}
       {dictationLeaveAction && (
         <Confirm
@@ -14484,6 +14529,8 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
         if (!composerAlive.current) return
         const effectiveForKey = upsRef.current.find((x) => x.id === u.id)?.forKey ?? u.forKey
         mine(() => null)
+        seedPictureBlob(uploadSid, r.path, u.file)
+        if (uploadHostId > 0) seedPictureBlob(hostPicKey(uploadHostId), r.path, u.file)
         const quoted = r.prefix === '@' ? geminiPath(r.path) : shellPath(r.path)
         if (lastKey.current === effectiveForKey) {
           // (In the draft as a label, a chip over the box; sent as the path.)

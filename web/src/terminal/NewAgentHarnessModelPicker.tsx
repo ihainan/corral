@@ -57,6 +57,17 @@ export interface NewAgentHarnessModelPickerProps {
   copiedGuide: string | null
   triggerTitle?: string
   closedModelText: string
+  closedEffortText?: string
+  effortVisible?: boolean
+  effortDisabled?: boolean
+  effortDisabledReason?: string
+  effortChoice?: string
+  effortOptions?: readonly { value: string; label: string }[]
+  onSelectEffort?: (val: string) => void
+  agySandbox?: boolean
+  onToggleAgySandbox?: (next: boolean) => void
+  acpUnavailableText?: string
+  acpSetupBtnLabel?: string
   iconModelStr?: string
   iconDescStr?: string
   fetchingCurrentModels?: boolean
@@ -77,6 +88,7 @@ type PopoverPos = {
   bottom?: number
   width: number
   maxHeight: number
+  compact: boolean
 }
 
 const EMPTY_CATALOG: HarnessModelCatalogEntry = {
@@ -164,6 +176,17 @@ export function NewAgentHarnessModelPicker({
   copiedGuide,
   triggerTitle,
   closedModelText,
+  closedEffortText,
+  effortVisible,
+  effortDisabled,
+  effortDisabledReason,
+  effortChoice = '',
+  effortOptions,
+  onSelectEffort,
+  agySandbox = true,
+  onToggleAgySandbox,
+  acpUnavailableText,
+  acpSetupBtnLabel,
   iconModelStr,
   iconDescStr,
   fetchingCurrentModels,
@@ -319,9 +342,16 @@ export function NewAgentHarnessModelPicker({
       const vw = vv && Number.isFinite(vv.width) && vv.width > 0 ? vv.width : window.innerWidth
       const vh = vv && Number.isFinite(vv.height) && vv.height > 0 ? vv.height : window.innerHeight
       const vr = vl + vw
-      const vb = vt + vh
-      const width = Math.min(512, Math.max(300, vw - 24))
-      const left = Math.max(vl + 12, Math.min(rect.left, vr - width - 12))
+      const vb = Math.min(vt + vh, window.innerHeight - 32)
+      // Stay strictly within enclosing draft split-pane so the popover never crosses a split divider.
+      const paneEl = trig.closest('.new-agent-draft-pane') as HTMLElement | null
+      const paneRect = paneEl ? paneEl.getBoundingClientRect() : null
+      const boundLeft = paneRect ? Math.max(vl, paneRect.left) : vl
+      const boundRight = paneRect ? Math.min(vr, paneRect.right) : vr
+      const boundW = Math.max(260, boundRight - boundLeft)
+      const compact = Boolean(paneRect && boundW < 440)
+      const width = Math.min(512, Math.max(260, boundW - 24))
+      const left = Math.max(boundLeft + 12, Math.min(rect.left, boundRight - width - 12))
       const rawAbove = Math.max(0, rect.top - vt - 12)
       const rawBelow = Math.max(0, vb - rect.bottom - 12)
       if (rawBelow >= 360 || rawBelow >= rawAbove) {
@@ -332,6 +362,7 @@ export function NewAgentHarnessModelPicker({
           top,
           width,
           maxHeight,
+          compact,
         })
       } else {
         const maxHeight = Math.max(140, Math.min(480, rawAbove - 6))
@@ -341,6 +372,7 @@ export function NewAgentHarnessModelPicker({
           bottom,
           width,
           maxHeight,
+          compact,
         })
       }
     }
@@ -921,39 +953,95 @@ export function NewAgentHarnessModelPicker({
         </div>
 
         <div className="new-agent-hm-footer">
-          {showAgyRuntimeFooter && (
-            <div className="new-agent-hm-runtime-row">
-              <span className="new-agent-hm-runtime-label">{t('newAgent.runtimePrefix')}</span>
-              <div className="new-agent-hm-seg-mini" role="radiogroup" aria-label={t('newAgent.runtimePrefix')}>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={agyTransport === 'terminal'}
-                  className={'new-agent-hm-seg-btn' + (agyTransport === 'terminal' ? ' is-on' : '')}
-                  disabled={disabled}
-                  onClick={() => onSelectAgyTransport('terminal')}
-                >
-                  {t('newAgent.runtimeVal.terminal')}
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={agyTransport === 'acp'}
-                  className={'new-agent-hm-seg-btn' + (agyTransport === 'acp' ? ' is-on' : '')}
-                  disabled={disabled || (!acpAvailability.available && !otherHostHasAcp && !(acpSetupAction && canOpenCorraldSetup))}
-                  onClick={() => {
-                    if (acpAvailability.available || otherHostHasAcp) {
-                      onSelectAgyTransport('acp')
-                    } else if (acpSetupAction && canOpenCorraldSetup) {
-                      closePicker(false)
-                      onOpenCorraldSetup()
-                    }
-                  }}
-                >
-                  {t('newAgent.runtimeVal.acp')}
-                </button>
-              </div>
+          {previewKind === kind && effortVisible && (
+            <div className="new-agent-hm-effort-row" data-effort-disabled={effortDisabled ? '1' : undefined}>
+              <span className="new-agent-hm-runtime-label">{t('newAgent.thinkingPrefix')}</span>
+              {effortDisabled ? (
+                <span className="new-agent-hm-effort-disabled">{effortDisabledReason || t('newAgent.effortUnsupported')}</span>
+              ) : (
+                <div className="new-agent-hm-seg-mini" role="radiogroup" aria-label={t('newAgent.effort')}>
+                  {(effortOptions ?? []).map((opt) => (
+                    <button
+                      key={opt.value || '__default__'}
+                      type="button"
+                      role="radio"
+                      aria-checked={effortChoice === opt.value}
+                      data-effort-val={opt.value}
+                      className={'new-agent-hm-seg-btn' + (effortChoice === opt.value ? ' is-on' : '')}
+                      disabled={disabled || effortDisabled}
+                      onClick={() => onSelectEffort?.(opt.value)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
+          )}
+          {showAgyRuntimeFooter && (
+            <>
+              <div className="new-agent-hm-runtime-row">
+                <span className="new-agent-hm-runtime-label">{t('newAgent.runtimePrefix')}</span>
+                <div className="new-agent-hm-seg-mini" role="radiogroup" aria-label={t('newAgent.runtimePrefix')}>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={agyTransport === 'terminal'}
+                    className={'new-agent-hm-seg-btn' + (agyTransport === 'terminal' ? ' is-on' : '')}
+                    disabled={disabled}
+                    onClick={() => onSelectAgyTransport('terminal')}
+                  >
+                    {t('newAgent.runtimeVal.terminal')}
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={agyTransport === 'acp'}
+                    className={'new-agent-hm-seg-btn' + (agyTransport === 'acp' ? ' is-on' : '')}
+                    disabled={disabled || (!acpAvailability.available && !otherHostHasAcp && !(acpSetupAction && canOpenCorraldSetup))}
+                    onClick={() => {
+                      if (acpAvailability.available || otherHostHasAcp) {
+                        onSelectAgyTransport('acp')
+                      } else if (acpSetupAction && canOpenCorraldSetup) {
+                        closePicker(false)
+                        onOpenCorraldSetup()
+                      }
+                    }}
+                  >
+                    {t('newAgent.runtimeVal.acp')}
+                  </button>
+                </div>
+              </div>
+              {onToggleAgySandbox && (
+                <label className="check new-agent-hm-sandbox-row">
+                  <input
+                    type="checkbox"
+                    checked={agySandbox}
+                    disabled={disabled}
+                    onChange={(e) => onToggleAgySandbox(e.target.checked)}
+                  />
+                  <span>{t(agyTransport === 'acp' ? 'newAgent.agyAcpSandbox' : 'newAgent.agySandbox')}</span>
+                </label>
+              )}
+              {!acpAvailability.available && acpUnavailableText && (
+                <div className="new-agent-hm-acp-note" role="status">
+                  <span>{acpUnavailableText}</span>
+                  {acpSetupAction && canOpenCorraldSetup && acpSetupBtnLabel && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={disabled}
+                      onClick={() => {
+                        closePicker(false)
+                        onOpenCorraldSetup()
+                      }}
+                    >
+                      {acpSetupBtnLabel}
+                    </button>
+                  )}
+                </div>
+              )}
+            </>
           )}
 
           {customOpen ? (
@@ -1023,14 +1111,15 @@ export function NewAgentHarnessModelPicker({
 
   const renderDesktopPopover = () => {
     if (!popPos) return null
-    const colMaxH = popPos.maxHeight < 380 ? Math.max(100, popPos.maxHeight - 42) : undefined
+    const compact = popPos.compact
+    const colMaxH = popPos.maxHeight < 380 ? Math.max(100, popPos.maxHeight - (compact ? 84 : 42)) : undefined
     return createPortal(
       <div
         ref={popRef}
         id={popId}
         role="dialog"
         aria-label={t('newAgent.hmPickerLabel')}
-        className={'new-agent-hm-pop term-vars ' + (isDark() ? 'dark' : 'light')}
+        className={'new-agent-hm-pop term-vars ' + (isDark() ? 'dark' : 'light') + (compact ? ' is-compact' : '')}
         style={{
           left: popPos.left,
           width: popPos.width,
@@ -1040,9 +1129,63 @@ export function NewAgentHarnessModelPicker({
         }}
         onKeyDown={handlePopoverKeyDown}
       >
+        {compact && (
+          <div className="new-agent-hm-compact-head">
+            {mobileStep === 'models' ? (
+              <button
+                type="button"
+                className="new-agent-hm-sheet-back"
+                onClick={() => {
+                  setSearchQuery('')
+                  setMobileStep('harnesses')
+                }}
+              >
+                <ChevronLeft size={15} aria-hidden="true" />
+                <AgentGlyph program={previewKind} size={14} />
+                <span>{t(`newAgent.kind.${previewKind}`)}</span>
+              </button>
+            ) : (
+              <span className="new-agent-hm-sheet-title">{t('newAgent.hmChooseHarness')}</span>
+            )}
+          </div>
+        )}
         {renderSearchHeader()}
         {isSearching ? (
           renderSearchResults()
+        ) : compact ? (
+          mobileStep === 'harnesses' ? (
+            <div className="new-agent-hm-sheet-harnesses" style={colMaxH !== undefined ? { maxHeight: colMaxH } : undefined}>
+              {STARTABLE_AGENT_KINDS.map((k) => {
+                const isCommitted = k === kind
+                const isMissing = effectiveHostAgents?.[k] === 'missing' || effectiveHostAgents?.[k] === 'broken'
+                return (
+                  <button
+                    key={k}
+                    type="button"
+                    className={
+                      'new-agent-hm-sheet-harness-row' +
+                      (isCommitted ? ' is-committed' : '') +
+                      (isMissing ? ' is-missing' : '')
+                    }
+                    onClick={() => {
+                      selectPreviewKind(k)
+                      setMobileStep('models')
+                    }}
+                  >
+                    <AgentGlyph program={k} size={15} />
+                    <span className="new-agent-hm-sheet-harness-name">{t(`newAgent.kind.${k}`)}</span>
+                    {isMissing && <span className="new-agent-hm-tag">{t('newAgent.hmNotInstalledTag')}</span>}
+                    {isCommitted && <Check size={14} className="new-agent-hm-check" aria-hidden="true" />}
+                    <ChevronRight size={14} className="new-agent-hm-sheet-chev" aria-hidden="true" />
+                  </button>
+                )
+              })}
+            </div>
+          ) : (
+            <div className="new-agent-hm-compact-body" style={colMaxH !== undefined ? { maxHeight: colMaxH } : undefined}>
+              {renderModelsColumn()}
+            </div>
+          )
         ) : (
           <div
             className="new-agent-hm-columns"
@@ -1085,7 +1228,7 @@ export function NewAgentHarnessModelPicker({
                   >
                     <AgentGlyph program={k} size={15} />
                     <span className="new-agent-hm-rail-name">{kLabel}</span>
-                    {isCommitted && <span className="new-agent-hm-rail-dot" aria-hidden="true" />}
+                    {isCommitted && <Check size={13} className="new-agent-hm-rail-check" aria-hidden="true" />}
                   </button>
                 )
               })}
@@ -1185,15 +1328,18 @@ export function NewAgentHarnessModelPicker({
       document.body,
     )
 
+  const showAcpPillTag = kind === 'agy' && agyTransport === 'acp' && !parent && !inSession
   return (
     <>
       <button
         ref={triggerRef}
         id="new-agent-model-select"
         type="button"
-        className={'new-agent-hm-trigger new-agent-model-trigger' + (open ? ' is-open' : '')}
+        className={'new-agent-hm-trigger new-agent-model-trigger' + (open ? ' is-open' : '') + (showAcpPillTag ? ' is-acp' : '')}
         data-harness={kind}
         data-installed-count={installedCount}
+        data-effort-visible={effortVisible ? '1' : '0'}
+        data-effort-disabled={effortDisabled ? '1' : '0'}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? popId : undefined}
@@ -1202,31 +1348,51 @@ export function NewAgentHarnessModelPicker({
         disabled={disabled}
         onClick={() => (open ? closePicker(false) : openPicker())}
       >
-        <span className="new-agent-hm-left">
+        <span className="new-agent-hm-ic" aria-hidden="true">
           <AgentGlyph program={kind} size={14.5} />
-          <span className="new-agent-hm-harness">{t(`newAgent.kind.${kind}`)}</span>
         </span>
-        <span className="new-agent-hm-right">
-          {fetchingCurrentModels ? (
-            <>
-              <RotateCw size={13} className="spin new-agent-model-spin" aria-hidden="true" />
-              <span className="new-agent-hm-model">{t('newAgent.modelFetching')}</span>
-            </>
-          ) : (
-            <>
-              {showDualModelIcon && (
-                <ModelGlyph
-                  model={iconModelStr}
-                  desc={iconDescStr}
-                  size={14}
-                  className="convo-model-ic new-agent-hm-model-ic"
-                />
-              )}
-              <span className="new-agent-hm-model">{closedModelText}</span>
-            </>
-          )}
-          <ChevronDown size={12} className="new-agent-hm-chev" aria-hidden="true" />
-        </span>
+        <span className="new-agent-hm-harness">{t(`newAgent.kind.${kind}`)}</span>
+        {fetchingCurrentModels ? (
+          <>
+            <RotateCw size={13} className="spin new-agent-model-spin" aria-hidden="true" />
+            <span className="new-agent-hm-model">{t('newAgent.modelFetching')}</span>
+          </>
+        ) : (
+          <>
+            {showDualModelIcon && (
+              <ModelGlyph
+                model={iconModelStr}
+                desc={iconDescStr}
+                size={14}
+                className="convo-model-ic new-agent-hm-model-ic"
+              />
+            )}
+            <span className="new-agent-hm-model">{closedModelText}</span>
+            {closedEffortText && (
+              <>
+                <span className="new-agent-hm-sep" aria-hidden="true">·</span>
+                <span className="new-agent-hm-effort">{closedEffortText}</span>
+              </>
+            )}
+            {showAcpPillTag && (
+              <>
+                <span className="new-agent-hm-sep" aria-hidden="true">·</span>
+                <span className="new-agent-hm-acp-tag">ACP</span>
+                {!acpAvailability.available && <span className="new-agent-acp-warn-dot" aria-hidden="true" />}
+                {acpAvailability.available && !agySandbox && (
+                  <span
+                    className="new-agent-acp-nosb-badge"
+                    title={t('newAgent.agyAcpNoSandboxHint')}
+                    aria-label={t('newAgent.agyAcpNoSandboxHint')}
+                  >
+                    !
+                  </span>
+                )}
+              </>
+            )}
+          </>
+        )}
+        <ChevronDown size={12} className="new-agent-hm-chev" aria-hidden="true" />
       </button>
       {open && typeof document !== 'undefined' && (sheetMode ? renderMobileSheet() : renderDesktopPopover())}
     </>

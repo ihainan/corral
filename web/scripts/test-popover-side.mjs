@@ -739,7 +739,7 @@ try {
   const closeAnyMenu = async () => {
     await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
     await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
-    await waitFor(`!document.querySelector('[role="menu"], [role="listbox"].listbox-select-pop, .new-agent-hm-pop, .convo-runs-pop, .agent-tabs-overflow-pop')`, 'menu closed', 4000)
+    await waitFor(`!document.querySelector('[role="menu"], [role="listbox"].listbox-select-pop, .new-agent-hm-pop, .new-agent-hm-sheet, .convo-runs-pop, .agent-tabs-overflow-pop')`, 'menu closed', 4000)
   }
 
   const setViewport = async (width, height, opts = {}) => {
@@ -1107,7 +1107,7 @@ try {
             const browse = document.querySelector('.new-agent-dir-browse');
             const br = browse ? browse.getBoundingClientRect() : null;
             return {
-              isDraft: Boolean(document.querySelector('.new-agent-draft-pane')),
+              isDraft: Boolean(document.querySelector('.new-agent-draft-pane, .new-agent-dialog.is-composer-sheet')),
               count: kinds ? kinds.getAttribute('data-count') : (modelBtn ? modelBtn.getAttribute('data-installed-count') : null),
               top: br ? br.top : null,
             };
@@ -1139,6 +1139,18 @@ try {
             const modelRect = await clickSelector('#new-agent-model-select', `${tag}: new agent model list`)
             await assertMenuGeometry({ label: `${tag}/new-agent-model`, btnRect: modelRect, menuSel: modelMenuSel, expectSide: 'left' })
             checks++
+            if (openCheck.isDraft && vw >= 560) {
+              const inlineEffortOk = await evalJson(`(() => {
+                const pop = document.querySelector('.new-agent-hm-pop');
+                const row = pop?.querySelector('.new-agent-hm-effort-row');
+                if (!pop || !row) return false;
+                const pr = pop.getBoundingClientRect();
+                const rr = row.getBoundingClientRect();
+                return rr.width > 0 && rr.left >= pr.left - 1 && rr.right <= pr.right + 1 && rr.bottom <= pr.bottom + 1;
+              })()`)
+              assert.equal(inlineEffortOk, true, `${tag}/new-agent-inline-effort must stay inside .new-agent-hm-pop`)
+              checks++
+            }
             if (lang === 'zh-CN' && vw === 1440) {
               await captureShot(`new-agent-model-${tag}`)
             }

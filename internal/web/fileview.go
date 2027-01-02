@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"path"
 	"strconv"
+
+	"github.com/pkg/sftp"
 )
 
 // A picture of the session's host shown on the page (the agents chat: one a
@@ -44,6 +46,10 @@ func (s *Server) apiFilesView(w http.ResponseWriter, r *http.Request) {
 		writeFileError(w, err)
 		return
 	}
+	s.serveImageFromSFTP(w, r, client, t, p, sess.HostName, map[string]any{"session": sess.ID, "path": p})
+}
+
+func (s *Server) serveImageFromSFTP(w http.ResponseWriter, r *http.Request, client *sftp.Client, t *transfer, p, auditTarget string, auditMeta map[string]any) {
 	// (Not a plain file — a FIFO, a device, or a link to one — refused before
 	// it is opened: opening one may block till the transfer's watchdog. The
 	// check after opening stays: the path may be changed in between.)
@@ -92,7 +98,8 @@ func (s *Server) apiFilesView(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusRequestEntityTooLarge, "too_large", "the picture is too large to show")
 		return
 	}
-	s.audit(r, "file.view", sess.HostName, map[string]any{"session": sess.ID, "path": p, "bytes": len(data)})
+	auditMeta["bytes"] = len(data)
+	s.audit(r, "file.view", auditTarget, auditMeta)
 	disp := mime.FormatMediaType("inline", map[string]string{"filename": path.Base(p)})
 	if disp == "" {
 		disp = "inline"

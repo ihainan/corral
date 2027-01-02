@@ -39,7 +39,8 @@ assert.match(chatSrc, /convo\.bind\.agent === 'devin'/, 'viaConvo / live fallbac
 
 const newAgentSrc = readFileSync(fileURLToPath(new URL('../src/terminal/newAgent.tsx', import.meta.url)), 'utf8')
 assert.equal(/firstField\s*=\s*kind === 'devin'\s*\?\s*null/.test(newAgentSrc), false, 'first message field must be available for Devin')
-assert.match(newAgentSrc, /(?:snap\.)?useKind === 'devin' && !(?:snap\.)?useResume && (?:snap\.useFirst|first)\.trim\(\) \? \{ prompt: (?:snap\.useFirst|first)\.trim\(\) \}/, 'new Devin must pass initial prompt via startup arg body.prompt')
+assert.match(newAgentSrc, /prepareConversationSendText\(\{ rawText: snap\.useFirst, hostId: intentHostId, agent: 'devin' \}\)/, 'new Devin must expand attachment/paste labels via prepareConversationSendText')
+assert.match(newAgentSrc, /(?:snap\.)?useKind === 'devin' && !(?:snap\.)?useResume && (?:devinExpandedPrompt|(?:snap\.useFirst|first)\.trim\(\)) \? \{ prompt: (?:devinExpandedPrompt|(?:snap\.useFirst|first)\.trim\(\)) \}/, 'new Devin must pass expanded initial prompt via startup arg body.prompt')
 
 // 2. Sidebar & conversation status reconciliation upgrades Devin waiting -> blocked ("等你").
 const rec = reconcileAgentStatus({

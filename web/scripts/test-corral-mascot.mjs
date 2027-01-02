@@ -320,22 +320,23 @@ assert.ok(i18nSrc.includes("'settings.about.pettedHint': 'Happy to watch over yo
 assert.ok(newAgentSrc.includes('new-agent-draft-mascot-row'), 'newAgent.tsx must render .new-agent-draft-mascot-row in draft tab')
 assert.match(
   newAgentSrc,
-  /<CorralMascot[\s\S]*?variant="chibi"[\s\S]*?height=\{98\}/,
-  'newAgent.tsx must mount <CorralMascot variant="chibi" ... height={98} />',
+  /<CorralMascot[\s\S]*?variant="chibi"[\s\S]*?height=\{72\}/,
+  'newAgent.tsx must mount <CorralMascot variant="chibi" ... height={72} />',
 )
-const draftTabStart = newAgentSrc.indexOf("mode === 'tab' && !parent ? (\n            <div className=\"new-agent-draft-body\">")
+const draftTabStart = newAgentSrc.indexOf("isDraftComposer ? (\n            <div className=\"new-agent-draft-body\">")
 const modalBranchStart = newAgentSrc.indexOf(') : parent ? (', draftTabStart)
 assert.ok(draftTabStart !== -1 && modalBranchStart > draftTabStart, 'could not locate draft tab vs modal branches in newAgent.tsx')
 const draftTabSection = newAgentSrc.slice(draftTabStart, modalBranchStart)
 const modalSection = newAgentSrc.slice(modalBranchStart)
 assert.equal((draftTabSection.match(/<CorralMascot\b/g) ?? []).length, 1, 'newAgent.tsx draft tab must mount exactly 1 CorralMascot')
+assert.match(draftTabSection, /mode === 'tab' && !noneInstalled && \(\s*<div className="new-agent-draft-mascot-row">/, 'newAgent.tsx must only mount CorralMascot in tab mode (not mobile composerSheet)')
 assert.ok(!modalSection.includes('new-agent-draft-mascot-row'), 'modal/subagent NewAgentDialog must NOT render .new-agent-draft-mascot-row')
 assert.ok(!modalSection.includes('<CorralMascot'), 'modal/subagent NewAgentDialog must NOT mount CorralMascot')
 assert.ok(termCss.includes('.new-agent-draft-mascot-row'), 'terminal.css must style .new-agent-draft-mascot-row')
 assert.match(
   termCss,
-  /@media \(max-height: 700px\)[\s\S]*?\.new-agent-draft-mascot-row\s*\{\s*display:\s*none;/,
-  'terminal.css must hide .new-agent-draft-mascot-row under max-height: 700px',
+  /@media \(max-height: 540px\)[\s\S]*?\.new-agent-draft-mascot-row\s*\{\s*display:\s*none;/,
+  'terminal.css must hide .new-agent-draft-mascot-row under max-height: 540px',
 )
 
 // Cleaned-up & high-frequency no-go zones (no CorralMascot allowed!).

@@ -2778,7 +2778,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
               const pRect = pop.getBoundingClientRect();
               const aStyle = getComputedStyle(actions);
               return {
-                isDraftPane: dlg.classList.contains('new-agent-draft-pane'),
+                isDraftPane: dlg.classList.contains('new-agent-draft-pane') || dlg.classList.contains('is-composer-sheet'),
                 sticky: aStyle.position === 'sticky',
                 btnCount: btns.length,
                 innerHeight: window.innerHeight,
@@ -2973,6 +2973,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
             const btns = [...actions.querySelectorAll('button')];
             const sRect = sheet.getBoundingClientRect();
             const cRect = cancelBtn.getBoundingClientRect();
+            const isDraftSheet = dlg.classList.contains('new-agent-draft-pane') || dlg.classList.contains('is-composer-sheet');
             return {
               innerHeight: window.innerHeight,
               dlgTop: Math.round(dRect.top),
@@ -2983,7 +2984,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
               sheetBottom: Math.round(sRect.bottom),
               cancelTop: Math.round(cRect.top),
               cancelBottom: Math.round(cRect.bottom),
-              dlgBtnsVisible: btns.length >= 2 && btns.every((b) => {
+              dlgBtnsVisible: btns.length >= (isDraftSheet ? 1 : 2) && btns.every((b) => {
                 const r = b.getBoundingClientRect();
                 return r.height >= 28 && r.top >= dRect.top - 1 && r.bottom <= dRect.bottom + 1 && r.bottom <= window.innerHeight + 1;
               }),

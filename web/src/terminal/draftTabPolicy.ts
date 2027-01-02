@@ -26,6 +26,7 @@ export function hasUnsavedDraftContent(
   if (!snap) return false
   if (
     snap.first?.trim() ||
+    (snap.uploadingCount !== undefined && snap.uploadingCount > 0) ||
     snap.label?.trim() ||
     snap.newSessionName?.trim() ||
     snap.worktree ||
@@ -51,6 +52,53 @@ export function hasUnsavedDraftContent(
     return true
   }
   return false
+}
+
+// Focused close-protection predicate for single-tab close & beforeunload:
+// returns true ONLY when the user has entered actual content or an active
+// operation — NOT merely changing model/effort/folder dropdowns.
+export function hasSubstantialDraftInput(
+  snap: Partial<DraftTabSnapshot> | null | undefined,
+): boolean {
+  if (!snap) return false
+  return Boolean(
+    snap.first?.trim() ||
+      (snap.uploadingCount ?? 0) > 0 ||
+      snap.label?.trim() ||
+      snap.newSessionName?.trim() ||
+      snap.worktreeBranch?.trim() ||
+      snap.activeIntentId ||
+      snap.pendingReqKey ||
+      snap.launchRecovery,
+  )
+}
+
+export type DraftComposerEnterAction = 'ignore' | 'block' | 'submit' | 'newline'
+
+export function decideDraftComposerEnterAction(opts: {
+  isDraftComposer: boolean
+  isCoarsePointer: boolean
+  composerEnter: 'send' | 'newline'
+  key: string
+  ctrlKey: boolean
+  metaKey: boolean
+  shiftKey: boolean
+  altKey: boolean
+  isComposing: boolean
+  dictationBusy: boolean
+  hasText: boolean
+  submitDisabled: boolean
+}): DraftComposerEnterAction {
+  if (opts.isComposing || opts.key !== 'Enter' || opts.altKey) return 'ignore'
+  if (opts.dictationBusy) return 'block'
+  if ((opts.ctrlKey || opts.metaKey) && !opts.shiftKey) {
+    return opts.submitDisabled ? 'block' : 'submit'
+  }
+  if (opts.isDraftComposer && !opts.isCoarsePointer && opts.composerEnter === 'send' && !opts.shiftKey && !opts.ctrlKey && !opts.metaKey) {
+    if (!opts.hasText) return 'block'
+    return opts.submitDisabled ? 'block' : 'submit'
+  }
+  return 'newline'
 }
 
 export function isLaunchableAgentKind(kind: string): kind is DraftAgentKind {
@@ -236,6 +284,7 @@ export interface DraftTabSnapshot {
   agyAcpSandbox?: boolean
   label: string
   first: string
+  uploadingCount?: number
   historyHostScope: 'current' | 'all'
   activeIntentId?: string
   pendingReqKey?: string

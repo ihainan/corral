@@ -3127,6 +3127,98 @@ func openSFTPWith[T any](ctx context.Context, c *ssh.Client, interactive bool, a
 	}
 }
 
+// readUploadHead parses a multipart request, locates the "file" part, reads up
+// to 512 bytes for content-type sniffing, and maps the detected MIME type to an
+// extension. On failure it writes a 400 JSON error and returns ok=false.
+func readUploadHead(w http.ResponseWriter, r *http.Request, wrap func(io.Reader) io.Reader) (part io.Reader, head []byte, ctype, ext string, ok bool) {
+	mr, err := r.MultipartReader()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "expected a multipart upload")
+		return nil, nil, "", "", false
+	}
+	for {
+		p, err := mr.NextPart()
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", "no file in upload")
+			return nil, nil, "", "", false
+		}
+		if p.FormName() == "file" {
+			if wrap != nil {
+				part = wrap(p)
+			} else {
+				part = p
+			}
+			break
+		}
+	}
+	head = make([]byte, 512)
+	n, _ := io.ReadFull(part, head)
+	head = head[:n]
+	if n == 0 {
+		writeError(w, http.StatusBadRequest, "bad_request", "the file is empty")
+		return nil, nil, "", "", false
+	}
+	ctype = http.DetectContentType(head)
+	ext, ok = uploadExt[ctype]
+	if !ok {
+		ext = ".bin"
+	}
+	return part, head, ctype, ext, true
+}
+
+// writeUploadToSFTP writes head+rest into ~/.cache/corral/uploads/<stamp>-<hex><ext>
+// over client with 0700 directories, 0600 file permissions, and a strict limit.
+// On failure or size overflow it invokes removePartial and writes the JSON error.
+func writeUploadToSFTP(w http.ResponseWriter, client *sftp.Client, head []byte, rest io.Reader, ext string, limit int64, removePartial func(string)) (string, int64, bool) {
+	home, err := client.Getwd()
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "sftp_failed", "cannot find the home directory")
+		return "", 0, false
+	}
+	dir := path.Join(home, ".cache", "corral", "uploads")
+	if err := client.MkdirAll(dir); err != nil {
+		writeError(w, http.StatusBadGateway, "sftp_failed", "cannot create the upload directory")
+		return "", 0, false
+	}
+	_ = client.Chmod(path.Join(home, ".cache", "corral"), 0o700)
+	_ = client.Chmod(dir, 0o700)
+
+	rnd := make([]byte, 4)
+	_, _ = rand.Read(rnd)
+	name := time.Now().Format("20060102-150405") + "-" + hex.EncodeToString(rnd) + ext
+	full := path.Join(dir, name)
+	f, err := client.OpenFile(full, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		// (Made, maybe, the answer lost on the way: by its random name, ours.)
+		if !errors.Is(err, fs.ErrExist) {
+			removePartial(full)
+		}
+		writeError(w, http.StatusBadGateway, "sftp_failed", "cannot create the file")
+		return "", 0, false
+	}
+	_ = f.Chmod(0o600)
+	src := io.LimitReader(io.MultiReader(bytes.NewReader(head), rest), limit+1)
+	written, err := io.Copy(f, src)
+	if err == nil && written > limit {
+		err = errTooLarge
+	}
+	closeErr := f.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		removePartial(full)
+		var tooBig *http.MaxBytesError
+		if errors.Is(err, errTooLarge) || errors.As(err, &tooBig) {
+			writeError(w, http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("files are limited to %d MB", limit>>20))
+			return "", 0, false
+		}
+		writeError(w, http.StatusBadGateway, "sftp_failed", "upload failed")
+		return "", 0, false
+	}
+	return full, written, true
+}
+
 func (s *Server) apiUpload(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	sess, err := s.resolveWorkSession(u.ID, r.PathValue("id"))
@@ -3147,34 +3239,11 @@ func (s *Server) apiUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	defer t.end()
 	ctx := t.ctx
-	mr, err := r.MultipartReader()
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "expected a multipart upload")
-		return
-	}
-	var part io.Reader
-	for {
-		p, err := mr.NextPart()
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "bad_request", "no file in upload")
-			return
-		}
-		if p.FormName() == "file" {
-			part = &progressReader{r: p, t: t}
-			break
-		}
-	}
-	head := make([]byte, 512)
-	n, _ := io.ReadFull(part, head)
-	head = head[:n]
-	if n == 0 {
-		writeError(w, http.StatusBadRequest, "bad_request", "the file is empty")
-		return
-	}
-	ctype := http.DetectContentType(head)
-	ext, ok := uploadExt[ctype]
+	part, head, ctype, ext, ok := readUploadHead(w, r, func(rd io.Reader) io.Reader {
+		return &progressReader{r: rd, t: t}
+	})
 	if !ok {
-		ext = ".bin"
+		return
 	}
 
 	if sess.CurrentPersistence() == persistACP {
@@ -3190,51 +3259,10 @@ func (s *Server) apiUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	home, err := client.Getwd()
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "sftp_failed", "cannot find the home directory")
-		return
-	}
-	dir := path.Join(home, ".cache", "corral", "uploads")
-	if err := client.MkdirAll(dir); err != nil {
-		writeError(w, http.StatusBadGateway, "sftp_failed", "cannot create the upload directory")
-		return
-	}
-	_ = client.Chmod(path.Join(home, ".cache", "corral"), 0o700)
-	_ = client.Chmod(dir, 0o700)
-
-	rnd := make([]byte, 4)
-	_, _ = rand.Read(rnd)
-	name := time.Now().Format("20060102-150405") + "-" + hex.EncodeToString(rnd) + ext
-	full := path.Join(dir, name)
-	f, err := client.OpenFile(full, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
-	if err != nil {
-		// (Made, maybe, the answer lost on the way: by its random name, ours.)
-		if !errors.Is(err, fs.ErrExist) {
-			s.removeFileLater(client, sess, full)
-		}
-		writeError(w, http.StatusBadGateway, "sftp_failed", "cannot create the file")
-		return
-	}
-	_ = f.Chmod(0o600)
-	limit := s.sysSettings.UploadMaxBytes()
-	src := io.LimitReader(io.MultiReader(bytes.NewReader(head), part), limit+1)
-	written, err := io.Copy(f, src)
-	if err == nil && written > limit {
-		err = errTooLarge
-	}
-	closeErr := f.Close()
-	if err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		s.removeFileLater(client, sess, full)
-		var tooBig *http.MaxBytesError
-		if errors.Is(err, errTooLarge) || errors.As(err, &tooBig) {
-			writeError(w, http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("files are limited to %d MB", limit>>20))
-			return
-		}
-		writeError(w, http.StatusBadGateway, "sftp_failed", "upload failed")
+	full, written, ok := writeUploadToSFTP(w, client, head, part, ext, s.sysSettings.UploadMaxBytes(), func(p string) {
+		s.removeFileLater(client, sess, p)
+	})
+	if !ok {
 		return
 	}
 	s.audit(r, "file.upload", sess.HostName, map[string]any{"session": sess.ID, "path": full, "bytes": written, "type": ctype})

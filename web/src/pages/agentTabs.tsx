@@ -185,6 +185,7 @@ export type TabView = {
   bgNote?: string
   ended: boolean
   hasUnsavedDraft?: boolean
+  hasDirtyDot?: boolean
   address: string
 }
 
@@ -1267,6 +1268,9 @@ export function AgentTabBar(p: {
                         <span className="agent-tab-primary">{v.title}</span>
                         {v.subtitle ? <span className="agent-tab-sub">{v.subtitle}</span> : null}
                       </span>
+                      {v.hasDirtyDot && isDraftTabKey(v.tab.key) && (
+                        <span className="agent-tab-dirty-dot" aria-hidden="true" />
+                      )}
                       {v.tab.color && <span className={'agent-tab-color-dot is-' + v.tab.color} aria-hidden="true" />}
                       {isPinned && <Pin size={11} className="agent-tab-pin-ico" aria-label={t('agentTabs.pinned')} />}
                       {v.tab.preview && <span className="sr-only"> · {t('agentTabs.preview')}</span>}

@@ -15,16 +15,26 @@ export { isSafeImageBlob, isSafeRasterImageType, SAFE_RASTER_IMAGE_TYPES, toSafe
 // the log only, asked of the gateway by the row and its place there (11-14;
 // the gateway's conversation/image). Passed about as a path is, marked.
 export const LOG_PIC = 'logimg:'
+export const HOST_PIC_PREFIX = 'host:'
 export const isLogPic = (p: string) => p.startsWith(LOG_PIC)
+export const isHostPicKey = (sid: string) => sid.startsWith(HOST_PIC_PREFIX)
+export const hostPicKey = (hostId: number) => HOST_PIC_PREFIX + String(hostId)
 export const logPic = (pane: string, from: string) => LOG_PIC + new URLSearchParams(pane ? { pane, from } : { from }).toString()
-export const picURL = (sid: string, p: string) =>
-  isLogPic(p) ? `/api/sessions/${sid}/conversation/image?` + p.slice(LOG_PIC.length) : `/api/sessions/${sid}/files/view?path=` + encodeURIComponent(p)
+export const picURL = (sid: string, p: string) => {
+  if (sid.startsWith('host:')) {
+    return `/api/hosts/${encodeURIComponent(sid.slice(5))}/files/view?path=${encodeURIComponent(p)}`
+  }
+  return isLogPic(p) ? `/api/sessions/${sid}/conversation/image?` + p.slice(LOG_PIC.length) : `/api/sessions/${sid}/files/view?path=` + encodeURIComponent(p)
+}
 export const picName = (p: string) =>
   isLogPic(p) ? 'picture-' + (new URLSearchParams(p.slice(LOG_PIC.length)).get('from') ?? '').slice(0, 8) : p.slice(p.lastIndexOf('/') + 1)
 
 // downloadPath saves a file of the session's host on the device (saveURL:
 // the save dialog where there is one), and says what became of it.
 export function downloadPath(sessionId: string, p: string): Promise<Saved> {
+  if (isHostPicKey(sessionId)) {
+    return saveURL(picName(p), picURL(sessionId, p))
+  }
   return saveURL(picName(p), isLogPic(p) ? picURL(sessionId, p) : `/api/sessions/${sessionId}/files/download?path=` + encodeURIComponent(p))
 }
 
@@ -82,6 +92,26 @@ onAuthChange(() => {
 export const forgetPicture = (sid: string, path: string) => {
   kept.delete(keyOf(sid, path))
   keptSvg.delete(keyOf(sid, path))
+}
+
+const MAX_SEED_BLOB_BYTES = 20 * 1024 * 1024
+
+// seedPictureBlob pre-populates the local raster thumbnail cache right after a
+// safe local image File/Blob finishes uploading so AttachChip renders at 0ms
+// without waiting on a redundant SFTP round-trip. Oversized images fall back
+// to server /files/view byte & pixel validation.
+export function seedPictureBlob(targetKey: string, path: string, raw: Blob): boolean {
+  if (!targetKey || !path || raw.size > MAX_SEED_BLOB_BYTES) return false
+  const safe = toSafeImageBlob(raw, raw.type)
+  if (!safe) return false
+  keep(keyOf(targetKey, path), safe)
+  return true
+}
+
+// lookAtHost loads a raster image directly via GET /api/hosts/{id}/files/view
+// when no running terminal session is active yet (e.g. cold host in NewAgent).
+export function lookAtHost(hostId: number, path: string, opts: { first?: boolean; signal?: AbortSignal; fresh?: boolean } = {}): Promise<Blob> {
+  return lookAt(hostPicKey(hostId), path, opts)
 }
 
 // lookAt is the picture; first: put before the others waiting; fresh: not what is kept of it.

@@ -1147,7 +1147,7 @@ try {
   }
 
   const dispatchKey = async ({ key, code, keyCode, modifiers = 0, text }) => {
-    const enterText = key === 'Enter' && !modifiers ? '\r' : text
+    const enterText = key === 'Enter' && (!modifiers || modifiers === 8) ? '\r' : text
     await cdp('Input.dispatchKeyEvent', {
       type: enterText ? 'keyDown' : 'rawKeyDown',
       key,
@@ -1275,7 +1275,7 @@ try {
       `(() => {
         const d = document.querySelector('.new-agent-dialog, .new-agent-draft-pane');
         if (!d) return false;
-        if (d.classList.contains('new-agent-draft-pane')) {
+        if (d.classList.contains('new-agent-draft-pane') || d.classList.contains('is-composer-sheet')) {
           const ready = Boolean(d.querySelector('#new-agent-model-select') || d.querySelector('.new-agent-none-box'));
           if (!ready) return false;
           const isTouch = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
@@ -1289,10 +1289,10 @@ try {
   }
 
   const isDraftPaneOpen = async () =>
-    evalJson(`Boolean(document.querySelector('.new-agent-draft-pane'))`)
+    evalJson(`Boolean(document.querySelector('.new-agent-draft-pane, .new-agent-dialog.is-composer-sheet'))`)
 
   const submitViaKeyboard = async () => {
-    const useCtrl = await evalJson(`document.activeElement?.tagName === 'TEXTAREA' || Boolean(document.querySelector('.new-agent-draft-pane'))`)
+    const useCtrl = await evalJson(`document.activeElement?.tagName === 'TEXTAREA' || Boolean(document.querySelector('.new-agent-draft-pane, .new-agent-dialog.is-composer-sheet'))`)
     await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, ...(useCtrl ? { modifiers: 2 } : {}) })
   }
 
@@ -1465,7 +1465,7 @@ try {
     'launch-info loaded for default agent codex',
   )
   const preLaunch = await evalJson(`({
-    isDraft: Boolean(document.querySelector('.new-agent-draft-pane')),
+    isDraft: Boolean(document.querySelector('.new-agent-draft-pane, .new-agent-dialog.is-composer-sheet')),
     sessionText: document.getElementById('new-agent-session-select')?.textContent || '',
     dirInputVal: document.getElementById('new-agent-dir-input')?.value || '',
     dirDisplayText: document.querySelector('.new-agent-dir-display-text')?.textContent || '',
@@ -1476,7 +1476,7 @@ try {
     checkedLabel: (document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]') ?? document.querySelector('#new-agent-model-select .new-agent-hm-harness'))?.textContent?.trim(),
     cardOrder: [...document.querySelectorAll('.new-agent-kinds [role="radio"] .new-agent-kind-name')].map((el) => el.textContent.trim()),
     startKbdVisible: (() => {
-      if (document.querySelector('.new-agent-draft-pane')) {
+      if (document.querySelector('.new-agent-draft-pane, .new-agent-dialog.is-composer-sheet')) {
         return Boolean(document.querySelector('.new-agent-launch-circle')?.getAttribute('title')?.includes('Enter'));
       }
       const k = document.querySelector('.new-agent-start-kbd');
@@ -1753,24 +1753,69 @@ try {
   assert.equal(subReqs.length, 1, 'Enter in dir input launches once')
   assert.equal(subReqs[0].body.dir, CUR_CONVO_DIR + '/sub', `Item 7: must send real absolute path ${CUR_CONVO_DIR}/sub, got ${subReqs[0].body.dir}`)
 
-  // 5g. Textarea (composer or More options -> Initial message): Enter inserts newline; Ctrl+Enter submits on New tab
+  // 5g. Textarea Enter behavior:
+  // - In desktop NewAgentDraftPane under default composerEnter='send':
+  //   plain Enter on empty does not launch; Shift+Enter inserts newline; plain Enter on non-empty launches;
+  //   under composerEnter='newline', plain Enter inserts newline and Ctrl+Enter launches.
+  // - In modal NewAgentDialog: plain Enter inserts newline and Ctrl+Enter submits.
   await setState({ clearRequests: true })
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
-  await waitForDialogOpen('More options textarea Ctrl+Enter')
+  await waitForDialogOpen('More options textarea Enter / Ctrl+Enter')
   if (!(await evalJson(`Boolean(document.getElementById('new-agent-first-input'))`))) {
     await evalJson(`document.querySelector('.new-agent-more-toggle')?.click()`)
   }
   await waitFor(`Boolean(document.getElementById('new-agent-first-input'))`, 'More options expanded / inline first input ready')
   await evalJson(`document.getElementById('new-agent-first-input').focus()`)
   await waitFor(`document.activeElement?.tagName === 'TEXTAREA'`, 'textarea focused')
-  await dispatchKey({ key: 'a', code: 'KeyA', keyCode: 65, text: 'a' })
-  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
-  await dispatchKey({ key: 'b', code: 'KeyB', keyCode: 66, text: 'b' })
-  await waitFor(`document.getElementById('new-agent-first-input').value.includes('\\n')`, 'Enter in textarea inserts newline')
-  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'plain Enter in textarea must not launch')
-  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter
-  await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'Ctrl+Enter in textarea submits form')
-  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 1, 'Ctrl+Enter must submit once')
+  if (await isDraftPaneOpen()) {
+    // Plain Enter on empty draft textarea must NOT spawn an empty session
+    await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+    assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'plain Enter on empty draft textarea must not launch')
+    // Shift+Enter inserts newline without launching
+    await dispatchKey({ key: 'a', code: 'KeyA', keyCode: 65, text: 'a' })
+    await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 8 }) // Shift+Enter
+    await dispatchKey({ key: 'b', code: 'KeyB', keyCode: 66, text: 'b' })
+    await waitFor(`document.getElementById('new-agent-first-input').value.includes('\\n')`, 'Shift+Enter in draft textarea inserts newline')
+    assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Shift+Enter in draft textarea must not launch')
+    // Plain Enter on non-empty draft textarea launches under default composerEnter='send'
+    await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+    await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'plain Enter on non-empty draft textarea launches under composerEnter=send')
+    assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 1, 'plain Enter on non-empty draft textarea must launch once')
+
+    // Under composerEnter='newline', plain Enter inserts newline and Ctrl+Enter launches
+    await openAgentsPage({
+      lang: 'en',
+      theme: 'light',
+      width: 1440,
+      height: 900,
+      mobile: false,
+      seedStorage: {
+        'corral.prefs.last': '1',
+        'corral.prefs.1': JSON.stringify({ composerEnter: 'newline', onboardingDismissed: true }),
+      },
+    })
+    await setState({ clearRequests: true })
+    await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
+    await waitForDialogOpen('Draft textarea composerEnter=newline')
+    await evalJson(`document.getElementById('new-agent-first-input').focus()`)
+    await dispatchKey({ key: 'a', code: 'KeyA', keyCode: 65, text: 'a' })
+    await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+    await dispatchKey({ key: 'b', code: 'KeyB', keyCode: 66, text: 'b' })
+    await waitFor(`document.getElementById('new-agent-first-input').value.includes('\\n')`, 'Enter inserts newline under composerEnter=newline')
+    assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'plain Enter must not launch under composerEnter=newline')
+    await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter
+    await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'Ctrl+Enter launches under composerEnter=newline')
+    assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 1, 'Ctrl+Enter must submit once under composerEnter=newline')
+  } else {
+    await dispatchKey({ key: 'a', code: 'KeyA', keyCode: 65, text: 'a' })
+    await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+    await dispatchKey({ key: 'b', code: 'KeyB', keyCode: 66, text: 'b' })
+    await waitFor(`document.getElementById('new-agent-first-input').value.includes('\\n')`, 'Enter in textarea inserts newline')
+    assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'plain Enter in textarea must not launch')
+    await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter
+    await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'Ctrl+Enter in textarea submits form')
+    assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 1, 'Ctrl+Enter must submit once')
+  }
 
   // =========================================================================
   // 6. Round 2 Item 4: Starting while preflight is pending (deterministic gate!)
@@ -1877,7 +1922,7 @@ try {
   )
   if (await isDraftPaneOpen()) {
     await waitFor(
-      `Boolean(document.querySelector('.new-agent-draft-pane')?.contains(document.activeElement)) && document.activeElement !== document.body`,
+      `Boolean(document.querySelector('.new-agent-draft-pane, .new-agent-dialog.is-composer-sheet')?.contains(document.activeElement)) && document.activeElement !== document.body`,
       'focus stays inside draft pane instead of dropping to body',
     )
   } else {
@@ -2884,13 +2929,13 @@ try {
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
   await waitForDialogOpen('R3-6: all_missing recheck focus retention')
   await waitFor(
-    `Boolean(document.querySelector('.new-agent-none-box')) && Boolean(document.activeElement?.closest('.new-agent-none-box .access-tier-acts'))`,
+    `Boolean(document.querySelector('.new-agent-none-box')) && Boolean(document.activeElement?.closest('.new-agent-none-box .new-agent-none-recheck, .new-agent-none-box .access-tier-acts'))`,
     'R3-6: initial focus on Re-check button inside none-box',
   )
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await waitForFn(async () => (await getGates()).probe.arrivals === 1, 'R3-6: probe request held at gate')
   const r3RecheckBusy = await evalJson(`(() => {
-    const btn = document.querySelector('.new-agent-none-box .access-tier-acts button');
+    const btn = document.querySelector('.new-agent-none-box .new-agent-none-recheck, .new-agent-none-box .access-tier-acts button');
     return {
       disabled: btn?.disabled,
       ariaDisabled: btn?.getAttribute('aria-disabled'),
@@ -2910,11 +2955,11 @@ try {
   assert.equal((await getGates()).probe.arrivals, 1, 'R3-6: second Enter during probe must be deduplicated')
   await setGate({ name: 'probe', hold: false })
   await waitFor(
-    `document.querySelector('.new-agent-none-box .access-tier-acts button')?.getAttribute('aria-disabled') !== 'true'`,
+    `document.querySelector('.new-agent-none-box .new-agent-none-recheck, .new-agent-none-box .access-tier-acts button')?.getAttribute('aria-disabled') !== 'true'`,
     'R3-6: probe completed and aria-disabled cleared',
   )
   const r3RecheckAfter = await evalJson(`(() => {
-    const btn = document.querySelector('.new-agent-none-box .access-tier-acts button');
+    const btn = document.querySelector('.new-agent-none-box .new-agent-none-recheck, .new-agent-none-box .access-tier-acts button');
     return {
       isFocused: document.activeElement === btn,
       isCopyFocused: Boolean(document.activeElement?.classList?.contains('access-tier-copy')),
@@ -2932,7 +2977,7 @@ try {
     const m = await evalJson(`(() => {
       const dlg = document.querySelector('.new-agent-dialog, .new-agent-draft-pane');
       if (!dlg) throw new Error('dialog missing');
-      const isDraft = dlg.classList.contains('new-agent-draft-pane');
+      const isDraft = dlg.classList.contains('new-agent-draft-pane') || dlg.classList.contains('is-composer-sheet');
       const dlgRect = dlg.getBoundingClientRect();
       const cards = [...dlg.querySelectorAll('.new-agent-kinds [role="radio"]')];
       const cardRects = cards.map((c) => {
@@ -3026,7 +3071,6 @@ try {
             '.new-agent-dir-recent',
             '.new-agent-dir-browse',
             '#new-agent-model-select',
-            '#new-agent-effort-select',
             '.new-agent-draft-more-btn',
             '.dialog-actions > button',
           ]
@@ -3045,14 +3089,15 @@ try {
           ];
       const modelTrigRect = dlg.querySelector('#new-agent-model-select')?.getBoundingClientRect();
       const effortTrigRect = dlg.querySelector('#new-agent-effort-select')?.getBoundingClientRect();
-      const modelEffortAligned = Boolean(
-        modelTrigRect &&
-          effortTrigRect &&
-          Math.abs(modelTrigRect.height - effortTrigRect.height) <= 1.5 &&
-          (Math.abs(modelTrigRect.top - effortTrigRect.top) <= 1.5
-            ? effortTrigRect.left > modelTrigRect.right
-            : isDraft && window.innerWidth <= 420),
-      );
+      const modelEffortAligned = isDraft
+        ? Boolean(modelTrigRect && modelTrigRect.height >= 28)
+        : Boolean(
+            modelTrigRect &&
+              effortTrigRect &&
+              Math.abs(modelTrigRect.height - effortTrigRect.height) <= 1.5 &&
+              Math.abs(modelTrigRect.top - effortTrigRect.top) <= 1.5 &&
+              effortTrigRect.left > modelTrigRect.right,
+          );
       const interactive = [];
       for (const sel of requiredSelectors) {
         const found = [...dlg.querySelectorAll(sel)];
@@ -3183,7 +3228,9 @@ try {
           await checkDialogGeometry({ width: vp.width, lang, theme, agentCount, mobile: vp.mobile })
           // Check both Model and Effort menus fit completely inside the visible viewport.
           if (agentCount === 5) {
-            for (const trigId of ['new-agent-model-select', 'new-agent-effort-select']) {
+            const hasStandaloneEffort = await evalJson(`Boolean(document.getElementById('new-agent-effort-select'))`)
+            const trigIds = hasStandaloneEffort ? ['new-agent-model-select', 'new-agent-effort-select'] : ['new-agent-model-select']
+            for (const trigId of trigIds) {
               await evalJson(`document.getElementById('${trigId}').click()`)
               await waitFor(
                 `(() => {
@@ -3290,6 +3337,18 @@ try {
       return rows
     }
 
+    const pickEffort = async (labelText, desc) => {
+      if (isDraftAudit) {
+        await evalJson(`document.getElementById('new-agent-model-select').click()`)
+        await waitForOption('.new-agent-hm-effort-row [role="radio"]', `el.textContent.trim() === ${JSON.stringify(labelText)}`, desc)
+        await pickOption('.new-agent-hm-effort-row [role="radio"]', `el.textContent.trim() === ${JSON.stringify(labelText)}`, desc)
+        await closePop()
+      } else {
+        await evalJson(`document.getElementById('new-agent-effort-select').click()`)
+        await pickOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === ${JSON.stringify(labelText)}`, desc)
+      }
+    }
+
     // 1) Claude: Claude icon on all Claude rows, Haiku disables effort, submit Opus + Max -> { model: 'opus', effort: 'max' }
     await pickAgent(0)
     await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('Sonnet 5.5')`, 'claude host default resolved to Sonnet 5.5')
@@ -3298,13 +3357,22 @@ try {
     assert.ok(claudeRows.some((r) => r.text.includes('Opus 5.5') && r.family === 'claude'), 'Claude Opus must use Claude icon')
     // Select Haiku 4.5 (explicitly empty efforts: []) -> effort disabled
     await pickOption(modelRowSel, `el.textContent.includes('Haiku 4.5')`, 'claude pick Haiku 4.5')
-    await waitFor(`document.getElementById('new-agent-effort-select').disabled === true`, 'Haiku disables effort')
+    await waitFor(
+      isDraftAudit
+        ? `document.getElementById('new-agent-model-select')?.getAttribute('data-effort-disabled') === '1'`
+        : `document.getElementById('new-agent-effort-select').disabled === true`,
+      'Haiku disables effort',
+    )
     // Select Opus 5.5 + Max -> submit
     await openModelMenu(`el.textContent.includes('Opus 5.5')`, 'claude model menu for Opus 5.5')
     await pickOption(modelRowSel, `el.textContent.includes('Opus 5.5') && !el.textContent.includes('1M')`, 'claude pick Opus 5.5')
-    await waitFor(`document.getElementById('new-agent-effort-select').disabled === false`, 'Opus enables effort')
-    await evalJson(`document.getElementById('new-agent-effort-select').click()`)
-    await pickOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === '最高'`, 'claude effort menu 最高')
+    await waitFor(
+      isDraftAudit
+        ? `document.getElementById('new-agent-model-select')?.getAttribute('data-effort-disabled') === '0'`
+        : `document.getElementById('new-agent-effort-select').disabled === false`,
+      'Opus enables effort',
+    )
+    await pickEffort('最高', 'claude effort menu 最高')
     await setState({ clearRequests: true })
     await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
     await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'claude dialog closed after submit')
@@ -3322,12 +3390,20 @@ try {
     await openModelMenu(`el.textContent.includes('GPT-6.2-Sol')`, 'codex model menu loaded')
     const codexRows = await auditModelIcons('codex')
     assert.equal(codexRows.length, 9 + (isDraftAudit ? 1 : 2), `Codex expected 9 models + default${isDraftAudit ? '' : ' + custom'}, got ${codexRows.length}`)
-    await closePop()
-    await evalJson(`document.getElementById('new-agent-effort-select').click()`)
-    await waitForOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === 'Ultra'`, 'codex effort menu opened')
-    const codexEffLabels = await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].map((el) => el.textContent.trim())`)
-    assert.ok(codexEffLabels.includes('Ultra') && codexEffLabels.includes('Persistent'), `Codex unknown levels must be capitalized: ${JSON.stringify(codexEffLabels)}`)
-    await pickOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === 'Ultra'`, 'codex pick effort Ultra')
+    if (isDraftAudit) {
+      await waitForOption('.new-agent-hm-effort-row [role="radio"]', `el.textContent.trim() === 'Ultra'`, 'codex effort seg opened')
+      const codexEffLabels = await evalJson(`[...document.querySelectorAll('.new-agent-hm-effort-row [role="radio"]')].map((el) => el.textContent.trim())`)
+      assert.ok(codexEffLabels.includes('Ultra') && codexEffLabels.includes('Persistent'), `Codex unknown levels must be capitalized: ${JSON.stringify(codexEffLabels)}`)
+      await pickOption('.new-agent-hm-effort-row [role="radio"]', `el.textContent.trim() === 'Ultra'`, 'codex pick effort Ultra')
+      await closePop()
+    } else {
+      await closePop()
+      await evalJson(`document.getElementById('new-agent-effort-select').click()`)
+      await waitForOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === 'Ultra'`, 'codex effort menu opened')
+      const codexEffLabels = await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].map((el) => el.textContent.trim())`)
+      assert.ok(codexEffLabels.includes('Ultra') && codexEffLabels.includes('Persistent'), `Codex unknown levels must be capitalized: ${JSON.stringify(codexEffLabels)}`)
+      await pickOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === 'Ultra'`, 'codex pick effort Ultra')
+    }
     await setState({ clearRequests: true })
     await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
     await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'codex dialog closed after submit')
@@ -3347,8 +3423,7 @@ try {
     const devinRows = await auditModelIcons('devin')
     assert.equal(devinRows.length, 12 + (isDraftAudit ? 1 : 2), `Devin model rows must equal group count (12) + default${isDraftAudit ? '' : ' + custom'}, got ${devinRows.length}`)
     await pickOption(modelRowSel, `el.textContent.trim() === 'SWE-2.1'`, 'devin pick SWE-2.1')
-    await evalJson(`document.getElementById('new-agent-effort-select').click()`)
-    await pickOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === '高'`, 'devin effort menu 高')
+    await pickEffort('高', 'devin effort menu 高')
     await setState({ clearRequests: true })
     await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
     await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'devin dialog closed after submit')
@@ -3362,7 +3437,12 @@ try {
     await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
     await waitForDialogOpen('opencode audit')
     await pickAgent(3)
-    await waitFor(`document.getElementById('new-agent-effort-select') === null`, 'OpenCode hides effort box')
+    await waitFor(
+      isDraftAudit
+        ? `document.getElementById('new-agent-model-select')?.getAttribute('data-effort-visible') === '0'`
+        : `document.getElementById('new-agent-effort-select') === null`,
+      'OpenCode hides effort box',
+    )
     await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('deepseek-r1')`, 'OpenCode host default resolved')
     await openModelMenu(`el.textContent.trim() === 'kimi-k2.5'`, 'opencode model menu loaded')
     const ocGroups = await evalJson(`[...document.querySelectorAll('.new-agent-hm-group .new-agent-hm-sec-label, .listbox-select-group')].map((el) => el.textContent.trim())`)
@@ -3402,8 +3482,7 @@ try {
     const agyRows = await auditModelIcons('agy')
     assert.equal(agyRows.length, 5 + (isDraftAudit ? 1 : 2), `Agy expected 5 grouped models + default${isDraftAudit ? '' : ' + custom'}, got ${agyRows.length}`)
     await pickOption(modelRowSel, `el.textContent.trim() === 'Gemini 4 Neon'`, 'agy pick Gemini 4 Neon')
-    await evalJson(`document.getElementById('new-agent-effort-select').click()`)
-    await pickOption('.listbox-select-pop [role="option"]', `el.textContent.trim() === '低'`, 'agy effort menu 低')
+    await pickEffort('低', 'agy effort menu 低')
     await setState({ clearRequests: true })
     await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"], .new-agent-draft-pane button[type="submit"]').click()`)
     await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane')`, 'agy dialog closed after submit')
@@ -3449,7 +3528,7 @@ try {
         const mBtn = document.getElementById('new-agent-model-select');
         const eBtn = document.getElementById('new-agent-effort-select');
         const mr = mBtn.getBoundingClientRect();
-        const er = eBtn.getBoundingClientRect();
+        const er = eBtn ? eBtn.getBoundingClientRect() : null;
         const pop = document.querySelector('.new-agent-hm-pop, .new-agent-hm-sheet, .listbox-select-pop, .listbox-select-sheet');
         const popRows = pop ? [...pop.querySelectorAll('.new-agent-hm-model-row, [role="option"]')].map((el) => {
           const r = el.getBoundingClientRect();
@@ -3457,9 +3536,9 @@ try {
         }) : [];
         return {
           dlgOverflowX: dlg.scrollWidth > dlg.clientWidth + 1,
-          heightDiff: Math.abs(Math.round(mr.height) - Math.round(er.height)),
+          heightDiff: er ? Math.abs(Math.round(mr.height) - Math.round(er.height)) : 0,
           modelBtnOverflow: mBtn.scrollWidth > mBtn.clientWidth + 1,
-          effortBtnOverflow: eBtn.scrollWidth > eBtn.clientWidth + 1,
+          effortBtnOverflow: eBtn ? eBtn.scrollWidth > eBtn.clientWidth + 1 : false,
           popRows,
         };
       })()`)
@@ -3479,10 +3558,10 @@ try {
     await waitForDialogOpen('claude unmapped zh')
     await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('Fable 5.2')`, 'unmapped default model Fable 5.2')
     const unmappedState = await evalJson(`({
-      isDraft: Boolean(document.querySelector('.new-agent-draft-pane')),
+      isDraft: Boolean(document.querySelector('.new-agent-draft-pane, .new-agent-dialog.is-composer-sheet')),
       mText: document.getElementById('new-agent-model-select').textContent.trim(),
       mTitle: document.getElementById('new-agent-model-select').getAttribute('title') || '',
-      eText: document.getElementById('new-agent-effort-select').textContent.trim(),
+      eText: (document.getElementById('new-agent-effort-select') || document.getElementById('new-agent-model-select')).textContent.trim(),
     })`)
     if (!unmappedState.isDraft) {
       assert.ok(unmappedState.mText.includes('来自主机配置'), `unmapped model must say 来自主机配置: ${unmappedState.mText}`)
@@ -3515,11 +3594,11 @@ try {
         await waitForDialogOpen(`claude mapped ${langCase.lang} ${vp.width}`)
         await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('gpt-6.3-astra')`, `mapped default gpt-6.3-astra ${langCase.lang} ${vp.width}`)
         const defCheck = await evalJson(`({
-          isDraft: Boolean(document.querySelector('.new-agent-draft-pane')),
+          isDraft: Boolean(document.querySelector('.new-agent-draft-pane, .new-agent-dialog.is-composer-sheet')),
           mText: document.getElementById('new-agent-model-select').textContent.trim(),
           mTitle: document.getElementById('new-agent-model-select').getAttribute('title') || '',
           mFamily: document.querySelector('#new-agent-model-select .convo-model-ic')?.getAttribute('data-model-family') || null,
-          eText: document.getElementById('new-agent-effort-select').textContent.trim(),
+          eText: (document.getElementById('new-agent-effort-select') || document.getElementById('new-agent-model-select')).textContent.trim(),
         })`)
         assert.equal(defCheck.mFamily, 'openai', `${langCase.lang} ${vp.width}: mapped default must use OpenAI icon`)
         assert.ok(defCheck.mTitle.includes('ANTHROPIC_DEFAULT_FABLE_MODEL'), `${langCase.lang} ${vp.width}: trigger title must name env var`)
@@ -3584,10 +3663,10 @@ try {
           await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('gpt-6.3-astra')`, 'claude picked effort check launch preview gpt-6.3-astra')
           await evalJson(`document.getElementById('new-agent-model-select').click()`)
           await pickOption(curRowSel, `el.textContent.trim() === 'Sonnet 5.5'`, 'open menu for sonnet')
-          await waitFor(`document.getElementById('new-agent-effort-select').textContent.includes(${JSON.stringify(langCase.lowLbl)})`, 'Sonnet picks modelSettings effort low')
+          await waitFor(`(document.getElementById('new-agent-effort-select') || document.getElementById('new-agent-model-select')).textContent.includes(${JSON.stringify(langCase.lowLbl)})`, 'Sonnet picks modelSettings effort low')
           await evalJson(`document.getElementById('new-agent-model-select').click()`)
           await pickOption(curRowSel, `el.textContent.includes('Opus 5.5') && !el.textContent.includes('1M')`, 'open menu for opus')
-          await waitFor(`document.getElementById('new-agent-effort-select').textContent.includes(${JSON.stringify(langCase.medLbl)})`, 'Opus mapped to devin/claude-opus-5-5 picks model default medium')
+          await waitFor(`(document.getElementById('new-agent-effort-select') || document.getElementById('new-agent-model-select')).textContent.includes(${JSON.stringify(langCase.medLbl)})`, 'Opus mapped to devin/claude-opus-5-5 picks model default medium')
           await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
           await waitFor(`!document.querySelector('.new-agent-dialog, .new-agent-draft-pane') || Boolean(document.querySelector('[role="dialog"] .btn-danger'))`, 'close or confirm picked effort dialog')
           if (await evalJson(`Boolean(document.querySelector('.new-agent-dialog, .new-agent-draft-pane'))`)) {
@@ -3660,8 +3739,8 @@ try {
           await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
           await waitFor(`!document.querySelector('.new-agent-hm-pop, .new-agent-hm-sheet, .listbox-select-pop, .listbox-select-sheet')`, `shot close ${ag.slug} model`)
 
-          // Effort menu open (where supported)
-          if (ag.hasEffort) {
+          // Effort menu open (where standalone effort button exists)
+          if (ag.hasEffort && (await evalJson(`Boolean(document.getElementById('new-agent-effort-select'))`))) {
             await evalJson(`document.getElementById('new-agent-effort-select').click()`)
             await waitFor(
               `(() => {

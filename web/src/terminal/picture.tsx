@@ -7,15 +7,19 @@ import { formatSize } from './fileSize'
 import {
   downloadPath,
   forgetPicture,
+  hostPicKey,
+  isHostPicKey,
   isLogPic,
   isSafeImageBlob,
   isSafeRasterImageType,
   LOG_PIC,
   logPic,
   lookAt,
+  lookAtHost,
   lookAtSvgDataUrl,
   pictureError,
   SAFE_RASTER_IMAGE_TYPES,
+  seedPictureBlob,
   toSafeImageBlob,
   useDownload,
   useObjectURL,
@@ -24,15 +28,19 @@ import {
 export {
   downloadPath,
   forgetPicture,
+  hostPicKey,
+  isHostPicKey,
   isLogPic,
   isSafeImageBlob,
   isSafeRasterImageType,
   LOG_PIC,
   logPic,
   lookAt,
+  lookAtHost,
   lookAtSvgDataUrl,
   pictureError,
   SAFE_RASTER_IMAGE_TYPES,
+  seedPictureBlob,
   toSafeImageBlob,
   useDownload,
   useObjectURL,
@@ -203,7 +211,8 @@ export function FileTools({ sid, path, onReveal, extra }: { sid: string; path: s
 // buttons at its sides, the arrow keys, a swipe on a phone — "2 of 3" said
 // over its name. A tap on the picture shows it at its own size, to be
 // scrolled about; another, the whole of it again.
-export function PictureDialog({ sid, path, size, group, onGo, onClose, onReveal }: { sid: string; path: string; size?: number; group?: string[]; onGo?: (path: string) => void; onClose: () => void; onReveal?: () => void }) {
+export function PictureDialog({ sid, hostId, path, size, group, onGo, onClose, onReveal }: { sid: string; hostId?: number; path: string; size?: number; group?: string[]; onGo?: (path: string) => void; onClose: () => void; onReveal?: () => void }) {
+  const effectiveSid = sid || (hostId && hostId > 0 ? hostPicKey(hostId) : '')
   const [blob, setBlob] = useState<Blob | null>(null)
   const [error, setError] = useState('')
   const [again, setAgain] = useState(0)
@@ -231,17 +240,19 @@ export function PictureDialog({ sid, path, size, group, onGo, onClose, onReveal 
   // (A swipe across, on a touch screen, not one that scrolls a picture shown at its size.)
   const swipe = useRef<{ x: number; y: number } | null>(null)
   useEffect(() => {
+    if (!effectiveSid) return
     const ctl = new AbortController()
     setBlob(null)
     setError('')
     setWhole(false)
     setDims(null)
-    lookAt(sid, path, { first: true, signal: ctl.signal, fresh: true }).then(
+    const fresh = again > 0 || !isHostPicKey(effectiveSid)
+    lookAt(effectiveSid, path, { first: true, signal: ctl.signal, fresh }).then(
       (b) => !ctl.signal.aborted && setBlob(b),
       (e) => !ctl.signal.aborted && setError(pictureError(e)),
     )
     return () => ctl.abort()
-  }, [sid, path, again])
+  }, [effectiveSid, path, again])
   const logged = isLogPic(path)
   const name = logged ? t('picture.inLog') : path.slice(path.lastIndexOf('/') + 1)
   const fileSize = size ?? (blob ? blob.size : undefined)
@@ -251,7 +262,7 @@ export function PictureDialog({ sid, path, size, group, onGo, onClose, onReveal 
     : fileWhere(path, fileSize !== undefined ? formatSize(fileSize) : undefined, dimText)
   return (
     <Dialog title={name} onClose={onClose} wide hideTitle className="dlg picture-dialog">
-      <DialogHead icon={<FileTypeIcon name={logged ? 'x.png' : name} />} eyebrow={many ? t('picture.ofN', { i: at + 1, n: group!.length }) : undefined} title={name} titleText={logged ? undefined : path} oneLine sub={sub} subText={logged ? undefined : path} tools={<FileTools sid={sid} path={path} onReveal={logged ? undefined : onReveal} />} onClose={onClose} />
+      <DialogHead icon={<FileTypeIcon name={logged ? 'x.png' : name} />} eyebrow={many ? t('picture.ofN', { i: at + 1, n: group!.length }) : undefined} title={name} titleText={logged ? undefined : path} oneLine sub={sub} subText={logged ? undefined : path} tools={<FileTools sid={effectiveSid} path={path} onReveal={logged || isHostPicKey(effectiveSid) ? undefined : onReveal} />} onClose={onClose} />
       {/* (Its buttons over the stage, not in what scrolls: a picture at its own size is scrolled about under them.) */}
       <div className="picture-stage">
         {many && (
@@ -293,7 +304,7 @@ export function PictureDialog({ sid, path, size, group, onGo, onClose, onReveal 
             onClick={() => (big || whole) && setWhole(!whole)}
             onError={() => {
               // (Not to be shown by the browser after all: said so, and asked again on retry.)
-              forgetPicture(sid, path)
+              forgetPicture(effectiveSid, path)
               setBlob(null)
               setError(t('picture.notPicture'))
             }}
