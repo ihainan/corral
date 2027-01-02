@@ -42,17 +42,19 @@ import {
   prepareConversationSendText,
 } from './conversationSend'
 import {
-  computeSnoozePresets,
-  formatSnoozeUntil,
-  inboxItemConversationKey,
-  isInboxQuickReplySessionMismatch,
   resolveOutcomeFallbackSummary,
   type InboxAskItem,
   type InboxDeliveryItem,
   type InboxDeliveryOutcomeKind,
   type InboxQueueItem,
-  type InboxSnoozePreset,
 } from './inboxPolicy'
+import {
+  computeSnoozePresets,
+  formatSnoozeUntil,
+  inboxItemConversationKey,
+  isInboxQuickReplySessionMismatch,
+  type InboxSnoozePreset,
+} from './inboxViewLogic'
 import { refreshInboxState } from './inboxStore'
 import { onPushApprovalReceipt } from './pushEvents'
 import type { PushApprovalReceipt } from './pushEventsLogic'

@@ -21,13 +21,23 @@ function transpile(rel, replacements = {}) {
 
 const sanitizerUrl = toDataUrl(transpile('../src/terminal/displaySanitizer.ts'))
 const sanitizer = await import(sanitizerUrl)
-const inbox = await import(
+const inboxPolicyUrl = toDataUrl(
+  transpile('../src/terminal/inboxPolicy.ts', {
+    './displaySanitizer': sanitizerUrl,
+  }),
+)
+const inboxPolicy = await import(inboxPolicyUrl)
+const inboxView = await import(
   toDataUrl(
-    transpile('../src/terminal/inboxPolicy.ts', {
-      './displaySanitizer': sanitizerUrl,
+    transpile('../src/terminal/inboxViewLogic.ts', {
+      './inboxPolicy': inboxPolicyUrl,
     }),
   ),
 )
+assert.equal('computeSnoozePresets' in inboxPolicy, false, 'inboxPolicy.ts must stay slim and not re-export /inbox-view-only helpers')
+assert.equal('resolveInboxShortcut' in inboxPolicy, false, 'inboxPolicy.ts must not export resolveInboxShortcut')
+assert.equal(readSrc('../src/terminal/inboxPolicy.ts').includes('inboxViewLogic'), false, 'inboxPolicy.ts must never import inboxViewLogic')
+const inbox = { ...inboxPolicy, ...inboxView }
 const mobilePol = await import(toDataUrl(transpile('../src/terminal/mobileRoundTripPolicy.ts')))
 
 const NOW = 1_798_812_345_000
@@ -491,17 +501,27 @@ function makeDelivery(overrides = {}) {
       './displaySanitizer': sanitizerUrl,
     }),
   )
-  const store = await import(
+  const storeUrl = toDataUrl(
+    transpile('../src/terminal/inboxStore.ts', {
+      react: reactStub,
+      '../api': apiStub,
+      './agents': agentsStub,
+      './inboxPolicy': inboxPolUrl,
+      './pushEvents': pushStub,
+    }),
+  )
+  const storeBase = await import(storeUrl)
+  const storeActions = await import(
     toDataUrl(
-      transpile('../src/terminal/inboxStore.ts', {
-        react: reactStub,
+      transpile('../src/terminal/inboxStoreActions.ts', {
         '../api': apiStub,
-        './agents': agentsStub,
         './inboxPolicy': inboxPolUrl,
-        './pushEvents': pushStub,
+        './inboxStore': storeUrl,
       }),
     ),
   )
+  assert.equal('updateInboxDeliveries' in storeBase, false, 'inboxStore.ts must keep lazy /inbox mutations out of eager index chunk')
+  const store = { ...storeBase, ...storeActions }
 
   // (a) dirtyWhileLoading: calling refreshInboxState() while first GET is in-flight queues a follow-up GET!
   const p1 = store.refreshInboxState()

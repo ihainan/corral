@@ -4,7 +4,8 @@ import { errorText } from '../api'
 import { t } from '../i18n'
 import { readSessionsNow } from './agents'
 import type { InboxDeliveryItem } from './inboxPolicy'
-import { refreshInboxState, updateInboxDeliveries } from './inboxStore'
+import { refreshInboxState } from './inboxStore'
+import { updateInboxDeliveries } from './inboxStoreActions'
 import type { InboxReturnExpectedItem } from './InboxWorkspaceView'
 
 export interface InboxReturnOrigin {

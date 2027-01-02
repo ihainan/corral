@@ -26,6 +26,17 @@ import { AgentIcon } from './agentIcons'
 import { matchQuery, readSessionsNow } from './agents'
 import { useCachedSubscriptions } from './Conversation'
 import { InboxDetailPane, type InboxLiveBinding } from './InboxDetailPane'
+import type {
+  GitLandedBadge,
+  InboxAskItem,
+  InboxDeliveryItem,
+  InboxDeliveryOutcomeKind,
+  InboxDeliveryUpdatedEntry,
+  InboxFilterKind,
+  InboxQueueItem,
+  InboxTabKind,
+  InboxV2Projection,
+} from './inboxPolicy'
 import {
   INBOX_UNDO_TTL_MS,
   SHIFT_GUARD_MS,
@@ -42,20 +53,12 @@ import {
   resolveVisibleInboxSelection,
   shouldBlockShiftedClick,
   writeInboxQuickReplyDraft,
-  type GitLandedBadge,
-  type InboxAskItem,
-  type InboxDeliveryItem,
-  type InboxDeliveryOutcomeKind,
-  type InboxDeliveryUpdatedEntry,
-  type InboxFilterKind,
-  type InboxQueueItem,
   type InboxSnoozePreset,
-  type InboxTabKind,
-  type InboxV2Projection,
   type ShiftGuardRowSnapshot,
   type ShiftGuardState,
-} from './inboxPolicy'
-import { markInboxOutcomesRead, refreshInboxState, updateInboxDeliveries } from './inboxStore'
+} from './inboxViewLogic'
+import { refreshInboxState } from './inboxStore'
+import { markInboxOutcomesRead, updateInboxDeliveries } from './inboxStoreActions'
 import type { SubscriptionItem } from './subscriptions'
 
 const LIST_WIDTH_KEY = 'corral.inboxListWidth'

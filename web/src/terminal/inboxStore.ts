@@ -3,15 +3,10 @@ import { api, authGen, onAuthChange } from '../api'
 import { useWaitingCount } from './agents'
 import {
   DEFAULT_SNOOZE_MS,
-  INBOX_UPDATE_CHUNK_SIZE,
-  MAX_INBOX_ATOMIC_BATCH,
   inboxStateLookupKey,
   inboxStatePaneFallbackKey,
   type InboxCounts,
   type InboxDeliveryRecord,
-  type InboxDeliveryUpdateAction,
-  type InboxDeliveryUpdateItem,
-  type InboxDeliveryUpdatedEntry,
   type InboxPersistedState,
 } from './inboxPolicy'
 import { isPushConnected, onPushInboxStateChanged, onPushStateChange } from './pushEvents'
@@ -23,7 +18,7 @@ import { isPushConnected, onPushInboxStateChanged, onPushStateChange } from './p
 // - POST /api/inbox/mark-outcomes-read (legacy compatibility)
 // - /api/events/ws { t: 'inbox_state_changed' }
 
-interface RawInboxSeenState {
+export interface RawInboxSeenState {
   host_id: number
   server: string
   pane: string
@@ -40,43 +35,6 @@ interface InboxStateResponse {
   states?: RawInboxSeenState[]
   deliveries?: InboxDeliveryRecord[]
   counts?: InboxCounts
-  now?: number
-}
-
-export interface InboxDeliveriesUpdatePayload {
-  action: InboxDeliveryUpdateAction
-  items: InboxDeliveryUpdateItem[]
-  duration_ms?: number
-  until_ms?: number
-  atomic?: boolean
-  only_outcome_done?: boolean
-}
-
-export interface InboxDeliveriesUpdateResponse {
-  updated: InboxDeliveryUpdatedEntry[]
-  skipped_conflict: number[]
-  skipped_blocked: number[]
-  skipped_not_found: number[]
-  deliveries?: InboxDeliveryRecord[]
-  counts?: InboxCounts
-  now?: number
-}
-
-export interface MarkOutcomeReadPayloadItem {
-  host_id: number
-  server: string
-  pane: string
-  session?: string
-  session_id?: string
-  round?: number
-  mark?: string
-  read_cursor: string
-}
-
-export interface MarkOutcomesReadResponse {
-  marked: number
-  skipped_blocked?: string[]
-  states?: RawInboxSeenState[]
   now?: number
 }
 
@@ -245,89 +203,35 @@ export function refreshInboxState(): Promise<void> {
   return inFlight
 }
 
-export async function updateInboxDeliveries(
-  payload: InboxDeliveriesUpdatePayload,
-): Promise<InboxDeliveriesUpdateResponse> {
-  const allItems = payload.items.filter((x) => x && Number.isFinite(x.id) && x.id > 0)
-  if (allItems.length === 0) {
-    return {
-      updated: [],
-      skipped_conflict: [],
-      skipped_blocked: [],
-      skipped_not_found: [],
-      deliveries: deliveriesList,
-      counts: countsState,
-      now: serverNowMs || Date.now(),
-    }
-  }
-  if (payload.atomic && allItems.length > MAX_INBOX_ATOMIC_BATCH) {
-    throw new Error(`atomic inbox update exceeds max batch size (${MAX_INBOX_ATOMIC_BATCH})`)
-  }
-  const gen = authGen()
-  const updated: InboxDeliveryUpdatedEntry[] = []
-  const skippedConflict: number[] = []
-  const skippedBlocked: number[] = []
-  const skippedNotFound: number[] = []
-  let lastDeliveries: InboxDeliveryRecord[] | undefined
-  let lastCounts: InboxCounts | undefined
-  let lastNow = Date.now()
+export function getInboxStoreSnapshot(): InboxStoreSnapshot {
+  return snapshotCache
+}
 
-  const chunkSize = payload.atomic ? allItems.length : INBOX_UPDATE_CHUNK_SIZE
-  for (let i = 0; i < allItems.length; i += chunkSize) {
-    const chunk = allItems.slice(i, i + chunkSize)
-    const body: Record<string, unknown> = {
-      action: payload.action,
-      items: chunk,
-    }
-    if (payload.duration_ms !== undefined && payload.duration_ms > 0) {
-      body.duration_ms = payload.duration_ms
-    }
-    if (payload.until_ms !== undefined && payload.until_ms > 0) {
-      body.until_ms = payload.until_ms
-    }
-    if (payload.atomic) {
-      body.atomic = true
-    }
-    if (payload.only_outcome_done) {
-      body.only_outcome_done = true
-    }
-    const seq = ++reqSeq
-    const res = await api<InboxDeliveriesUpdateResponse>('POST', '/api/inbox/deliveries/update', body)
-    if (authGen() !== gen) {
-      return {
-        updated,
-        skipped_conflict: skippedConflict,
-        skipped_blocked: skippedBlocked,
-        skipped_not_found: skippedNotFound,
-      }
-    }
-    if (Array.isArray(res?.updated)) updated.push(...res.updated)
-    if (Array.isArray(res?.skipped_conflict)) skippedConflict.push(...res.skipped_conflict)
-    if (Array.isArray(res?.skipped_blocked)) skippedBlocked.push(...res.skipped_blocked)
-    if (Array.isArray(res?.skipped_not_found)) skippedNotFound.push(...res.skipped_not_found)
-    if (typeof res?.now === 'number' && res.now > 0) lastNow = res.now
-    if (Array.isArray(res?.deliveries)) lastDeliveries = normalizeDeliveries(res.deliveries)
-    if (res?.counts) lastCounts = res.counts
+export function nextInboxStoreSeq(): number {
+  return ++reqSeq
+}
 
-    if (seq >= latestAppliedSeq && (lastDeliveries || lastCounts)) {
-      latestAppliedSeq = seq
-      if (lastDeliveries) deliveriesList = lastDeliveries
-      serverNowMs = lastNow
-      countsState = deriveCounts(deliveriesList, lastCounts, lastNow)
-      loaded = true
-      emit()
-    }
-  }
+export function applyInboxDeliveriesUpdate(
+  seq: number,
+  nextDeliveries: InboxDeliveryRecord[] | undefined,
+  nextCounts: InboxCounts | undefined,
+  nowMs: number,
+): void {
+  if (seq < latestAppliedSeq) return
+  latestAppliedSeq = seq
+  if (nextDeliveries) deliveriesList = nextDeliveries
+  serverNowMs = nowMs
+  countsState = deriveCounts(deliveriesList, nextCounts, nowMs)
+  loaded = true
+  emit()
+}
 
-  return {
-    updated,
-    skipped_conflict: skippedConflict,
-    skipped_blocked: skippedBlocked,
-    skipped_not_found: skippedNotFound,
-    deliveries: lastDeliveries ?? deliveriesList,
-    counts: lastCounts ?? countsState,
-    now: lastNow,
-  }
+export function applyInboxStatesUpdate(
+  nextStates: Map<string, InboxPersistedState> | RawInboxSeenState[],
+): void {
+  stateMap = Array.isArray(nextStates) ? buildMapFromRaw(nextStates) : nextStates
+  loaded = true
+  emit()
 }
 
 export async function snoozeInboxAgent(opts: {
@@ -374,45 +278,6 @@ export async function snoozeInboxAgent(opts: {
   loaded = true
   emit()
   return { snoozed_until: res.snoozed_until || 0 }
-}
-
-export async function markInboxOutcomesRead(
-  items: MarkOutcomeReadPayloadItem[],
-): Promise<MarkOutcomesReadResponse> {
-  if (items.length === 0) return { marked: 0, skipped_blocked: [] }
-  const res = await api<MarkOutcomesReadResponse>('POST', '/api/inbox/mark-outcomes-read', { items })
-  if (Array.isArray(res?.states)) {
-    stateMap = buildMapFromRaw(res.states)
-  } else {
-    const next = new Map(stateMap)
-    const skipped = new Set(res?.skipped_blocked ?? [])
-    for (const it of items) {
-      if (skipped.has(it.pane)) continue
-      const key = inboxStateLookupKey(it.host_id, it.server, it.pane)
-      const existing = next.get(key)
-      const updated: InboxPersistedState = {
-        hostId: it.host_id,
-        server: it.server,
-        pane: it.pane,
-        session: it.session ?? existing?.session ?? '',
-        seenAt: Date.now(),
-        mark: it.mark ?? existing?.mark ?? '',
-        unread: false,
-        version: (existing?.version ?? 0) + 1,
-        snoozedUntil: existing?.snoozedUntil ?? 0,
-        readCursor: it.read_cursor,
-      }
-      next.set(key, updated)
-      if (!it.server) {
-        next.set(inboxStatePaneFallbackKey(it.host_id, it.pane), updated)
-      }
-    }
-    stateMap = next
-  }
-  loaded = true
-  emit()
-  void refreshInboxState()
-  return res
 }
 
 if (typeof window !== 'undefined') {
